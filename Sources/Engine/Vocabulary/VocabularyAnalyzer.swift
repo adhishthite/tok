@@ -151,8 +151,7 @@ public enum VocabularyAnalyzer {
     return db
   }
 
-  private static func loadHistory(dbPath: String, days: Int) throws -> ([Row], [ObservedCorrection])
-  {
+  static func loadHistory(dbPath: String, days: Int) throws -> ([Row], [ObservedCorrection]) {
     let db = try openHistory(dbPath: dbPath)
     defer { sqlite3_close(db) }
     return (try loadRows(db: db, days: days), loadCorrections(db: db, days: days))
@@ -242,7 +241,7 @@ public enum VocabularyAnalyzer {
   // mangled turn: the differing words are direct correction evidence. This pass is pure
   // recall over adjacent rows (rows arrive newest-first); the model judges whether each
   // pair is a correction or merely similar content.
-  private static func findRetryPairs(_ rows: [Row]) -> [(older: Row, newer: Row)] {
+  static func findRetryPairs(_ rows: [Row]) -> [(older: Row, newer: Row)] {
     var pairs: [(older: Row, newer: Row)] = []
     for i in 0..<rows.count where i + 1 < rows.count {
       let newer = rows[i]

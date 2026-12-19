@@ -13,6 +13,7 @@ final class HarnessObserver: DictationEngineDelegate, @unchecked Sendable {
   private var record: TurnRecord?
   private var listening = false
   private var failures: [String] = []
+  private var busy = false
 
   init(log: @escaping (String) -> Void) { self.log = log }
 
@@ -31,6 +32,10 @@ final class HarnessObserver: DictationEngineDelegate, @unchecked Sendable {
       lock.lock()
       failures.append(message)
       lock.unlock()
+    case .busy:
+      lock.lock()
+      busy = true
+      lock.unlock()
     case .diagnostic(let line):
       log(line)
     default:
@@ -44,6 +49,7 @@ final class HarnessObserver: DictationEngineDelegate, @unchecked Sendable {
     record = nil
     listening = false
     failures = []
+    busy = false
     lock.unlock()
     while settled.wait(timeout: .now()) == .success {}
   }
@@ -52,6 +58,15 @@ final class HarnessObserver: DictationEngineDelegate, @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return listening
+  }
+
+  /// Why a press left no history row: refused while the previous turn was finishing
+  /// ("busy_press"), refused for another reason ("rejected_press"), or lost after capture began.
+  var missingRecordOutcome: String {
+    lock.lock()
+    defer { lock.unlock() }
+    if listening { return "no_record" }
+    return busy ? "busy_press" : "rejected_press"
   }
 
   var failureMessages: [String] {
