@@ -10,13 +10,13 @@ final class ModelCapabilitiesTests: XCTestCase {
     for id in [
       "gemini-transcribe-live-1", "gemini-3.5-transcribe-live",
       "gemini-transcribe-1", "gemini-3.5-transcribe",
+      "gemini-transcribe-2", "gemini-Transcribe-2-preview",
     ] {
       XCTAssertTrue(ModelCapabilities.isDedicatedSTT(id))
       XCTAssertFalse(ModelCapabilities.supportsCacheControl(id))
       XCTAssertFalse(ModelCapabilities.allowsCleanupAndAnalysis(id))
       XCTAssertTrue(ModelCapabilities.supportedThinkingLevels(id).isEmpty)
     }
-    XCTAssertFalse(ModelCapabilities.isDedicatedSTT("gemini-transcribe-fixture"))
   }
 
   func testThinkingAndTokenLimitsByModel() {

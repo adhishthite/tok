@@ -12,10 +12,10 @@ final class SettingsModelDefaultsTests: XCTestCase {
   func testMigratesAllUntouchedDefaultsBeforeLoad() {
     withDefaults([
       "GEMINI_LIVE_MODEL": "gemini-3.5-transcribe-live",
-      "LIVE_INPUT_PRICE_PER_1M": "3.50",
-      "LIVE_OUTPUT_PRICE_PER_1M": "21.00",
+      "LIVE_INPUT_PRICE_PER_1M": "3.5",
+      "LIVE_OUTPUT_PRICE_PER_1M": "21",
       "GEMINI_MODEL": "gemini-3.5-flash-lite",
-      "REST_INPUT_PRICE_PER_1M": "0.30",
+      "REST_INPUT_PRICE_PER_1M": "0.3",
       "REST_OUTPUT_PRICE_PER_1M": "2.50",
       "ANALYZE_MODEL": "gemini-3.7-flash",
       "POST_PROCESS_MODEL": "gemini-3.5-flash-lite",
@@ -48,7 +48,7 @@ final class SettingsModelDefaultsTests: XCTestCase {
       "LIVE_INPUT_PRICE_PER_1M": "3.50",
       "LIVE_OUTPUT_PRICE_PER_1M": "21.00",
       "GEMINI_MODEL": "gemini-3.5-flash-lite",
-      "REST_INPUT_PRICE_PER_1M": "0.3",
+      "REST_INPUT_PRICE_PER_1M": "0.31",
       "REST_OUTPUT_PRICE_PER_1M": "2.50",
       "POST_PROCESS_MODEL": "gemini-3.5-flash-lite",
       "POST_PROCESS_INPUT_PRICE_PER_1M": "0.30",
@@ -59,7 +59,7 @@ final class SettingsModelDefaultsTests: XCTestCase {
       XCTAssertEqual(settings.configuration.liveInputPricePer1M, 3.50)
       XCTAssertEqual(settings.configuration.liveOutputPricePer1M, 21.00)
       XCTAssertEqual(settings.configuration.geminiModel, "gemini-transcribe-1")
-      XCTAssertEqual(defaults.string(forKey: "REST_INPUT_PRICE_PER_1M"), "0.3")
+      XCTAssertEqual(defaults.string(forKey: "REST_INPUT_PRICE_PER_1M"), "0.31")
       XCTAssertEqual(defaults.string(forKey: "REST_OUTPUT_PRICE_PER_1M"), "2.50")
       XCTAssertEqual(settings.configuration.postProcessModel, "gemini-helium")
       XCTAssertEqual(defaults.string(forKey: "POST_PROCESS_INPUT_PRICE_PER_1M"), "0.30")
@@ -67,6 +67,25 @@ final class SettingsModelDefaultsTests: XCTestCase {
       XCTAssertEqual(settings.configuration.postProcessOutputPricePer1M, 7.50)
       XCTAssertNil(defaults.object(forKey: "ANALYZE_MODEL"))
       XCTAssertEqual(settings.configuration.analyzeModel, "gemini-helium")
+    }
+  }
+
+  func testMigratesStalePricesWhenModelUsesTheShippedDefault() {
+    withDefaults([
+      "LIVE_INPUT_PRICE_PER_1M": "3.5",
+      "LIVE_OUTPUT_PRICE_PER_1M": "21",
+      "REST_INPUT_PRICE_PER_1M": "0.31",
+      "REST_OUTPUT_PRICE_PER_1M": "2.50",
+    ]) { defaults, directory in
+      let settings = makeSettings(defaults, directory)
+      settings.load()
+      XCTAssertNil(defaults.object(forKey: "GEMINI_LIVE_MODEL"))
+      XCTAssertEqual(settings.configuration.geminiLiveModel, "gemini-transcribe-live-1")
+      XCTAssertEqual(settings.configuration.liveInputPricePer1M, 2.50)
+      XCTAssertEqual(settings.configuration.liveOutputPricePer1M, 15.00)
+      XCTAssertNil(defaults.object(forKey: "GEMINI_MODEL"))
+      XCTAssertEqual(settings.configuration.restInputPricePer1M, 0.31)
+      XCTAssertEqual(settings.configuration.restOutputPricePer1M, 2.50)
     }
   }
 

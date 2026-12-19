@@ -271,12 +271,23 @@ struct GeminiRestClient {
 
     let prompt = try jsonFragment(["text": promptText])
     let instruction = try jsonFragment(["parts": [["text": systemText]]])
+    let generation: String
+    if ModelCapabilities.isGemini4Family(model) {
+      let thinkingLevel =
+        ModelCapabilities.supportedThinkingLevels(model).contains("MINIMAL") ? "MINIMAL" : "LOW"
+      generation = try jsonFragment([
+        "thinkingConfig": ["thinkingLevel": thinkingLevel],
+        "maxOutputTokens": ModelCapabilities.recommendedMaxOutputTokens(model),
+      ])
+    } else {
+      generation = "{\"temperature\":0}"
+    }
     let cacheControl =
       ModelCapabilities.supportsCacheControl(model)
       ? ",\"cacheControl\":{\"mode\":\"OFF\"}" : ""
     return Data(
       ("{\"store\":false,\"contents\":[{\"parts\":[" + audioPart + "," + prompt + "]}],"
-        + "\"generationConfig\":{\"temperature\":0},"
+        + "\"generationConfig\":" + generation + ","
         + "\"systemInstruction\":" + instruction + cacheControl + "}").utf8)
   }
 

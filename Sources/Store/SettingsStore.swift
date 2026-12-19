@@ -67,28 +67,29 @@ final class SettingsStore {
 
   private static func migrateModelDefaults(in defaults: UserDefaults) {
     guard defaults.integer(forKey: modelDefaultsMigrationKey) < 1 else { return }
-    let previousDefaults: [(key: String, model: String, prices: (String, String)?)] = [
-      ("GEMINI_LIVE_MODEL", "gemini-3.5-transcribe-live", ("3.50", "21.00")),
-      ("GEMINI_MODEL", "gemini-3.5-flash-lite", ("0.30", "2.50")),
+    let previousDefaults: [(key: String, model: String, prices: (Double, Double)?)] = [
+      ("GEMINI_LIVE_MODEL", "gemini-3.5-transcribe-live", (3.50, 21.00)),
+      ("GEMINI_MODEL", "gemini-3.5-flash-lite", (0.30, 2.50)),
       ("ANALYZE_MODEL", "gemini-3.7-flash", nil),
-      ("POST_PROCESS_MODEL", "gemini-3.5-flash-lite", ("0.30", "2.50")),
+      ("POST_PROCESS_MODEL", "gemini-3.5-flash-lite", (0.30, 2.50)),
     ]
     let shipped = Dictionary(
       uniqueKeysWithValues: SettingCatalog.all.map {
         ($0.key, $0.defaultValue)
       })
     for previous in previousDefaults {
-      guard defaults.object(forKey: previous.key) as? String == previous.model,
+      let storedModel = defaults.object(forKey: previous.key)
+      guard storedModel == nil || storedModel as? String == previous.model,
         let model = shipped[previous.key]
       else { continue }
       if let prices = previous.prices, let keys = priceKeys(for: previous.key),
-        defaults.object(forKey: keys.input) as? String == prices.0,
-        defaults.object(forKey: keys.output) as? String == prices.1
+        defaults.string(forKey: keys.input).flatMap({ Double($0) }) == prices.0,
+        defaults.string(forKey: keys.output).flatMap({ Double($0) }) == prices.1
       {
         defaults.set(shipped[keys.input], forKey: keys.input)
         defaults.set(shipped[keys.output], forKey: keys.output)
       }
-      defaults.set(model, forKey: previous.key)
+      if storedModel != nil { defaults.set(model, forKey: previous.key) }
     }
     defaults.set(1, forKey: modelDefaultsMigrationKey)
   }

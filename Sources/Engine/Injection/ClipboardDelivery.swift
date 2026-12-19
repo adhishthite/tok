@@ -13,7 +13,7 @@ struct ClipboardDelivery {
   var paste:
     (
       _ text: String, _ restorePrevious: Bool, _ completionSound: Bool, _ appendSpace: Bool,
-      _ shouldDispatch: () -> Bool
+      _ shouldDispatch: @escaping () -> Bool
     ) -> TextInjector.InjectionResult = {
       TextInjector.inject(
         text: $0, restorePreviousClipboard: $1, completionSound: $2, appendSpace: $3,

@@ -3,13 +3,7 @@
 
 public enum ModelCapabilities {
   public static func isDedicatedSTT(_ model: String) -> Bool {
-    switch model {
-    case "gemini-transcribe-live-1", "gemini-3.5-transcribe-live",
-      "gemini-transcribe-1", "gemini-3.5-transcribe":
-      true
-    default:
-      false
-    }
+    model.lowercased().contains("transcribe")
   }
 
   public static func isGemini4Family(_ model: String) -> Bool {

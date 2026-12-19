@@ -34,7 +34,8 @@ final class ClipboardDeliveryRecorder: @unchecked Sendable {
         completion(self.snapshotReady)
       },
       paste: { text, restore, _, appendSpace, shouldDispatch in
-        let allowed = shouldDispatch()
+        // Match the checks before writing the clipboard and before posting the key.
+        let allowed = shouldDispatch() && shouldDispatch()
         self.record("paste:\(text) restore=\(restore) space=\(appendSpace) allowed=\(allowed)")
         return TextInjector.InjectionResult(
           outcome: allowed ? .dispatched : .dispatchCancelled, latencyMs: 1)

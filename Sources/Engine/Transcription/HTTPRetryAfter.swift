@@ -26,6 +26,7 @@ enum HTTPRetryAfter {
     if let date = formatter.date(from: value) { return max(0, date.timeIntervalSince(now)) }
 
     formatter.dateFormat = "EEE MMM d HH:mm:ss yyyy"
-    return formatter.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
+    let asctime = value.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+    return formatter.date(from: asctime).map { max(0, $0.timeIntervalSince(now)) }
   }
 }

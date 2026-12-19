@@ -41,6 +41,7 @@ final class RESTResponseTests: XCTestCase {
       (EngineConfiguration().geminiModel, true, true),
       ("gemini-transcribe-1", false, true),
       ("gemini-3.5-transcribe", false, true),
+      ("gemini-Transcribe-2-preview", false, true),
       ("gemini-3.5-flash-lite", false, false),
       ("gemini-helium", false, false),
     ] {
@@ -69,7 +70,29 @@ final class RESTResponseTests: XCTestCase {
         XCTAssertEqual(parts.count, 2)
         XCTAssertNotNil(body["systemInstruction"])
         XCTAssertNil(generation["audioTranscriptionConfig"])
+        if model == "gemini-3.5-flash-lite" {
+          XCTAssertEqual(generation["temperature"] as? Int, 0)
+          XCTAssertNil(generation["thinkingConfig"])
+        }
       }
+    }
+  }
+
+  func testGemini4FallbackUsesLowestSupportedThinkingLevel() throws {
+    for (model, thinkingLevel) in [("gemini-helium", "MINIMAL"), ("gemini-4-hydrogen", "LOW")] {
+      let data = try GeminiRestClient.requestBody(
+        audio: (Data([1, 2, 3]), "audio/flac"), model: model,
+        languageCodes: [], customVocabulary: [], smartTranscription: false)
+      let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      let generation = try XCTUnwrap(body["generationConfig"] as? [String: Any])
+      XCTAssertNil(generation["temperature"])
+      XCTAssertEqual(
+        generation["thinkingConfig"] as? [String: String],
+        [
+          "thinkingLevel": thinkingLevel
+        ])
+      XCTAssertEqual(generation["maxOutputTokens"] as? Int, 32_768)
+      XCTAssertEqual(body["cacheControl"] as? [String: String], ["mode": "OFF"])
     }
   }
 
@@ -90,7 +113,7 @@ final class RESTResponseTests: XCTestCase {
     let now = Date(timeIntervalSince1970: 784_111_772)
     for header in [
       "5", "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT",
-      "Sun Nov  6 08:49:37 1994",
+      "Sun Nov 6 08:49:37 1994", "Sun Nov  6 08:49:37 1994", "Sun Nov   6 08:49:37 1994",
     ] {
       XCTAssertEqual(HTTPRetryAfter.delay(header, now: now), 5, header)
     }

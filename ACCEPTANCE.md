@@ -77,7 +77,6 @@ ground truth rather than treating Tok's output as correct.
 
 ## Post-dictation microphone hold
 
-Run this gate once the dictation engine connects the setting to capture.
 With Keep microphone ready off and the post-dictation hold at 0 seconds,
 check that the microphone indicator clears after dictation. Set the hold
 to 25 seconds and check that the indicator remains visible during the

@@ -120,7 +120,7 @@ public struct TextInjector {
 
   static func injectAsync(
     text: String, restorePreviousClipboard: Bool = true, completionSound: Bool = true,
-    appendSpace: Bool = false, shouldDispatch: () -> Bool = { true },
+    appendSpace: Bool = false, shouldDispatch: @escaping () -> Bool = { true },
     completion: @escaping (InjectionResult) -> Void
   ) {
     let start = ProcessInfo.processInfo.systemUptime
@@ -184,52 +184,65 @@ public struct TextInjector {
       return
     }
 
-    // This reports event dispatch, not confirmation that the destination consumed the text.
-    // pasteEvents does not emit a standalone synthetic modifier-down event.
-    // Revalidate changeCount on the serial key queue right before posting keyDown.
-    keyPressDispatcher.dispatch(
-      keyDown: keyDown,
-      keyUp: keyUp,
-      shouldPost: {
-        let clipboardMatches = mutationQueue.sync {
-          NSPasteboard.general.changeCount == ourChangeCount
-        }
-        return clipboardMatches
-          && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+    dispatchWrittenPaste(
+      payloadLength: payload.count, completionSound: completionSound,
+      shouldDispatch: {
+        shouldDispatch() && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
       },
-      completion: { dispatchOutcome in
+      clipboardMatches: {
+        mutationQueue.sync { pb.changeCount == ourChangeCount }
+      },
+      restore: previous.map { snapshot in
+        { restoreIfUnchanged(ourChangeCount: ourChangeCount, outcome: snapshot.contents) }
+      },
+      dispatch: { shouldPost, finished in
+        keyPressDispatcher.dispatch(
+          keyDown: keyDown, keyUp: keyUp, shouldPost: shouldPost, completion: finished)
+      },
+      completion: { completion(makeResult($0)) })
+  }
+
+  static func dispatchWrittenPaste(
+    payloadLength: Int, completionSound: Bool,
+    shouldDispatch: @escaping () -> Bool, clipboardMatches: @escaping () -> Bool,
+    restore: (() -> Void)?,
+    dispatch: (
+      _ shouldPost: @escaping () -> Bool, _ finished: @escaping (KeyPressDispatcher.Outcome) -> Void
+    ) -> Void,
+    completion: @escaping (Outcome) -> Void
+  ) {
+    // Recheck the caller's live delivery guard outside mutationQueue. Check the clipboard
+    // after it in case the focus lookup stalled while the user copied something else.
+    dispatch(
+      { shouldDispatch() && clipboardMatches() },
+      { dispatchOutcome in
+        if let restore {
+          if dispatchOutcome == .dispatched {
+            clipboardQueue.asyncAfter(
+              deadline: .now() + restoreDelay(forPayloadLength: payloadLength)
+            ) {
+              restore()
+            }
+          } else {
+            clipboardQueue.async { restore() }
+          }
+        }
+        // Dispatch confirms the key event was posted. The destination may still decline the paste.
         switch dispatchOutcome {
         case .dispatched:
-          if let previous = previous {
-            clipboardQueue.asyncAfter(
-              deadline: .now() + restoreDelay(forPayloadLength: payload.count)
-            ) {
-              restoreIfUnchanged(ourChangeCount: ourChangeCount, outcome: previous.contents)
-            }
-          }
           if completionSound { SoundManager.playCommitSound() }
-          completion(makeResult(.dispatched))
+          completion(.dispatched)
         case .cancelled:
-          if let previous = previous {
-            clipboardQueue.async {
-              restoreIfUnchanged(ourChangeCount: ourChangeCount, outcome: previous.contents)
-            }
-          }
-          completion(makeResult(.dispatchCancelled))
+          completion(.dispatchCancelled)
         case .failed:
-          if let previous = previous {
-            clipboardQueue.async {
-              restoreIfUnchanged(ourChangeCount: ourChangeCount, outcome: previous.contents)
-            }
-          }
-          completion(makeResult(.failed))
+          completion(.failed)
         }
       })
   }
 
   static func inject(
     text: String, restorePreviousClipboard: Bool = true, completionSound: Bool = true,
-    appendSpace: Bool = false, shouldDispatch: () -> Bool = { true }
+    appendSpace: Bool = false, shouldDispatch: @escaping () -> Bool = { true }
   ) -> InjectionResult {
     let semaphore = DispatchSemaphore(value: 0)
     var outcome = InjectionResult(outcome: .failed, latencyMs: 0)
