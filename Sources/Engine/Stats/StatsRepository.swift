@@ -6,14 +6,16 @@ import SQLite3
 
 /// Local dictation stats: one row of counts and timing per dictation, plus per-day word
 /// frequencies. Kept apart from history so totals survive history being off, pruned, or
-/// cleared. Transcripts are never written here. Each call opens its own connection on
-/// the serial queue, like `HistoryRepository`.
+/// cleared. Transcripts are never written here. The serial queue owns the connection.
 public final class StatsRepository: @unchecked Sendable {
   public static let fileName = "stats.db"
   public static let wordListLimit = 25
   public let url: URL
   private let queue = DispatchQueue(label: "com.adhishthite.tok.stats", qos: .utility)
   private let calendar: Calendar
+  private var connection: OpaquePointer?
+  private var identity: SQLiteFileIdentity?
+  private var sidecars: SQLiteFileSidecars?
   private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
   private static let schema = """
     CREATE TABLE IF NOT EXISTS dictations (
@@ -41,11 +43,17 @@ public final class StatsRepository: @unchecked Sendable {
     self.calendar = calendar
   }
 
-  /// Adds one settled turn. Total counts do not depend on word-usage tracking.
+  deinit {
+    if let connection { sqlite3_close(connection) }
+  }
+
+  /// Adds one settled turn and returns the number of successful words written. Total counts do not depend on word-usage tracking.
   /// Only successful dictations contribute individual words to the frequency lists.
-  public func record(_ turn: TurnRecord, trackWords: Bool, date: Date = Date()) async throws {
+  @discardableResult
+  public func record(_ turn: TurnRecord, trackWords: Bool, date: Date = Date()) async throws -> Int
+  {
     let day = StatsCalculator.dayKey(for: date, calendar: calendar)
-    try await withDatabase(create: true) { db in
+    return try await withDatabase(create: true) { db in
       guard let db else { throw StatsRepositoryError.databaseUnavailable }
       // Tokenized here, on the repository queue, so the transcript is read once and
       // only its normalized word counts ever reach the database.
@@ -86,6 +94,7 @@ public final class StatsRepository: @unchecked Sendable {
           }
         }
         try Self.execute(db, "COMMIT")
+        return turn.outcome == "success" ? tokens.count : 0
       } catch {
         sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
         throw error
@@ -129,8 +138,14 @@ public final class StatsRepository: @unchecked Sendable {
   public func clear() async throws {
     try await withDatabase(create: false) { db in
       guard let db else { return }
-      try Self.execute(
-        db, "BEGIN IMMEDIATE; DELETE FROM dictations; DELETE FROM word_days; COMMIT;")
+      try Self.execute(db, "BEGIN IMMEDIATE")
+      do {
+        try Self.execute(db, "DELETE FROM dictations; DELETE FROM word_days;")
+        try Self.execute(db, "COMMIT")
+      } catch {
+        sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        throw error
+      }
     }
   }
 
@@ -222,32 +237,52 @@ public final class StatsRepository: @unchecked Sendable {
     try await withCheckedThrowingContinuation { continuation in
       queue.async {
         do {
-          let path = self.url.path
-          let exists = FileManager.default.fileExists(atPath: path)
-          guard exists || create else {
-            continuation.resume(returning: try body(nil))
-            return
-          }
-          if !exists {
-            try FileManager.default.createDirectory(
-              at: self.url.deletingLastPathComponent(), withIntermediateDirectories: true,
-              attributes: [.posixPermissions: 0o700])
-          }
-          var handle: OpaquePointer?
-          let flags =
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0)
-          guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let db = handle else {
-            if let handle { sqlite3_close(handle) }
-            throw StatsRepositoryError.databaseUnavailable
-          }
-          defer { sqlite3_close(db) }
-          if !exists { chmod(path, 0o600) }
-          sqlite3_busy_timeout(db, 2000)
-          try Self.execute(db, "PRAGMA journal_mode=WAL;")
-          try Self.execute(db, Self.schema)
-          continuation.resume(returning: try body(db))
+          continuation.resume(returning: try body(self.openDatabase(create: create)))
         } catch { continuation.resume(throwing: error) }
       }
+    }
+  }
+
+  private func openDatabase(create: Bool) throws -> OpaquePointer? {
+    let currentIdentity = SQLiteFileIdentity(url: url)
+    if let connection {
+      if let currentIdentity, currentIdentity == identity { return connection }
+      sqlite3_close(connection)
+      self.connection = nil
+      identity = nil
+    }
+    try sidecars?.removeIfUnchanged()
+    sidecars = nil
+    guard currentIdentity != nil || create else { return nil }
+    if currentIdentity == nil {
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+    }
+    var handle: OpaquePointer?
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0)
+    guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let db = handle else {
+      if let handle { sqlite3_close(handle) }
+      throw StatsRepositoryError.databaseUnavailable
+    }
+    do {
+      guard let openedIdentity = SQLiteFileIdentity(url: url),
+        currentIdentity == nil || openedIdentity == currentIdentity
+      else { throw StatsRepositoryError.databaseUnavailable }
+      if currentIdentity == nil { chmod(url.path, 0o600) }
+      sqlite3_busy_timeout(db, 2000)
+      try Self.execute(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+      try Self.execute(db, Self.schema)
+      guard SQLiteFileIdentity(url: url) == openedIdentity else {
+        throw StatsRepositoryError.databaseUnavailable
+      }
+      identity = openedIdentity
+      sidecars = SQLiteFileSidecars(path: url.path)
+      connection = db
+      return db
+    } catch {
+      sqlite3_close(db)
+      throw error
     }
   }
 

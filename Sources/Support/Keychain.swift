@@ -7,17 +7,40 @@ import Security
 enum Keychain {
   private static let service = "com.adhishthite.tok"
   private static let account = "gemini-api-key"
+  enum APIKeyState: Equatable, Sendable {
+    case available(String)
+    case signedOut
+    case unavailable(status: OSStatus)
+  }
+
+  private static let readCache = KeychainReadCache { copyAPIKey() }
+
+  static func apiKeyState(bypassCache: Bool = false) -> APIKeyState {
+    readCache.state(bypassCache: bypassCache)
+  }
+
+  static func invalidateCache() { readCache.invalidateCache() }
+
   static func readAPIKey() throws -> String? {
+    switch apiKeyState() {
+    case .available(let key): key
+    case .signedOut: nil
+    case .unavailable(let status): throw KeychainError(status: status)
+    }
+  }
+
+  private static func copyAPIKey() -> APIKeyState {
     var query = baseQuery
     query[kSecReturnData as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     var result: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = result as? Data else {
-      throw KeychainError(status: status)
+    if status == errSecItemNotFound { return .signedOut }
+    guard status == errSecSuccess else { return .unavailable(status: status) }
+    guard let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
+      return .unavailable(status: errSecDecode)
     }
-    return String(data: data, encoding: .utf8)
+    return .available(key)
   }
   static func saveAPIKey(_ value: String) throws {
     let data = Data(value.utf8)
@@ -32,6 +55,7 @@ enum Keychain {
     } else if status != errSecSuccess {
       throw KeychainError(status: status)
     }
+    invalidateCache()
   }
   /// Deletes the key that builds 15 and earlier stored for the removed TypeSafe integration,
   /// so no third-party credential outlives the feature. Best effort: a missing item or a

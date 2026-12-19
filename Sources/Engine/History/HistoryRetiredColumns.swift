@@ -33,24 +33,35 @@ public enum HistoryRetiredColumns {
     remove(from: db)
   }
 
+  static func hasAny(in db: OpaquePointer) -> Bool {
+    columns.contains { hasColumn(db, table: $0.table, column: $0.column) }
+  }
+
   /// Drops every retired column that is present. A failure is logged and retried on the next
   /// open. `secure_delete` zeroes the freed pages so the old values do not stay in the file.
-  static func remove(from db: OpaquePointer) {
+  /// Returns true when no retired columns remain.
+  @discardableResult
+  static func remove(from db: OpaquePointer) -> Bool {
     let present = columns.filter { hasColumn(db, table: $0.table, column: $0.column) }
-    guard !present.isEmpty else { return }
+    guard !present.isEmpty else { return true }
     sqlite3_exec(db, "PRAGMA secure_delete=ON;", nil, nil, nil)
+    var allDropped = true
     for (table, column) in present {
       if sqlite3_exec(db, "ALTER TABLE \(table) DROP COLUMN \(column)", nil, nil, nil) != SQLITE_OK
       {
+        allDropped = false
         Log.warn(
           "HISTORY",
           "Could not drop retired column \(table).\(column): \(String(cString: sqlite3_errmsg(db)))"
         )
       }
     }
-    sqlite3_exec(
-      db, "UPDATE corrections SET source = 'ax_readback' WHERE source = 'ax_readback_jev'",
-      nil, nil, nil)
+    if HistorySchema.tableExists("corrections", in: db) {
+      sqlite3_exec(
+        db, "UPDATE corrections SET source = 'ax_readback' WHERE source = 'ax_readback_jev'",
+        nil, nil, nil)
+    }
+    return allDropped && !hasAny(in: db)
   }
 
   private static func hasColumn(_ db: OpaquePointer, table: String, column: String) -> Bool {

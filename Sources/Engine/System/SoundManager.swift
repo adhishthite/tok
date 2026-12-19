@@ -1,38 +1,53 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
-import AppKit
+import AVFoundation
+import Foundation
 
-final class SoundManager {
-  private static let queue = DispatchQueue(label: "com.adhishthite.tok.sounds", qos: .userInitiated)
-  private static let sounds: [String: NSSound] = {
-    var loaded: [String: NSSound] = [:]
-    for name in ["ready", "end", "complete", "lock", "error"] {
-      let url =
-        Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds")
-        ?? Bundle.main.url(forResource: name, withExtension: "wav")
-      if let url, let sound = NSSound(contentsOf: url, byReference: false) { loaded[name] = sound }
-    }
-    return loaded
-  }()
+/// Players are owned by the serial queue and loaded on the first request for each sound.
+final class SoundManager: @unchecked Sendable {
+  private static let shared = SoundManager()
+  private let queue: DispatchQueue
+  private let load: @Sendable (String) -> AVAudioPlayer?
+  private var players: [String: AVAudioPlayer] = [:]
 
-  static func prepare() { queue.async { _ = sounds } }
-  static func playStartSound() { play("ready", volume: 0.35) }
+  init(
+    queue: DispatchQueue = DispatchQueue(label: "com.adhishthite.tok.sounds", qos: .userInitiated),
+    load: @escaping @Sendable (String) -> AVAudioPlayer? = { SoundManager.loadPlayer($0) }
+  ) {
+    self.queue = queue
+    self.load = load
+  }
+
+  // Engine startup still calls this. Individual play requests load their own player.
+  static func prepare() {}
+
+  static func playStartSound() { shared.play("ready", volume: 0.35) }
   static func playReleaseSound(volumeScale: Float = 1) {
-    play("end", volume: min(0.6, 0.25 * volumeScale))
+    shared.play("end", volume: min(0.6, 0.25 * volumeScale))
   }
   static func playLockSound(volumeScale: Float = 1) {
-    play("lock", volume: min(0.7, 0.35 * volumeScale))
+    shared.play("lock", volume: min(0.7, 0.35 * volumeScale))
   }
-  static func playCommitSound() { play("complete", volume: 0.25) }
-  static func playErrorSound() { play("error", volume: 0.4) }
+  static func playCommitSound() { shared.play("complete", volume: 0.25) }
+  static func playErrorSound() { shared.play("error", volume: 0.4) }
 
-  private static func play(_ name: String, volume: Float) {
+  func play(_ name: String, volume: Float) {
     queue.async {
-      guard let sound = sounds[name] else { return }
-      sound.stop()
-      sound.volume = volume
-      sound.play()
+      guard let player = self.players[name] ?? self.load(name) else { return }
+      self.players[name] = player
+      player.stop()
+      player.currentTime = 0
+      player.volume = volume
+      player.play()
     }
+  }
+
+  private static func loadPlayer(_ name: String) -> AVAudioPlayer? {
+    let url =
+      Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds")
+      ?? Bundle.main.url(forResource: name, withExtension: "wav")
+    guard let url else { return nil }
+    return try? AVAudioPlayer(contentsOf: url)
   }
 }

@@ -14,9 +14,10 @@ import SQLite3
 final class ClipboardPreparation<Contents> {
 
   let lock = NSLock()
-  let queue = DispatchQueue(label: "com.adhishthite.tok.clipboard", qos: .utility)
+  let queue: DispatchQueue
   let version: () -> Int
   let read: () -> Contents?
+  private let isRestorable: (Contents) -> Bool
   var generation: UInt64 = 0
   private var requested = false
   var running = false
@@ -25,9 +26,17 @@ final class ClipboardPreparation<Contents> {
   var prepared: Snapshot?
   var waiters: [UUID: (Bool) -> Void] = [:]
 
-  init(version: @escaping () -> Int, read: @escaping () -> Contents?) {
+  init(
+    version: @escaping () -> Int,
+    read: @escaping () -> Contents?,
+    queue: DispatchQueue = DispatchQueue(
+      label: "com.adhishthite.tok.clipboard", qos: .userInitiated),
+    isRestorable: @escaping (Contents) -> Bool = { _ in true }
+  ) {
     self.version = version
     self.read = read
+    self.queue = queue
+    self.isRestorable = isRestorable
   }
 
   func prepare() {
@@ -60,29 +69,33 @@ final class ClipboardPreparation<Contents> {
     generation &+= 1
     requested = false
     lock.unlock()
-    return snapshot?.version == currentVersion ? snapshot : nil
+    guard let snapshot = snapshot, snapshot.version == currentVersion,
+      isRestorable(snapshot.contents)
+    else { return nil }
+    return snapshot
   }
 
   func awaitPrepared(timeout: Double, completion: @escaping (Bool) -> Void) {
     let currentVersion = version()
     let id = UUID()
     lock.lock()
-    let ready = prepared?.version == currentVersion
-    if !ready { waiters[id] = completion }
-    let start = !ready && !running
-    if !ready && (!reading || readingGeneration != generation) && !requested {
+    let cached = prepared?.version == currentVersion ? prepared : nil
+    let alreadyEvaluated = cached != nil
+    if !alreadyEvaluated { waiters[id] = completion }
+    let start = !alreadyEvaluated && !running
+    if !alreadyEvaluated && (!reading || readingGeneration != generation) && !requested {
       generation &+= 1
       prepared = nil
       requested = true
     }
     if start { running = true }
     lock.unlock()
-    if ready {
-      completion(true)
+    if let cached = cached {
+      completion(isRestorable(cached.contents))
       return
     }
     if start { queue.async { self.run() } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + max(0, timeout)) {
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(0, timeout)) {
       self.lock.lock()
       let callback = self.waiters.removeValue(forKey: id)
       self.lock.unlock()
@@ -109,16 +122,18 @@ final class ClipboardPreparation<Contents> {
       lock.lock()
       reading = false
       let current = token == generation
+      var stored: Contents?
       if current, before == after, let contents = contents {
         prepared = Snapshot(version: before, contents: contents)
+        stored = contents
       }
       // Retry a concurrent user copy only while a bounded waiter still needs a snapshot.
       let retry = current && before != after && !waiters.isEmpty
       if retry { requested = true }
       let callbacks = current && !retry ? Array(waiters.values) : []
       if current && !retry { waiters.removeAll() }
-      let ready = prepared != nil
       lock.unlock()
+      let ready = stored.map(isRestorable) ?? false
       for callback in callbacks { callback(ready) }
     }
   }
