@@ -69,6 +69,21 @@ enum DirectAudio {
     }
   }
 
+  /// One turn's audio: the pre-roll that arrives at once, then lead-in, speech over room tone,
+  /// and the quiet tail at real-time pace.
+  static func turn(
+    speech: [Float], preRollMs: Double, leadMs: Double, tailMs: Double,
+    using rng: inout SeededGenerator
+  ) -> (preRoll: [Float], paced: [Float]) {
+    var speechWithTone = speech
+    addNoise(to: &speechWithTone, using: &rng)
+    let preRoll = noise(milliseconds: preRollMs, using: &rng)
+    let paced =
+      noise(milliseconds: leadMs, using: &rng) + speechWithTone
+      + noise(milliseconds: tailMs, using: &rng)
+    return (preRoll, paced)
+  }
+
   static func pcm16(_ samples: [Float]) -> Data {
     var data = Data(capacity: samples.count * 2)
     for sample in samples {

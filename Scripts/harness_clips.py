@@ -8,7 +8,8 @@ Reads Tools/Harness/phrases.json, renders each phrase in several accent, voice, 
 model variants (Gemini 3.8 Flash TTS and Flash-Lite TTS alternate), trims and
 peak-normalizes the audio, and validates each clip by transcribing it once over REST.
 A clip whose validation transcript misses too many words is regenerated, so a TTS
-mistake is never scored later as an engine mistake.
+mistake is never scored later as an engine mistake. The validator model is pinned here,
+apart from the app's own GEMINI_MODEL: set --validator-model or HARNESS_VALIDATOR_MODEL.
 
 Output: build/harness/clips/<clip_id>.wav and build/harness/clips/manifest.json.
 The API key is read from GEMINI_API_KEY or the repo .env by key name. It is never
@@ -40,7 +41,12 @@ PHRASES = ROOT / "Tools" / "Harness" / "phrases.json"
 OUT = ROOT / "build" / "harness" / "clips"
 API = "https://generativelanguage.googleapis.com/v1beta/models"
 
+# The 3.8 TTS models stay: no Gemini 4 TTS model exists yet.
 TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
+# A general model that follows a text prompt. GEMINI_MODEL is never read for this: it names a
+# dedicated speech-to-text model, and a validator that changes with the app's backup route
+# would also make clip banks incomparable.
+DEFAULT_VALIDATOR_MODEL = "gemini-helium"
 VOICES = (
     "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr",
     "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
@@ -140,6 +146,32 @@ def env_value(name: str, default: str) -> str:
             if sep and key.strip() == name and value.strip():
                 return value.strip().strip("'\"")
     return default
+
+
+def validator_model(override: str | None = None) -> str:
+    """The clip validator: the flag, then HARNESS_VALIDATOR_MODEL, then the pinned default."""
+    model = (
+        override
+        or os.environ.get("HARNESS_VALIDATOR_MODEL", "").strip()
+        or env_value("HARNESS_VALIDATOR_MODEL", DEFAULT_VALIDATOR_MODEL)
+    )
+    if "transcribe" in model:
+        sys.exit(f"{model} is a dedicated speech-to-text model and cannot validate clips.")
+    return model
+
+
+def validation_body(model: str, wav: bytes) -> dict:
+    body = {
+        "contents": [{"parts": [
+            {"text": "Transcribe this audio verbatim, in its original language and "
+             "script. Output only the transcript."},
+            {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode()}},
+        ]}],
+    }
+    # The engine leaves temperature out for the Gemini 4 family (ModelCapabilities.swift).
+    if not (model == "gemini-helium" or model.startswith("gemini-4-")):
+        body["generationConfig"] = {"temperature": 0}
+    return body
 
 
 def post(model: str, body: dict, key: str, timeout: float = 120) -> dict:
@@ -327,18 +359,7 @@ def render(clip: dict, key: str, validate_model: str) -> dict:
         audio.writeframes(pcm.tobytes())
     wav = buffer.getvalue()
 
-    validation = post(
-        validate_model,
-        {
-            "contents": [{"parts": [
-                {"text": "Transcribe this audio verbatim, in its original language and "
-                 "script. Output only the transcript."},
-                {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode()}},
-            ]}],
-            "generationConfig": {"temperature": 0},
-        },
-        key,
-    )
+    validation = post(validate_model, validation_body(validate_model, wav), key)
     heard = "".join(
         p.get("text", "") for p in validation["candidates"][0]["content"].get("parts", [])
     ).strip()
@@ -400,10 +421,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=38)
     parser.add_argument("--limit", type=int, help="only the first N clips (smoke test)")
     parser.add_argument("--force", action="store_true", help="regenerate existing clips")
+    parser.add_argument("--validator-model",
+                        help="model that checks each clip (default: HARNESS_VALIDATOR_MODEL, "
+                        f"then {DEFAULT_VALIDATOR_MODEL})")
     args = parser.parse_args(argv)
 
+    validate_model = validator_model(args.validator_model)
     key = api_key()
-    validate_model = env_value("GEMINI_MODEL", "gemini-3.5-flash-lite")
     clips = plan(json.loads(PHRASES.read_text()), args.variants, args.seed)
     if args.limit:
         clips = clips[: args.limit]

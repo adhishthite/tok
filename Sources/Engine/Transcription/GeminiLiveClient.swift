@@ -252,6 +252,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var serverCompletionReceived = false
   /// commitTurn() was called for the open turn, possibly before beginCommit can run.
   private var commitRequested = false
+  // Hybrid VAD only, all under `lock`. The service can finalize text while the key is still held.
+  /// What was sent this turn, to tell whether anything was said after a final.
+  private var speechTracker = LiveSpeechTracker()
+  /// Where in the sent audio the latest final arrived during the hold. Nil when none did, or
+  /// when interim text since then shows that speech continued.
+  private var holdFinalPosition: Int?
+  /// The service completed a turn of its own before it answered the commit, so the next final
+  /// opens a new one.
+  private var serverSegmentEnded = false
+  /// Decided once at commit: the text finalized during the hold already covers everything said.
+  private var holdFinalIsComplete = false
+  /// Decided once at commit: speech followed that final, so its text alone must not be pasted.
+  private var speechAwaitsFinal = false
   var isCommitting: Bool = false
   var hasFiredTurnCompletion: Bool = false
   var turnCompletion:
@@ -284,6 +297,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var usesManualActivity: Bool {
     !model.contains("transcribe") || vadMode == "manual"
   }
+
+  /// Experimental arm (VAD_MODE=hybrid): server speech detection stays on, so text can be final
+  /// before the key is released, and the release is signalled with audioStreamEnd alone.
+  private var usesHybridVad: Bool { model.contains("transcribe") && vadMode == "hybrid" }
+
+  /// Whether an explicit end signal owes this client an authoritative final, so that interim
+  /// text gets the longer wait before it is trusted.
+  private var expectsFinalAfterCommit: Bool { usesManualActivity || usesHybridVad }
 
   // Only the transcribe model in SMART mode carries text from one turn into the next.
   // VERBATIM finals cover the current segment alone, so those sessions are reused as before.
@@ -589,7 +610,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
         ]
       default:
-        // "auto": stock server-side VAD, no realtimeInputConfig sent.
+        // "auto" and "hybrid": stock server-side VAD, no realtimeInputConfig sent. Hybrid
+        // differs in how a turn ends, not in its setup.
         break
       }
 
@@ -1084,6 +1106,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       if let newText = updatedText {
         let now = ProcessInfo.processInfo.systemUptime
         self.lastTokenReceivedTime = now
+        if usesHybridVad {
+          if !isCommitting {
+            holdFinalPosition = isFinalTranscription ? speechTracker.position : nil
+          }
+          // Anything that arrives after the commit decides the turn under the ordinary rules.
+          holdFinalIsComplete = false
+          if isFinalTranscription { speechAwaitsFinal = false }
+        }
         if self.isCommitting {
           self.lastPostCommitTokenTime = now
           // Round-trip split: commit_to_final_ms is defined as the last
@@ -1126,8 +1156,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         (serverContent["generationComplete"] as? Bool)
         ?? (serverContent["generationComplete"] != nil)
 
+      // Under hybrid VAD a completion can belong to a segment that ended before the release,
+      // even when it arrives after it. Only one that follows a post-commit final answers the
+      // commit.
+      let answersCommit = !usesHybridVad || lastPostCommitFinalTime != nil
+      if isTurnComplete, !answersCommit { serverSegmentEnded = true }
       if (isTurnComplete || isGenComplete) && isCommitting && !turnHasAudioGap
-        && !hasFiredTurnCompletion
+        && !hasFiredTurnCompletion && answersCommit
       {
         serverCompletionReceived = true
         commitToTurnCompleteMs = (ProcessInfo.processInfo.systemUptime - turnCommitTime) * 1000.0
@@ -1206,7 +1241,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       if quietRescheduleIsFinal {
         delay = Self.settleFinalGrace + Self.settleTimerCushion
       } else {
-        let quiet = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+        let quiet =
+          expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
         delay =
           max(quiet, Self.settleMinPostCommitWait - elapsedSinceCommit) + Self.settleTimerCushion
       }
@@ -1284,6 +1320,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       committedTranscript = ""
       interimTranscript = ""
       lastPostCommitFinalTime = nil
+      holdFinalPosition = nil
+      holdFinalIsComplete = false
       return (false, false)
     }
     applySmartFinalTranscriptionLocked(remainder)
@@ -1296,8 +1334,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// session-prefix rules, it replaces the turn's text wholesale, which drops no words.
   /// Anything else keeps the ordinary segment rules, since a final that covers only its own
   /// segment would lose earlier speech if it replaced the turn's text. Caller holds `lock`.
+  ///
+  /// After the service completed a turn of its own during a hybrid hold, the next final is the
+  /// whole updated document, so it replaces the text even where a spoken edit rewrote it.
   private func applySmartFinalTranscriptionLocked(_ text: String) {
-    if !committedTranscript.isEmpty,
+    if serverSegmentEnded {
+      serverSegmentEnded = false
+      committedTranscript = text
+      interimTranscript = ""
+    } else if !committedTranscript.isEmpty,
       Self.strippingSessionPrefix(text, committed: committedTranscript) != nil
     {
       committedTranscript = text
@@ -1494,15 +1539,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       settleWithText = hasResult && (now - finalTime) >= Self.settleFinalGrace
       firedRule = "final_grace"
     } else if let postTime = postCommitTokenTime {
-      // Only speculative interims so far. In manual-activity mode a final is expected,
+      // Only speculative interims so far. After an explicit end signal a final is expected,
       // so wait longer before pasting speculation; otherwise use the tight quiet window.
-      let quietWindow = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+      let quietWindow =
+        expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
       let quietSincePostToken = now - postTime
       settleWithText =
         elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
         && quietSincePostToken >= quietWindow
       firedRule = "quiet_window"
-    } else if hasResult && elapsedCommit >= Self.settleInitialWaitWithoutTokens {
+    } else if holdFinalIsComplete {
+      settleWithText = hasResult
+      firedRule = "pre_release_final"
+    } else if hasResult && !speechAwaitsFinal
+      && elapsedCommit >= Self.settleInitialWaitWithoutTokens
+    {
       settleWithText = true
       firedRule = "initial_wait"
     }
@@ -1510,6 +1561,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     let timedOut = !settleWithText && elapsedCommit >= Self.settleMaxWait
     guard settleWithText || timedOut else {
       lock.unlock()
+      return
+    }
+    if timedOut, speechAwaitsFinal {
+      // The words after the last final never came back. Failing hands the whole recording to
+      // the backup route instead of pasting a transcript known to be short.
+      let epoch = connectionID
+      lock.unlock()
+      connectionFailed(
+        epoch: epoch,
+        error: NSError(
+          domain: "Tok", code: -4,
+          userInfo: [NSLocalizedDescriptionKey: "Live transcription missed the end of the turn."]))
       return
     }
 
@@ -1625,6 +1688,11 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     // connect() only flags a change while a turn is open, and this one opened just after.
     self.turnConnectionChanged = rotatedAtStart
     self.turnLastCumulativeServerFinal = nil
+    self.speechTracker = LiveSpeechTracker()
+    self.holdFinalPosition = nil
+    self.serverSegmentEnded = false
+    self.holdFinalIsComplete = false
+    self.speechAwaitsFinal = false
     self.commitToLastSendMs = nil
     self.commitToFirstMsgMs = nil
     self.commitToFinalMs = nil
@@ -1789,6 +1857,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   }
 
   func sendAudioChunk(_ pcmChunk: Data) {
+    if usesHybridVad {
+      let levels = LiveSpeechTracker.levels(pcm: pcmChunk)
+      lock.lock()
+      if turnOpen { speechTracker.append(levels) }
+      lock.unlock()
+    }
     sendTurnMessage(Self.audioChunkFrame(pcmChunk))
   }
 
@@ -1841,6 +1915,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     self.lastPostCommitFinalTime = nil
     self.turnCompletion = completion
     self.hasFiredTurnCompletion = false
+    if let position = holdFinalPosition {
+      speechAwaitsFinal = speechTracker.hasSpeech(after: position)
+      holdFinalIsComplete = !speechAwaitsFinal
+    }
     let admitted = admitWritesLocked(frames)
     let terminalWrites = turnWrites
     lock.unlock()
@@ -1861,7 +1939,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// models are never aligned: clientContent.turnComplete is what triggers their generation.
   /// The order matters: audioStreamEnd flushes the encoder first, so all buffered audio lands
   /// inside the activity window that activityEnd closes.
+  /// Hybrid VAD always ends with audioStreamEnd alone: activity markers belong to sessions with
+  /// server detection turned off.
   private var terminalFrames: [String] {
+    if usesHybridVad { return [Self.audioStreamEndFrame] }
     let aligned = endpointAligned && model.contains("transcribe")
     var frames: [String] = []
     if !(aligned && usesManualActivity) { frames.append(Self.audioStreamEndFrame) }
@@ -1889,7 +1970,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     if let final = lastPostCommitFinalTime {
       initialDelay = max(0, Self.settleFinalGrace - (commitWritesCompletedAt - final))
     } else if let token = lastPostCommitTokenTime {
-      let quiet = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+      let quiet = expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
       initialDelay = max(Self.settleMinPostCommitWait, quiet - (commitWritesCompletedAt - token))
     }
     let initialItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }

@@ -368,6 +368,90 @@ class GroupingAndFilteringTests(unittest.TestCase):
                 self.assertEqual(stats["n"], 1)
 
 
+class PressAndMeteringTests(unittest.TestCase):
+    EXTRA_COLUMNS = (
+        ("tokens_metered", "INTEGER"),
+        ("socket_state_at_keydown", "TEXT"),
+    )
+
+    def _report(self, rows, argv=(), columns=EXTRA_COLUMNS):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.db"
+            conn = sqlite3.connect(path)
+            conn.execute(FULL_SCHEMA_SQL)
+            for name, kind in columns:
+                conn.execute(f"ALTER TABLE transcriptions ADD COLUMN {name} {kind}")
+            for row in rows:
+                marks = ", ".join("?" for _ in row)
+                conn.execute(
+                    f"INSERT INTO transcriptions ({', '.join(row)}) VALUES ({marks})",
+                    list(row.values()),
+                )
+            conn.commit()
+            conn.close()
+            return turn_report.run_report(
+                turn_report.parse_args(["--db", str(path), *argv])
+            )
+
+    def test_refused_presses_count_in_the_denominator_but_not_the_cohort(self):
+        rows = [base_row(), base_row(), base_row(outcome="cancelled")]
+        rows += [base_row(outcome="busy_press", total_ms=None) for _ in range(2)]
+        rows += [base_row(outcome="rejected_press", total_ms=None)]
+        rows += [base_row(outcome="busy_press", experiment_tag="other")]
+        report = self._report(rows, ["--tag", "control"])
+        self.assertEqual(report["cohort_count"], 2)
+        self.assertEqual(
+            report["presses"],
+            {
+                "presses": 6,
+                "busy_press": 2,
+                "rejected_press": 1,
+                "accepted": 3,
+                "success": 2,
+                "success_share": 100.0 * 2 / 6,
+            },
+        )
+        self.assertIn("busy_press", turn_report.render_text(report))
+
+    def test_databases_without_refused_presses_say_so(self):
+        report = self._report([base_row()])
+        self.assertIsNone(report["presses"]["busy_press"])
+        self.assertTrue(any("no refused presses" in note for note in report["notes"]))
+
+    def test_metered_share_is_over_successes(self):
+        rows = [
+            base_row(tokens_metered=1),
+            base_row(tokens_metered=1),
+            base_row(tokens_metered=0),
+            base_row(),
+            base_row(outcome="error", tokens_metered=1),
+        ]
+        for argv in ([], ["--all-outcomes"]):
+            report = self._report(rows, argv)
+            self.assertEqual(
+                report["token_metering"], {"success": 4, "metered": 2, "share": 50.0}
+            )
+        self.assertIn("Token metering", turn_report.render_text(report))
+
+    def test_missing_metering_column_is_noted(self):
+        report = self._report([base_row()], columns=())
+        self.assertIsNone(report["token_metering"])
+        self.assertTrue(any("tokens_metered" in note for note in report["notes"]))
+
+    def test_parked_sockets_are_a_group_of_their_own(self):
+        rows = [
+            base_row(socket_state_at_keydown="ready"),
+            base_row(socket_state_at_keydown="parked", total_ms=800.0),
+            base_row(socket_state_at_keydown="parked", total_ms=900.0),
+        ]
+        groups = dict(self._report(rows)["groups"]["socket_state_at_keydown"])
+        self.assertEqual(groups["parked"]["n"], 2)
+        self.assertEqual(groups["parked"]["median_total_ms"], 850.0)
+        self.assertEqual(groups["ready"]["n"], 1)
+
+
 class WarmWindowOrderingTests(unittest.TestCase):
     def test_gap_uses_previous_row_in_whole_table_not_previous_cohort_row(self):
         import tempfile

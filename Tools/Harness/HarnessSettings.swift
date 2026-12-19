@@ -110,7 +110,40 @@ enum HarnessSettings {
     values["GEMINI_API_KEY"] = apiKey
     var configuration = EngineConfiguration.load(values: values, vocabularyText: vocabulary)
     configuration.buildId = buildId
+    // Set directly as well: a settings catalog that does not list the arm's mode drops it, and
+    // the arm would then measure the baseline a second time under another name.
+    if let mode = arm.overrides["VAD_MODE"] { configuration.vadMode = mode }
     return configuration
+  }
+
+  /// Configurations by arm name for the runners that write no history.
+  static func configurations(
+    arms: [HarnessArm], owner: [String: String], apiKey: String, buildId: String,
+    vocabulary: String?
+  ) -> [String: EngineConfiguration] {
+    Dictionary(
+      uniqueKeysWithValues: arms.map {
+        (
+          $0.name,
+          configuration(
+            arm: $0, owner: owner, apiKey: apiKey, historyPath: "", buildId: buildId,
+            vocabulary: vocabulary)
+        )
+      })
+  }
+
+  /// Whether a path is the installed app's own history, or sits beside it. Benchmarks take a
+  /// fixture, never the owner's dictations.
+  static func isAppHistory(_ path: String, owner: [String: String]) -> Bool {
+    func resolved(_ path: String) -> URL {
+      URL(fileURLWithPath: NSString(string: path).expandingTildeInPath).resolvingSymlinksInPath()
+    }
+    let file = resolved(path)
+    if let configured = owner["HISTORY_DB"], !configured.isEmpty, resolved(configured) == file {
+      return true
+    }
+    let support = resolved("~/Library/Application Support/Tok").path
+    return file.path.lowercased().hasPrefix(support.lowercased() + "/")
   }
 
   /// The settings that differ between arms or matter for reading results, for the run log.

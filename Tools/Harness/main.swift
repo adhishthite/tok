@@ -7,6 +7,7 @@ import TokEngine
 // Tok latency harness: real capture, real Live and REST routes, synthesized key presses,
 // TTS clips played through the built-in speakers. No hotkey, clipboard, or paste.
 // Results: build/harness/runs/<run>.jsonl and build/harness/history.db.
+// The --direct, --rest, and --analyze modes use neither speakers nor microphone.
 
 var options: HarnessOptions
 do {
@@ -16,38 +17,50 @@ do {
   exit(64)
 }
 
-var clips: [HarnessClip]
-do {
-  clips = try HarnessClip.load(
-    directory: options.root.appendingPathComponent("build/harness/clips"))
-} catch {
-  FileHandle.standardError.write(Data("No clip bank. Run `make harness-clips` first.\n".utf8))
-  exit(66)
-}
-if !options.only.isEmpty {
-  clips = clips.filter { clip in options.only.contains { clip.phraseId.hasPrefix($0) } }
-}
-guard !clips.isEmpty else {
-  FileHandle.standardError.write(Data("The clip bank is empty. Run `make harness-clips`.\n".utf8))
-  exit(66)
+var clips: [HarnessClip] = []
+if !options.analyze {
+  do {
+    clips = try HarnessClip.load(
+      directory: options.root.appendingPathComponent("build/harness/clips"))
+  } catch {
+    FileHandle.standardError.write(Data("No clip bank. Run `make harness-clips` first.\n".utf8))
+    exit(66)
+  }
+  if !options.only.isEmpty {
+    clips = clips.filter { clip in options.only.contains { clip.phraseId.hasPrefix($0) } }
+  }
+  guard !clips.isEmpty else {
+    FileHandle.standardError.write(
+      Data("The clip bank is empty. Run `make harness-clips`.\n".utf8))
+    exit(66)
+  }
 }
 
-let apiKey = HarnessSettings.apiKey(root: options.root)
-guard !apiKey.isEmpty else {
+let apiKey = options.offline ? "" : HarnessSettings.apiKey(root: options.root)
+guard options.offline || !apiKey.isEmpty else {
   FileHandle.standardError.write(
     Data("GEMINI_API_KEY is not set in the environment or .env.\n".utf8))
   exit(78)
 }
 
-let owner = HarnessSettings.ownerValues()
+var owner = HarnessSettings.ownerValues()
+if options.analyze {
+  guard !HarnessSettings.isAppHistory(options.historyDB, owner: owner) else {
+    FileHandle.standardError.write(
+      Data("--history-db is this Mac's own dictation history. Use a fixture.\n".utf8))
+    exit(64)
+  }
+  // The analyzer benchmark runs on catalog defaults, so this Mac's settings decide nothing.
+  owner = [:]
+}
+if !options.liveModel.isEmpty { owner["GEMINI_LIVE_MODEL"] = options.liveModel }
 let buildId = ProcessInfo.processInfo.environment["TOK_BUILD_ID"] ?? "harness"
 let vocabulary = HarnessSettings.vocabularyText(owner: owner)
 
-// The default end-signal arm contrasts with the baseline whichever way this Mac is set.
-if !options.armsGiven,
-  HarnessSettings.duplicatesOfBaseline(["aligned"], owner: owner) == ["aligned"]
-{
-  options.arms = options.arms.map { $0 == "aligned" ? "legacy" : $0 }
+// A default arm contrasts with the baseline whichever way this Mac is set.
+if !options.armsGiven {
+  let matching = HarnessSettings.duplicatesOfBaseline(options.arms, owner: owner)
+  options.arms = options.arms.map { matching.contains($0) ? HarnessArm.alternates[$0] ?? $0 : $0 }
 }
 let duplicates = HarnessSettings.duplicatesOfBaseline(options.arms, owner: owner)
 if !duplicates.isEmpty {
@@ -56,27 +69,36 @@ if !duplicates.isEmpty {
   options.arms.removeAll { duplicates.contains($0) }
 }
 
-if options.direct {
-  let direct: DirectRunner
+if options.direct || options.rest || options.analyze {
+  let background: BackgroundRunner
   do {
-    direct = try DirectRunner(
-      options: options, clips: clips, owner: owner, apiKey: apiKey, vocabulary: vocabulary,
-      buildId: buildId)
+    if options.direct {
+      background = try DirectRunner(
+        options: options, clips: clips, owner: owner, apiKey: apiKey, vocabulary: vocabulary,
+        buildId: buildId)
+    } else if options.rest {
+      background = try RestRunner(
+        options: options, clips: clips, owner: owner, apiKey: apiKey, vocabulary: vocabulary,
+        buildId: buildId)
+    } else {
+      background = try AnalyzerRunner(options: options, apiKey: apiKey, buildId: buildId)
+    }
   } catch {
-    FileHandle.standardError.write(Data("Cannot start direct mode: \(error)\n".utf8))
+    FileHandle.standardError.write(Data("Cannot start this mode: \(error)\n".utf8))
     exit(73)
   }
-  let directSleep = SleepAssertion(reason: "Tok latency harness direct run")
+  if let warning = options.sessionWarning { print(warning) }
+  let backgroundSleep = SleepAssertion(reason: "Tok latency harness background run")
   signal(SIGINT, SIG_IGN)
-  let directStop = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-  directStop.setEventHandler {
+  let backgroundStop = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+  backgroundStop.setEventHandler {
     print("Stopping after the turns in flight.")
-    direct.requestStop()
+    background.requestStop()
   }
-  directStop.resume()
+  backgroundStop.resume()
   Thread.detachNewThread {
-    let status = direct.run()
-    directSleep.release()
+    let status = background.run()
+    backgroundSleep.release()
     DispatchQueue.main.async { exit(status) }
   }
   dispatchMain()

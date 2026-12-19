@@ -29,6 +29,20 @@ struct HarnessArm {
     HarnessArm(name: "verbatim", overrides: ["SMART_TRANSCRIPTION": "false"]),
     // Acoustic only: the fixed quiet line, as before QUIET_MARGIN_DB existed.
     HarnessArm(name: "fixedquiet", overrides: ["QUIET_MARGIN_DB": "0"]),
+    // Experimental: server speech detection with audioStreamEnd at release, against manual.
+    HarnessArm(name: "hybrid-vad", overrides: ["VAD_MODE": "hybrid"]),
+    // REST mode only: the backup route's model.
+    HarnessArm(name: "rest-transcribe-1", overrides: ["GEMINI_MODEL": "gemini-transcribe-1"]),
+    HarnessArm(name: "rest-flash-lite", overrides: ["GEMINI_MODEL": "gemini-3.5-flash-lite"]),
+    // Analyze mode only: the vocabulary analysis model.
+    HarnessArm(name: "analyze-helium", overrides: ["ANALYZE_MODEL": "gemini-helium"]),
+    HarnessArm(name: "analyze-flash", overrides: ["ANALYZE_MODEL": "gemini-3.7-flash"]),
+  ]
+
+  /// Default contrasts that swap when the first already matches this Mac's baseline, so a default
+  /// run always compares two different settings.
+  static let alternates = [
+    "aligned": "legacy", "rest-transcribe-1": "rest-flash-lite", "analyze-helium": "analyze-flash",
   ]
 
   static func named(_ name: String) -> HarnessArm? { catalog.first { $0.name == name } }

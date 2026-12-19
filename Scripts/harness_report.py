@@ -11,6 +11,9 @@ so they are reported per language, with the share of transcripts that came back
 romanized for a native-script reference. Each non-baseline arm is also compared with baseline
 on paired turns: the same round and block position, so the same clip, gap, lead, and
 tail. The confidence interval is a seeded bootstrap of the median paired difference.
+
+Every row is one key press, so refused presses (busy_press, rejected_press) stay in the
+denominators. Analyzer runs (mode "analyze") have no clip and get their own table.
 """
 
 from __future__ import annotations
@@ -88,13 +91,30 @@ def miss_rate(rows: list[dict], key: str) -> float | None:
     return sum(not r["accuracy"][key] for r in scored) / len(scored)
 
 
+def metered_share(rows: list[dict]) -> float | None:
+    """Successful turns whose token counts came from the API, over all successful turns. None
+    for runs older than the field, which is not the same as none metered."""
+    ok = settled(rows)
+    if not any("tokens_metered" in r for r in ok):
+        return None
+    return sum(r.get("tokens_metered") is True for r in ok) / len(ok)
+
+
 def arm_summary(rows: list[dict]) -> dict:
     ok = settled(rows)
     finalize = [r for r in ok if r.get("finalize_exit")]
+    outcomes = _count(r.get("outcome") or "-" for r in rows)
+    refused = {name: outcomes.get(name, 0) for name in REFUSED_OUTCOMES}
     return {
         "turns": len(rows),
         "success": len(ok),
-        "outcomes": dict(sorted(_count(r.get("outcome") or "-" for r in rows).items())),
+        "outcomes": dict(sorted(outcomes.items())),
+        **refused,
+        "accepted": len(rows) - sum(refused.values()),
+        "success_share": len(ok) / len(rows) if rows else None,
+        "tokens_metered_share": metered_share(rows),
+        "input_tokens_median": median(numbers(ok, "input_tokens")),
+        "output_tokens_median": median(numbers(ok, "output_tokens")),
         "total_median": median(numbers(ok, "total_ms")),
         "total_p95": percentile(numbers(ok, "total_ms"), 0.95),
         "roundtrip_median": median(numbers(ok, "roundtrip_ms")),
@@ -169,14 +189,45 @@ def split_modes(rows: list[dict]) -> list[dict]:
     return [{**r, "arm": f"{r['arm']} [{r.get('mode', 'acoustic')}]"} for r in rows]
 
 
+def analyzer_summary(rows: list[dict]) -> dict:
+    sent = [r for r in rows if r.get("outcome") != "offline"]
+    judged = [r for r in sent if r.get("schema_valid") is not None]
+    return {
+        "models": sorted({r["model"] for r in rows if r.get("model")}),
+        "runs": len(rows),
+        "sent": len(sent),
+        "success": len(settled(rows)),
+        "outcomes": dict(sorted(_count(r.get("outcome") or "-" for r in rows).items())),
+        "prepare_median": median(numbers(rows, "prepare_ms")),
+        "request_median": median(numbers(settled(rows), "roundtrip_ms")),
+        "request_p95": percentile(numbers(settled(rows), "roundtrip_ms"), 0.95),
+        "schema_valid_share": (
+            sum(r["schema_valid"] is True for r in judged) / len(judged) if judged else None
+        ),
+        "vocabulary_median": median(numbers(rows, "vocabulary_count")),
+        "replacement_median": median(numbers(rows, "replacement_count")),
+        "accepted_median": median(numbers(rows, "accepted_count")),
+        "input_tokens_median": median(numbers(rows, "input_tokens")),
+        "output_tokens_median": median(numbers(rows, "output_tokens")),
+        "tokens_metered_share": metered_share(rows),
+    }
+
+
 def build_report(rows: list[dict]) -> dict:
-    rows = split_modes(rows)
+    runs = sorted({r["run_id"] for r in rows})
+    analyses = [r for r in rows if r.get("mode") == "analyze"]
+    rows = split_modes([r for r in rows if r.get("mode") != "analyze"])
     arms = sorted({r["arm"] for r in rows}, key=lambda a: (not a.startswith(BASELINE), a))
     report = {
-        "runs": sorted({r["run_id"] for r in rows}),
+        "runs": runs,
         "modes": sorted({r.get("mode", "acoustic") for r in rows}),
+        "analyzer": {
+            arm: analyzer_summary([r for r in analyses if r["arm"] == arm])
+            for arm in sorted({r["arm"] for r in analyses}, key=lambda a: (a != BASELINE, a))
+        },
         "arms": {arm: arm_summary([r for r in rows if r["arm"] == arm]) for arm in arms},
         "capture_start_by_state": {},
+        "by_socket_state": {},
         "paired": {},
         "wer_by_tts_model": {},
         "wer_by_accent": {},
@@ -195,6 +246,16 @@ def build_report(rows: list[dict]) -> dict:
                     "median": median(values),
                     "p95": percentile(values, 0.95),
                 }
+        in_arm = [r for r in rows if r["arm"] == arm and r.get("socket_state_at_keydown")]
+        for state, count in sorted(_count(r["socket_state_at_keydown"] for r in in_arm).items()):
+            done = settled([r for r in in_arm if r["socket_state_at_keydown"] == state])
+            report["by_socket_state"][f"{arm}/{state}"] = {
+                "turns": count,
+                "share": count / len(in_arm),
+                "success": len(done),
+                "total_median": median(numbers(done, "total_ms")),
+                "roundtrip_median": median(numbers(done, "roundtrip_ms")),
+            }
         if arm == baseline_for(arm):
             continue
         for metric in ("total_ms", "capture_start_ms", "capture_finalize_ms", "roundtrip_ms"):
@@ -255,6 +316,8 @@ def add_aggregates(report: dict, rows: list[dict], prefix: str) -> None:
             }
 
 
+# Key presses the engine refused before a turn began.
+REFUSED_OUTCOMES = ("busy_press", "rejected_press")
 LENGTH_BUCKETS = (("<5s", 0, 5), ("5-15s", 5, 15), ("15-30s", 15, 30), ("30s+", 30, 1e9))
 
 
@@ -276,7 +339,24 @@ def table(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def render(report: dict) -> str:
-    out = [f"Tok harness report: {len(report['runs'])} run(s), mode {', '.join(report['modes'])}"]
+    modes = report["modes"] + (["analyze"] if report["analyzer"] else [])
+    out = [f"Tok harness report: {len(report['runs'])} run(s), mode {', '.join(modes)}"]
+    if report["analyzer"]:
+        out += ["", "Vocabulary analyzer by arm:", table(
+            ["arm", "model", "runs", "sent", "ok", "prepare", "request med", "request p95",
+             "schema ok", "vocab", "rules", "accepted", "in tok", "out tok", "metered"],
+            [[a, ",".join(s["models"]), str(s["runs"]), str(s["sent"]), str(s["success"]),
+              fmt(s["prepare_median"], 1), fmt(s["request_median"]), fmt(s["request_p95"]),
+              fmt(s["schema_valid_share"], percent=True), fmt(s["vocabulary_median"]),
+              fmt(s["replacement_median"]), fmt(s["accepted_median"]),
+              fmt(s["input_tokens_median"]), fmt(s["output_tokens_median"]),
+              fmt(s["tokens_metered_share"], percent=True)]
+             for a, s in report["analyzer"].items()])]
+    if not report["arms"]:
+        return "\n".join(out) + "\n"
+    if "rest" in report["modes"]:
+        out.append("REST rows send the whole clip in one request: round trip includes the upload "
+                   "and any rate-limit wait.")
     if "direct" in report["modes"]:
         out.append("Direct rows stream audio straight to the Live client: no capture start, "
                    "no capture tail, no total; compare round trip.")
@@ -292,6 +372,23 @@ def render(report: dict) -> str:
           fmt(s["capture_start_p95"]), fmt(s["warm_share"], percent=True),
           fmt(s["ambient_median"], 1)] for a, s in arms.items()]))
     out.append("")
+    out.append("Presses and token metering by arm (metered: of successful turns):")
+    out.append(table(
+        ["arm", "presses", "busy", "rejected", "accepted", "ok", "ok %", "metered", "in tok",
+         "out tok"],
+        [[a, str(s["turns"]), str(s["busy_press"]), str(s["rejected_press"]), str(s["accepted"]),
+          str(s["success"]), fmt(s["success_share"], percent=True),
+          fmt(s["tokens_metered_share"], percent=True), fmt(s["input_tokens_median"]),
+          fmt(s["output_tokens_median"])] for a, s in arms.items()]))
+    out.append("")
+    if report["by_socket_state"]:
+        out.append("By Live socket state at key-down:")
+        out.append(table(
+            ["arm/state", "turns", "share", "ok", "total med", "roundtrip"],
+            [[k, str(v["turns"]), fmt(v["share"], percent=True), str(v["success"]),
+              fmt(v["total_median"]), fmt(v["roundtrip_median"])]
+             for k, v in report["by_socket_state"].items()]))
+        out.append("")
     out.append("Word accuracy by arm (pooled, English clips only):")
     out.append(table(
         ["arm", "WER", "first word missed", "last word missed", "outcomes"],
