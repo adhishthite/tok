@@ -125,10 +125,6 @@ final class ConnectionStateClientTests: XCTestCase {
     check(kinds.last == "lost_error", "the default reason reports lost_error")
     client.recoveryFixture(probe)
     client.connectionFailed(
-      epoch: 0, error: NSError(domain: "fixture", code: 2), reason: "keepalive")
-    check(kinds.last == "lost_keepalive", "a keepalive-tagged failure reports lost_keepalive")
-    client.recoveryFixture(probe)
-    client.connectionFailed(
       epoch: 0, error: NSError(domain: "fixture", code: 3), reason: "context_mismatch")
     check(
       kinds.last == "lost_context_mismatch",
@@ -143,6 +139,9 @@ final class ConnectionStateClientTests: XCTestCase {
     check(
       GeminiLiveClient.closeReasonCategory("Deadline expired before operation") == "timeout",
       "deadline wording reads timeout")
+    check(
+      GeminiLiveClient.closeReasonCategory("The operation was aborted due to inactivity.")
+        == "inactivity", "the service's idle close reads inactivity, not other")
     check(GeminiLiveClient.closeReasonCategory("zebra-7731") == "other", "anything else")
   }
 

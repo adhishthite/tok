@@ -48,7 +48,7 @@ public final class DictationEngine {
     return hotSettings
   }
   let audioCapture: AudioCaptureEngine
-  private var liveClient: GeminiLiveClient?
+  var liveClient: GeminiLiveClient?
   private var hotkeyManager: HotkeyManager?
   let history: HistoryStore?
   private var correctionWatcher: CorrectionWatcher?
@@ -72,8 +72,9 @@ public final class DictationEngine {
   // Main-thread-only: true once the missing-microphone-permission refusal has been logged,
   // so holding the shortcut does not repeat the same error line (audit F16).
   private var loggedMicrophoneDenied = false
-  // Main-thread-only: workspace sleep/wake observer tokens, removed in stop() (audit F33).
-  private var powerObservers: [NSObjectProtocol] = []
+  // Main-thread-only: sleep, wake and screen-lock observers with the center each one is
+  // registered on, removed in stop() (audit F33).
+  private var powerObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
   // Main-thread-only hold-to-lock state. turnLocked: the hold outlasted HOLD_TO_LOCK, so
   // the physical release is a non-event and the NEXT key-down finishes the turn.
@@ -93,6 +94,10 @@ public final class DictationEngine {
   // handleKeyUp before the pipeline is dispatched, read on sessionQueue like the
   // turnFrontmost* fields.
   private var turnFinishMode: String?
+  /// The live client's handle for the current turn, which is how usage that arrives after the
+  /// turn settled finds its record. Written on main when a capture begins, before the pipeline
+  /// is dispatched, and read on sessionQueue like turnFinishMode.
+  private(set) var currentTurnToken = UUID()
 
   // sessionQueue-only: consecutive turns that ended with no speech detected. Three in a row
   // is the signature of a dead input (mic permission revoked, wrong device) - worth a hint.
@@ -237,6 +242,11 @@ public final class DictationEngine {
   var wsTerminal = false
   var restTerminal = false
   var lastRestError: Error?
+  // REST answered with no text. That is an answer, not a failure: it must neither end a turn
+  // the live route can still finish nor read as an error at the deadline. restResent is true
+  // once the one allowed re-send after an empty answer was used.
+  var restReturnedEmpty = false
+  var restResent = false
   // sessionQueue-only. turnHasResult: a transcript reached settle(), so a cancel from here
   // on must not destroy it. turnCopyOnlyRequested: Escape arrived after that point, so the
   // text goes to the clipboard instead of the destination (review of PR 7).
@@ -247,7 +257,22 @@ public final class DictationEngine {
   var restAttemptStart: TimeInterval?
   /// sessionQueue-only. The turn's REST payload, encoded on the first REST call and reused by
   /// the hedge, the fallback and the empty-transcript retry (#16).
-  private var turnRestAudio: (turnId: UInt64, audio: (data: Data, mimeType: String))?
+  private(set) var turnRestAudio: (turnId: UInt64, audio: (data: Data, mimeType: String))?
+  typealias RestResult = Result<
+    (text: String, latencyMs: Double, inputTokens: Int?, outputTokens: Int?), Error
+  >
+  /// sessionQueue-only. The REST call itself, replaceable so a test can answer for the service.
+  lazy var restTranscribe:
+    (_ audio: (data: Data, mimeType: String), _ completion: @escaping (RestResult) -> Void) ->
+      CancellableRequest = { [config] audio, completion in
+        GeminiRestClient.transcribe(
+          audio: audio, apiKey: config.geminiApiKey, model: config.geminiModel,
+          languageCodes: config.languageCodes, customVocabulary: config.recognitionVocabulary,
+          smartTranscription: config.smartTranscription, completion: completion)
+      }
+  var playReleaseSound: (_ volumeScale: Float) -> Void = {
+    SoundManager.playReleaseSound(volumeScale: $0)
+  }
   private var turnEventQueueMs: Double = 0
   private var turnReleaseTime: TimeInterval = 0
   private var turnCaptureFinalizeMs: Double = 0
@@ -478,6 +503,12 @@ public final class DictationEngine {
           self?.feedback.showError(message: "API key rejected. Check the key in Settings.")
         }
       }
+      liveClient?.onSetupRejected = { [weak self] in
+        DispatchQueue.main.async {
+          self?.feedback.showError(
+            message: "Live setup rejected. Check the live model and vocabulary in Settings.")
+        }
+      }
       // Connection lifecycle telemetry: async on the history queue, never shown in
       // UI. May fire from main, sendQueue, or settleQueue; recordConnectionEvent only ever
       // does queue.async, so this never blocks whichever thread the event happened on.
@@ -508,29 +539,40 @@ public final class DictationEngine {
       }
     }
 
-    // Sleep/wake hygiene: release the mic before sleep (suspendEngine refuses mid-dictation),
-    // and force a fresh WS connection on wake - the socket often survives sleep in a
-    // half-dead state where sends succeed but no server responses ever arrive.
-    // The tokens are kept so stop() can remove them: a settings change restarts the engine,
-    // and an un-removed observer would fire once per past start (audit F33).
-    powerObservers.append(
-      NSWorkspace.shared.notificationCenter.addObserver(
-        forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-      ) { [weak self] _ in
-        self?.audioCapture.suspendEngine()
-        Log.info("POWER", "System sleeping - mic released.")
-      })
-    powerObservers.append(
-      NSWorkspace.shared.notificationCenter.addObserver(
-        forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-      ) { [weak self] _ in
-        guard let self = self else { return }
-        Log.info("POWER", "System woke - refreshing Live WebSocket connection.")
-        if self.config.enableLiveWebSocket {
-          self.liveClient?.disconnect()
-          self.liveClient?.connect(reason: "wake")
-        }
-      })
+    registerPowerObservers()
+  }
+
+  /// Main thread. Releases the mic before sleep (suspendEngine refuses mid-dictation), and puts
+  /// the live client to sleep on wake and on screen lock. A socket often survives system sleep
+  /// half-dead, accepting sends and never answering, so it is dropped rather than trusted; the
+  /// next key-down opens a fresh one. Nothing here connects: an idle Mac needs no session.
+  /// The observers are kept so stop() can remove them: a settings change restarts the engine,
+  /// and an un-removed observer would fire once per past start (audit F33).
+  func registerPowerObservers(
+    workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+    distributed: NotificationCenter = DistributedNotificationCenter.default()
+  ) {
+    observePower(NSWorkspace.willSleepNotification, on: workspace) { engine in
+      engine.audioCapture.suspendEngine()
+      Log.info("POWER", "System sleeping - mic released.")
+    }
+    observePower(NSWorkspace.didWakeNotification, on: workspace) { engine in
+      Log.info("POWER", "System woke - live session parked until the next dictation.")
+      engine.liveClient?.parkAfterSystemWake()
+    }
+    observePower(Notification.Name("com.apple.screenIsLocked"), on: distributed) { engine in
+      engine.liveClient?.park()
+    }
+  }
+
+  private func observePower(
+    _ name: Notification.Name, on center: NotificationCenter,
+    action: @escaping (DictationEngine) -> Void
+  ) {
+    let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+      if let self { action(self) }
+    }
+    powerObservers.append((center, token))
   }
 
   /// Replaces the hot-applied settings from a fresh configuration. Main thread. Keys whose
@@ -586,12 +628,14 @@ public final class DictationEngine {
     turnLocked = false
     lockWorkItem?.cancel()
     lockLimitWorkItem?.cancel()
+    sessionLimitWorkItem?.cancel()
+    sessionLimitWorkItem = nil
     micIdleWorkItem?.cancel()
     pendingDuckItem?.cancel()
     startingNoticeWorkItem?.cancel()
     startingNoticeWorkItem = nil
     correctionWatcher?.cancelPending()
-    for token in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+    for observer in powerObservers { observer.center.removeObserver(observer.token) }
     powerObservers.removeAll()
     hotkeyManager?.stop()
     audioCapture.stopEngine()
@@ -605,6 +649,7 @@ public final class DictationEngine {
       self.pendingTurnDeadline?.cancel()
       self.pendingProgressNotice?.cancel()
       self.liveClient?.shutdown()
+      self.releaseTurnAudio()
       self.history?.close()
     }
   }
@@ -738,6 +783,9 @@ public final class DictationEngine {
     let socketSnapshot = liveClient?.socketStateAtKeydown
     turnSocketStateAtKeydown = socketSnapshot?.state ?? "closed"
     turnSocketAgeMs = socketSnapshot?.ageMs
+    // A parked client reconnects alongside the microphone start, so the handshake is paid for
+    // while the user starts to speak.
+    liveClient?.wakeIfParked()
     if !micWasWarm { scheduleStartingNotice(generation: generation) }
     audioCapture.ensureReady { [weak self] ready in
       guard let self = self, self.capturePending, self.captureGeneration == generation else {
@@ -896,6 +944,7 @@ public final class DictationEngine {
       // in the field; a cancelled capture has none.
       self.turnFirstInterimMs = nil
       if record { self.recordCancelledTurn(audioSeconds: duration) }
+      self.releaseTurnAudio()
       self.processingLock.lock()
       self.isProcessing = false
       self.processingLock.unlock()
@@ -944,6 +993,7 @@ public final class DictationEngine {
     restTerminal = true
     liveClient?.abandonTurn()
     recordCancelledTurn(audioSeconds: turnAudioSeconds)
+    releaseTurnAudio()
     processingLock.lock()
     isProcessing = false
     processingLock.unlock()
@@ -951,6 +1001,14 @@ public final class DictationEngine {
       self?.feedback.showCancelled()
       self?.scheduleMicIdleRelease()
     }
+  }
+
+  /// sessionQueue-only. Frees the finished turn's recording and its encoded copy, so dictated
+  /// audio does not stay in memory until the next turn. Called before isProcessing clears:
+  /// after that a new capture may own the buffer.
+  private func releaseTurnAudio() {
+    turnRestAudio = nil
+    audioCapture.releaseRecordedAudio()
   }
 
   /// The history row for a cancelled turn: no text and no delivery, so the stats query
@@ -1005,7 +1063,8 @@ public final class DictationEngine {
       return
     }
     correctionWatcher?.cancelPending()
-    liveClient?.startNewTurn()
+    currentTurnToken = UUID()
+    liveClient?.startNewTurn(token: currentTurnToken)
     guard audioCapture.startRecording() else {
       liveClient?.abandonTurn()
       feedback.showError(message: "Microphone unavailable. Try again.")
@@ -1077,15 +1136,6 @@ public final class DictationEngine {
     lockLimitWorkItem = nil
     sessionLimitWorkItem?.cancel()
     sessionLimitWorkItem = nil
-
-    // Release acknowledged, before the settle race: on a slow REST fallback there are
-    // otherwise seconds of silence between letting go and the commit earcon. While the
-    // output is ducked the cue's own volume is boosted to compensate.
-    if hot.soundFeedback && hot.releaseSound {
-      let scale: Float =
-        AudioDucker.shared.isDucked ? Float(1.0 / max(0.15, config.duckFraction)) : 1.0
-      SoundManager.playReleaseSound(volumeScale: scale)
-    }
 
     // A press this soon after the release is a bounce, not a cancel (audit F11).
     lastKeyUpTime = handlerTime
@@ -1219,6 +1269,14 @@ public final class DictationEngine {
         quietMarginDb: config.quietMarginDb)
     noteCaptureFinished()
     stampFinalizeStats(finalize)
+    // Release acknowledged, before the settle race: on a slow REST fallback there are otherwise
+    // seconds of silence between letting go and the commit earcon. It waits for the recording
+    // to end, or the post-roll would capture the cue. While the output is ducked the cue's own
+    // volume is boosted to compensate.
+    if hot.soundFeedback && hot.releaseSound {
+      playReleaseSound(
+        AudioDucker.shared.isDucked ? Float(1.0 / max(0.15, config.duckFraction)) : 1.0)
+    }
     if !config.keepMicrophoneWarm {
       DispatchQueue.main.async { [weak self] in self?.audioCapture.suspendEngine() }
     }
@@ -1269,6 +1327,7 @@ public final class DictationEngine {
         "INPUT",
         "Ignored short click (\(String(format: "%.0f", duration * 1000.0))ms). Hold key while speaking."
       )
+      releaseTurnAudio()
       processingLock.lock()
       isProcessing = false
       processingLock.unlock()
@@ -1326,6 +1385,7 @@ public final class DictationEngine {
           finishMode: turnFinishMode,
           eventQueueMs: turnEventQueueMs
         ))
+      releaseTurnAudio()
       processingLock.lock()
       isProcessing = false
       processingLock.unlock()
@@ -1348,19 +1408,13 @@ public final class DictationEngine {
     wsTerminal = false
     restTerminal = false
     lastRestError = nil
+    restReturnedEmpty = false
+    restResent = false
     turnHasResult = false
     turnCopyOnlyRequested = false
     let budget = TurnDeadline.budget(fallbackTimeout: config.restFallbackTimeout)
     let deadline = DispatchWorkItem { [weak self] in
-      guard let self = self else { return }
-      // Both routes stalled. A REST error already recorded for this turn says more than
-      // "deadline exceeded" does, so it is the failure the user sees (audit F21).
-      let error =
-        self.lastRestError
-        ?? NSError(
-          domain: NSURLErrorDomain, code: NSURLErrorTimedOut,
-          userInfo: [NSLocalizedDescriptionKey: "Dictation deadline exceeded; nothing pasted."])
-      self.settle(turnId: turnId, route: "deadline", outcome: .failure(error))
+      self?.settleAtDeadline(turnId: turnId, duration: duration)
     }
     pendingTurnDeadline = deadline
     sessionQueue.asyncAfter(
@@ -1409,20 +1463,8 @@ public final class DictationEngine {
       sessionQueue.asyncAfter(deadline: .now() + dynamicTimeout, execute: fallbackTimer)
       wsCommitInFlight = true
 
-      // A hold of two seconds or more that produced no interim text means the live route
-      // is not transcribing: start REST now rather than paying the fallback timeout on top
-      // of a long clip (audit F22). Cancelling the timer keeps this from being doubled; the
-      // two routes still race, and settle() takes the first result.
-      if duration >= 2.0, !liveClient.hasReceivedTokens {
-        pendingFallbackTimer?.cancel()
-        pendingFallbackTimer = nil
-        let hedgeReason = "No live interim during hold (hedge)"
-        Log.warn("WS", "\(hedgeReason); executing REST fallback in parallel...")
-        executeRestFallback(
-          turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
-          captureFinalizeMs: captureFinalizeMs, reason: hedgeReason, backupRoute: true)
-      }
-
+      // Read before the commit, which can itself produce the first text.
+      let liveIsSilent = duration >= 2.0 && !liveClient.hasReceivedTokens
       liveClient.commitTurn { [weak self] result in
         guard let self = self else { return }
         self.sessionQueue.async {
@@ -1459,7 +1501,21 @@ public final class DictationEngine {
               // settle() abandons the live turn only for non-WS routes, so do it here:
               // abandonTurn is idempotent and leaves no half-open turn on the client.
               self.liveClient?.abandonTurn()
-              self.settle(turnId: turnId, route: "WS", outcome: .failure(error))
+              guard self.restReturnedEmpty else {
+                self.settle(turnId: turnId, route: "WS", outcome: .failure(error))
+                return
+              }
+              // REST heard nothing and the live route adds no text. A second opinion is only
+              // worth a request when the live route broke, not when it heard nothing either.
+              if (error as NSError).code != -2, self.shouldResendEmptyRest(duration: duration) {
+                self.executeRestFallback(
+                  turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
+                  captureFinalizeMs: captureFinalizeMs,
+                  reason: "Empty backup transcript after a live failure", isRetry: true,
+                  backupRoute: true)
+              } else {
+                self.settle(turnId: turnId, route: "WS", outcome: .empty(audioDuration: duration))
+              }
               return
             }
             // If the hedge timer already fired, a REST call for this turn is in flight
@@ -1496,6 +1552,21 @@ public final class DictationEngine {
               captureFinalizeMs: captureFinalizeMs, reason: reason, backupRoute: true)
           }
         }
+      }
+
+      // A hold of two seconds or more that produced no interim text means the live route
+      // is not transcribing: start REST now rather than paying the fallback timeout on top
+      // of a long clip (audit F22). Cancelling the timer keeps this from being doubled; the
+      // two routes still race, and settle() takes the first result. It follows the commit so
+      // that encoding a long clip never delays the live route's end signals.
+      if liveIsSilent {
+        pendingFallbackTimer?.cancel()
+        pendingFallbackTimer = nil
+        let hedgeReason = "No live interim during hold (hedge)"
+        Log.warn("WS", "\(hedgeReason); executing REST fallback in parallel...")
+        executeRestFallback(
+          turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
+          captureFinalizeMs: captureFinalizeMs, reason: hedgeReason, backupRoute: true)
       }
     } else {
       // Direct REST
@@ -1560,6 +1631,11 @@ public final class DictationEngine {
         self?.feedback.showProcessingStatus("Using backup route")
       }
     }
+    if isRetry {
+      restResent = true
+      restTerminal = false
+      restReturnedEmpty = false
+    }
     if restAttemptStart == nil { restAttemptStart = ProcessInfo.processInfo.systemUptime }
     let restStartTime = restAttemptStart!
     let audio: (data: Data, mimeType: String)
@@ -1574,32 +1650,32 @@ public final class DictationEngine {
         "payload \(audio.mimeType) \(audio.data.count / 1024) KB from \(pcmData.count / 1024) KB PCM, encode \(String(format: "%.1f", (ProcessInfo.processInfo.systemUptime - encodeStart) * 1000))ms"
       )
     }
-    pendingRestRequest = GeminiRestClient.transcribe(
-      audio: audio,
-      apiKey: config.geminiApiKey,
-      model: config.geminiModel,
-      languageCodes: config.languageCodes,
-      customVocabulary: config.recognitionVocabulary,
-      smartTranscription: config.smartTranscription
-    ) { [weak self] result in
+    pendingRestRequest = restTranscribe(audio) { [weak self] result in
       guard let self = self else { return }
       self.sessionQueue.async {
+        // A turn that already settled, or was superseded, needs neither a result nor a re-send.
+        guard self.currentTurnId == turnId, !self.turnSettled else { return }
         switch result {
         case .success(let payload):
           let trimmedText = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
-          if trimmedText.isEmpty, duration >= 0.6, !isRetry {
-            // Re-check turn liveness before spending a second call - a turn that
-            // already settled (or was superseded) must not fire a redundant re-send.
-            guard self.currentTurnId == turnId, !self.turnSettled else { return }
-            Log.warn(
-              "REST",
-              "Empty transcript for \(String(format: "%.1f", duration))s of audio - re-sending once (model nondeterminism)."
-            )
-            self.executeRestFallback(
-              turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
-              captureFinalizeMs: captureFinalizeMs, reason: reason, isRetry: true,
-              backupRoute: backupRoute)
-            return
+          if trimmedText.isEmpty {
+            self.restTerminal = true
+            self.restReturnedEmpty = true
+            if self.wsRouteViable {
+              Log.warn("REST", "Empty transcript; waiting for the live result.")
+              return
+            }
+            if self.shouldResendEmptyRest(duration: duration) {
+              Log.warn(
+                "REST",
+                "Empty transcript for \(String(format: "%.1f", duration))s of audio - re-sending once (model nondeterminism)."
+              )
+              self.executeRestFallback(
+                turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
+                captureFinalizeMs: captureFinalizeMs, reason: reason, isRetry: true,
+                backupRoute: backupRoute)
+              return
+            }
           }
           let roundtripMs = (ProcessInfo.processInfo.systemUptime - restStartTime) * 1000.0
           self.settle(
@@ -1623,6 +1699,29 @@ public final class DictationEngine {
         }
       }
     }
+  }
+
+  /// sessionQueue-only. Whether an empty REST transcript is worth its one re-send. A general
+  /// model sometimes returns nothing for real speech; a dedicated transcription model that
+  /// returns nothing heard nothing.
+  private func shouldResendEmptyRest(duration: Double) -> Bool {
+    duration >= 0.6 && !restResent && !config.geminiModel.lowercased().contains("transcribe")
+  }
+
+  /// sessionQueue-only. The turn's budget ran out. An empty REST transcript with no error is
+  /// the answer the turn has, and a REST error already recorded says more than "deadline
+  /// exceeded" does, so either is what the user sees (audit F21).
+  func settleAtDeadline(turnId: UInt64, duration: Double) {
+    if restReturnedEmpty, lastRestError == nil {
+      settle(turnId: turnId, route: "deadline", outcome: .empty(audioDuration: duration))
+      return
+    }
+    let error =
+      lastRestError
+      ?? NSError(
+        domain: NSURLErrorDomain, code: NSURLErrorTimedOut,
+        userInfo: [NSLocalizedDescriptionKey: "Dictation deadline exceeded; nothing pasted."])
+    settle(turnId: turnId, route: "deadline", outcome: .failure(error))
   }
 
   /// sessionQueue-only. Applies a REST failure to the turn arbiter. A hedge that fails while
@@ -1729,6 +1828,7 @@ public final class DictationEngine {
     pendingFallbackTimer = nil
     pendingProgressNotice?.cancel()
     pendingProgressNotice = nil
+    releaseTurnAudio()
 
     switch outcome {
     case .success(
@@ -2138,10 +2238,10 @@ public final class DictationEngine {
       }
     }
 
-    // Token usage & cost. API-metered when the server reported usageMetadata; otherwise a
+    // Token usage & cost. API-metered when the server reported both counts; otherwise a
     // deterministic estimate from the documented rates (25 audio tokens/sec + ~1s of
     // pre/post-roll & silence padding also billed; output ~4 chars/token).
-    let usageMetered = (inputTokens != nil || outputTokens != nil)
+    let usageMetered = inputTokens != nil && outputTokens != nil
     let effectiveInputTokens = inputTokens ?? Int((audioDuration + 1.0) * 25.0)
     let effectiveOutputTokens = outputTokens ?? max(1, text.count / 4)
     let inputPrice = isLiveRoute ? hot.liveInputPricePer1M : hot.restInputPricePer1M

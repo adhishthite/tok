@@ -7,21 +7,22 @@ import XCTest
 @testable import TokEngine
 
 final class LiveKeepaliveTests: XCTestCase {
-  func testKeepaliveArmsOnSetupAndStopsOnDisconnect() {
+  func testIdleParkCheckArmsOnSetupAndStopsOnDisconnect() {
     let client = GeminiLiveClient(apiKey: "")
-    XCTAssertFalse(client.fixtureKeepaliveArmed)
+    XCTAssertFalse(client.fixtureIdleParkArmed)
     client.fixtureSetupComplete()
-    XCTAssertTrue(client.fixtureKeepaliveArmed)
+    XCTAssertTrue(client.fixtureIdleParkArmed)
     client.disconnect()
-    XCTAssertFalse(client.fixtureKeepaliveArmed)
+    XCTAssertFalse(client.fixtureIdleParkArmed)
   }
 
-  func testConnectionFailureStopsTheKeepalive() {
+  func testConnectionFailureStopsTheIdleParkCheckAndParks() {
     let client = GeminiLiveClient(apiKey: "")
     client.fixtureSetupComplete()
-    XCTAssertTrue(client.fixtureKeepaliveArmed)
+    XCTAssertTrue(client.fixtureIdleParkArmed)
     client.recoveryConnectionFailure()
-    XCTAssertFalse(client.fixtureKeepaliveArmed)
+    XCTAssertFalse(client.fixtureIdleParkArmed)
+    XCTAssertEqual(client.socketStateAtKeydown.state, "parked")
   }
 }
 

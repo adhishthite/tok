@@ -145,7 +145,7 @@ public final class HistoryRepository: @unchecked Sendable {
           let result = try self.withDatabase { db -> HistoryStatistics in
             let stmt = try Self.prepare(
               db,
-              "SELECT word_count,COALESCE(cost_usd,transcription_cost_usd),total_ms,post_process_status,post_process_cost_usd FROM transcriptions WHERE outcome='success' AND ts_epoch >= ?"
+              "SELECT word_count,COALESCE(cost_usd,transcription_cost_usd),total_ms,post_process_status,post_process_cost_usd,tokens_metered FROM transcriptions WHERE outcome='success' AND ts_epoch >= ?"
             )
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_double(stmt, 1, since.timeIntervalSince1970)
@@ -153,6 +153,7 @@ public final class HistoryRepository: @unchecked Sendable {
             var words = 0
             var cost = 0.0
             var unpricedCleanupCount = 0
+            var meteredCount = 0
             var latencies: [Double] = []
             var status = sqlite3_step(stmt)
             while status == SQLITE_ROW {
@@ -165,6 +166,7 @@ public final class HistoryRepository: @unchecked Sendable {
               {
                 unpricedCleanupCount += 1
               }
+              if sqlite3_column_int(stmt, 5) == 1 { meteredCount += 1 }
               if let value = Self.number(stmt, 2), value.isFinite { latencies.append(value) }
               status = sqlite3_step(stmt)
             }
@@ -172,7 +174,8 @@ public final class HistoryRepository: @unchecked Sendable {
             latencies.sort()
             return HistoryStatistics(
               count: count, words: words, cost: cost, medianMs: Self.percentile(latencies, 0.5),
-              p95Ms: Self.percentile(latencies, 0.95), unpricedCleanupCount: unpricedCleanupCount)
+              p95Ms: Self.percentile(latencies, 0.95), unpricedCleanupCount: unpricedCleanupCount,
+              meteredCount: meteredCount, unmeteredCount: count - meteredCount)
           }
           continuation.resume(returning: result)
         } catch { continuation.resume(throwing: error) }
