@@ -146,10 +146,14 @@ final class SettingsStore {
     let url = source.hasDirectoryPath ? source.appendingPathComponent(".env") : source
     var imported = try EnvImporter.read(url)
     let importedKey = imported.removeValue(forKey: "GEMINI_API_KEY")
-    imported.removeValue(forKey: "HISTORY_DB")
-    // Importing preferences must not shorten the owner's history retention.
-    // Existing-record deletion is confirmed separately in History settings.
-    imported.removeValue(forKey: "HISTORY_RETENTION_DAYS")
+    for key in [
+      "LEARN_CORRECTIONS", "POST_PROCESS_ENABLED", "POST_PROCESS_APP_CONTEXT",
+      "KEEP_MICROPHONE_WARM", "MIC_WARM_HOLD_SECONDS", "PRIVACY_MODE", "SHARE_USAGE_METRICS",
+      "HISTORY", "STATS", "STATS_WORDS", "HISTORY_DB", "HISTORY_RETENTION_DAYS",
+      "AX_INJECTION_ENABLED",
+    ] {
+      imported.removeValue(forKey: key)
+    }
     let rawVocabulary =
       imported["CUSTOM_VOCABULARY_FILE"].flatMap { $0.isEmpty ? nil : $0 } ?? "vocabulary.txt"
     let vocabulary = VocabularyImport.containedURL(path: rawVocabulary, configuration: url)

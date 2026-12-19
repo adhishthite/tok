@@ -128,6 +128,8 @@ final class FloatingHUD: NSObject {
   private let contrastIncreased: () -> Bool
   private let accessibilityNotifications: NotificationCenter
   private var accessibilityObserver: NSObjectProtocol?
+  private let screenNotifications: NotificationCenter
+  private var screenObserver: NSObjectProtocol?
   private var lastReducedMotion: Bool
 
   var isTicking: Bool { displayLink != nil }
@@ -141,6 +143,7 @@ final class FloatingHUD: NSObject {
   init(
     reduceMotion: @escaping () -> Bool,
     accessibilityNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+    screenNotifications: NotificationCenter = .default,
     increaseContrast: @escaping () -> Bool = {
       NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
@@ -148,6 +151,7 @@ final class FloatingHUD: NSObject {
     motionReduced = reduceMotion
     contrastIncreased = increaseContrast
     self.accessibilityNotifications = accessibilityNotifications
+    self.screenNotifications = screenNotifications
     lastReducedMotion = reduceMotion()
     let screen = NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
     let screenFrame = screen.frame
@@ -289,7 +293,7 @@ final class FloatingHUD: NSObject {
     // Re-run screen-dependent layout whenever the display configuration changes
     // (monitor plugged/unplugged, resolution change, etc.) so the notch aura and
     // pill don't stay pinned to stale geometry.
-    NotificationCenter.default.addObserver(
+    screenObserver = screenNotifications.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification,
       object: nil,
       queue: .main
@@ -310,6 +314,7 @@ final class FloatingHUD: NSObject {
   }
 
   deinit {
+    if let screenObserver { screenNotifications.removeObserver(screenObserver) }
     if let accessibilityObserver {
       accessibilityNotifications.removeObserver(accessibilityObserver)
     }
@@ -319,7 +324,7 @@ final class FloatingHUD: NSObject {
     // Increase Contrast rides the same notification as Reduce Motion, and it can change
     // on its own, so it is handled before the reduced-motion early exit.
     applyContrastSurface()
-    let reduced = reduceMotion
+    let reduced = motionReduced()
     guard reduced != lastReducedMotion else { return }
     lastReducedMotion = reduced
     lastFrameState = nil
@@ -354,9 +359,7 @@ final class FloatingHUD: NSObject {
     }
   }
 
-  private var reduceMotion: Bool {
-    motionReduced()
-  }
+  private var reduceMotion: Bool { lastReducedMotion }
 
   // Recomputes screenFrame, notchInfo, and repositions the panels - the same geometry
   // math used to place them in init().

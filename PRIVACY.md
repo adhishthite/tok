@@ -6,9 +6,9 @@ links to inspect local files and supporting details.
 
 ## What leaves your Mac
 
-- **Audio** goes to the Gemini API only while you hold the dictation shortcut,
-  and only to be transcribed. Tok keeps no audio. Google's handling of API
-  traffic is governed by the Gemini API terms for your key.
+- **Audio** goes to the Gemini API for transcription during a dictation,
+  including any pre-roll and trailing audio. Tok stores no audio on disk.
+  Google's handling of API traffic is governed by the Gemini API terms for your key.
 - **Your API key** is stored in the macOS Keychain and travels only in the
   request header to Google. Tok never logs it, copies it into diagnostics, or
   sends it anywhere else.
@@ -32,6 +32,12 @@ first launch it deletes any saved TypeSafe key from the Keychain and the
 judgment columns from the history database.
 
 ## What stays on your Mac
+
+- **Warm microphone audio** stays in memory between dictations. Tok releases
+  the microphone between dictations by default. The optional post-dictation
+  hold defaults to 0 seconds. When enabled, it keeps the microphone open
+  briefly after a spoken dictation, and macOS shows the microphone indicator.
+  Pre-roll can include audio from just before the next shortcut press.
 
 - **Dictation history** is a SQLite database in Tok's Application Support
   folder, or the path you set. Retention is controlled in Settings > Privacy.

@@ -8,7 +8,7 @@ public enum ServiceProbe {
   /// session and wait up to twelve seconds for setupComplete, which could not tell a bad key
   /// from a bad network and reported both with one message. This is the same endpoint the
   /// engine already warms, so a success here is the same access the engine needs.
-  static let probeURLString = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
+  static let probeURLString = GeminiEndpoint.modelListURL.absoluteString
   static let timeoutSeconds = 10.0
 
   /// models.get for one configured model: the cheapest call that fails for a mistyped,
@@ -17,9 +17,7 @@ public enum ServiceProbe {
   /// prefix or any other slash is refused: the runtime clients prepend "models/" themselves,
   /// so accepting it here would pass a name that fails at dictation time.
   static func modelURL(for model: String) -> URL? {
-    guard !model.isEmpty, model.allSatisfy({ $0.isLetter || $0.isNumber || "-._".contains($0) })
-    else { return nil }
-    return URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model)")
+    GeminiEndpoint.modelURL(for: model)
   }
 
   public static func validate(configuration: EngineConfiguration) async throws {
@@ -28,11 +26,9 @@ public enum ServiceProbe {
         domain: "Tok.Setup", code: 1,
         userInfo: [NSLocalizedDescriptionKey: "Enter an API key first."])
     }
-    guard let url = URL(string: probeURLString) else {
-      throw failure(code: 2, message: "Could not reach Gemini. Try again.")
-    }
     // Key first, so a bad key is reported as a bad key and not as a missing model.
-    let keyStatus = try await status(of: url, apiKey: configuration.geminiApiKey)
+    let keyStatus = try await status(
+      of: GeminiEndpoint.modelListURL, apiKey: configuration.geminiApiKey)
     if let problem = message(forStatus: keyStatus) {
       throw failure(code: keyStatus, message: problem)
     }
@@ -65,7 +61,7 @@ public enum ServiceProbe {
     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     let response: URLResponse
     do {
-      (_, response) = try await URLSession.shared.data(for: request)
+      (_, response) = try await PostProcessingRedirectPolicy.session.data(for: request)
     } catch let error as URLError {
       try Task.checkCancellation()
       throw failure(code: 3, message: message(for: error))

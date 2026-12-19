@@ -596,9 +596,7 @@ final class AudioCaptureEngine {
       // Audio delivery leads everything else on this queue: stdout is unbuffered and the
       // meter write below is a synchronous flush, so a slow or blocked terminal must
       // never sit between a finished chunk and its trip to the WebSocket.
-      if let toStream = toStream {
-        onAudioChunk?(toStream)
-      }
+      if let toStream { streamCapturedAudio(toStream) }
 
       // RMS math runs for every buffer while recording (not just the meter's 10Hz
       // throttle) so stopRecording's adaptive trailing-capture poll always sees a fresh
@@ -629,6 +627,12 @@ final class AudioCaptureEngine {
         )
       }
     }
+  }
+
+  func streamCapturedAudio(_ pcm: Data) {
+    // Discard zero-only frames from Live while retaining the recorded samples and health.
+    guard pcm.contains(where: { $0 != 0 }) else { return }
+    onAudioChunk?(pcm)
   }
 
   // A single conversion failure loses speech even when the following buffer is healthy.
@@ -738,7 +742,7 @@ final class AudioCaptureEngine {
         let end =
           chunk.index(offset, offsetBy: streamingChunkTargetBytes, limitedBy: chunk.endIndex)
           ?? chunk.endIndex
-        onAudioChunk?(chunk.subdata(in: offset..<end))
+        streamCapturedAudio(chunk.subdata(in: offset..<end))
         offset = end
       }
     }
@@ -953,12 +957,9 @@ final class AudioCaptureEngine {
     let duration = stopRequestTime - recordingStartTime
     let chunks = chunkCount
 
-    // 6. Silence-gate stats from the running accumulators - no rescan of the clip. The
-    // silence flush above was appended AFTER accumulation stopped, so it can never mask
-    // genuine silence; nil peak means zero real (pre-roll + key-held) samples, which
-    // callers treat as "not silent", matching the old too-short-clip behavior.
-    let peakDb: Double? =
-      statSampleCount > 0 ? 20 * log10(max(Double(turnMaxAbsSample), 1.0) / 32768.0) : nil
+    // Treat an absent measured peak like an all-zero clip so the commit gate fails closed.
+    let maxSample = statSampleCount > 0 ? turnMaxAbsSample : 0
+    let peakDb = 20 * log10(max(Double(maxSample), 1.0) / 32768.0)
     var speechFrames = 0
     for db in frameDbValues where db > silenceThresholdDb { speechFrames += 1 }
     // Whole-clip noise floor, from the same frameDbValues population speechFrames just
@@ -978,9 +979,9 @@ final class AudioCaptureEngine {
     // 7. Fire chunk callbacks outside the lock. Ordering preserved: trailing real audio first, then silence.
 
     if !interrupted, let trailing = trailingChunk {
-      onAudioChunk?(trailing)
+      streamCapturedAudio(trailing)
     }
-    if !interrupted, !silenceData.isEmpty {
+    if !interrupted, maxSample > 0, !silenceData.isEmpty {
       onAudioChunk?(silenceData)
     }
 

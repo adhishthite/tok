@@ -11,7 +11,7 @@ import IOKit
 import Network
 import SQLite3
 
-final class HistoryStore {
+public final class HistoryStore {
   private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
   let queue = DispatchQueue(label: "com.adhishthite.tok.history", qos: .utility)
@@ -28,7 +28,9 @@ final class HistoryStore {
     "History could not be saved. The database is busy or unavailable."
   private let dbPath: String
   private let sessionId = UUID().uuidString
-  private static let isoFormatter = ISO8601DateFormatter()
+  private let isoFormatter = ISO8601DateFormatter()
+  private var recentTurns: [(token: UUID, rowID: Int64)] = []
+  private static let recentTurnLimit = 64
 
   // A/B knob values, constant per process, stamped onto every row so experiment eras are
   // separable by config rather than by timestamp archaeology; buildId adds the git commit
@@ -56,7 +58,7 @@ final class HistoryStore {
     return (rawPath as NSString).expandingTildeInPath
   }
 
-  init(config: EngineConfiguration) {
+  public init(config: EngineConfiguration) {
     self.dbPath = Self.resolvedPath(config)
     self.endpointAligned = config.wsEndpointAligned
     self.chunkMs = config.chunkMs
@@ -95,7 +97,7 @@ final class HistoryStore {
     }
     chmod(dbPath, 0o600)
 
-    if sqlite3_exec(opened, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=2000;", nil, nil, nil)
+    if sqlite3_exec(opened, "PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL;", nil, nil, nil)
       != SQLITE_OK
     {
       markOpenFailure(
@@ -353,7 +355,7 @@ final class HistoryStore {
     }
   }
 
-  func record(_ r: TurnRecord) {
+  public func record(_ entry: TurnRecord, token: UUID? = nil) {
     queue.async { [weak self] in
       guard let self = self else { return }
       self.openIfNeeded()
@@ -361,7 +363,44 @@ final class HistoryStore {
         self.report(success: false)
         return
       }
-      let ok = self.withInsertRetry { self.insertTranscription(db, r) }
+      let ok = self.withInsertRetry { self.insertTranscription(db, entry) }
+      if ok, let token {
+        self.recentTurns.removeAll { $0.token == token }
+        self.recentTurns.append((token, sqlite3_last_insert_rowid(db)))
+        if self.recentTurns.count > Self.recentTurnLimit { self.recentTurns.removeFirst() }
+      }
+      self.report(success: ok)
+    }
+  }
+
+  public func updateTurnUsage(
+    token: UUID, inputTokens: Int?, outputTokens: Int?, transcriptionCostUSD: Double?,
+    totalCostUSD: Double?
+  ) {
+    queue.async { [weak self] in
+      guard let self, let db = self.db,
+        let index = self.recentTurns.firstIndex(where: { $0.token == token })
+      else { return }
+      let turn = self.recentTurns.remove(at: index)
+      self.recentTurns.append(turn)
+      let sql = """
+        UPDATE transcriptions
+        SET input_tokens=?, output_tokens=?, tokens_metered=?, transcription_cost_usd=?, cost_usd=?
+        WHERE id=?
+        """
+      let ok = self.withInsertRetry {
+        var stmt: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        defer { sqlite3_finalize(stmt) }
+        guard prepared == SQLITE_OK else { return prepared }
+        self.bindInt(stmt, 1, inputTokens)
+        self.bindInt(stmt, 2, outputTokens)
+        self.bindBool(stmt, 3, inputTokens != nil || outputTokens != nil)
+        self.bindDouble(stmt, 4, transcriptionCostUSD)
+        self.bindDouble(stmt, 5, totalCostUSD)
+        sqlite3_bind_int64(stmt, 6, turn.rowID)
+        return sqlite3_step(stmt)
+      }
       self.report(success: ok)
     }
   }
@@ -403,7 +442,7 @@ final class HistoryStore {
     }
 
     let now = Date()
-    self.bindText(stmt, 1, HistoryStore.isoFormatter.string(from: now))
+    self.bindText(stmt, 1, isoFormatter.string(from: now))
     self.bindDouble(stmt, 2, now.timeIntervalSince1970)
     self.bindText(stmt, 3, self.sessionId)
     self.bindText(stmt, 4, r.outcome)
@@ -527,7 +566,7 @@ final class HistoryStore {
       return prepared
     }
     let now = Date()
-    bindText(stmt, 1, HistoryStore.isoFormatter.string(from: now))
+    bindText(stmt, 1, isoFormatter.string(from: now))
     bindDouble(stmt, 2, now.timeIntervalSince1970)
     bindText(stmt, 3, sessionId)
     bindText(stmt, 4, wrong)
@@ -590,12 +629,13 @@ final class HistoryStore {
     return stepped
   }
 
-  func close() {
+  public func close() {
     queue.sync {
       guard let db = self.db else { return }
       sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
       sqlite3_close(db)
       self.db = nil
+      self.recentTurns.removeAll()
     }
   }
 }

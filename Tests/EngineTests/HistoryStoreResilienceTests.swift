@@ -88,6 +88,58 @@ final class HistoryStoreResilienceTests: XCTestCase {
     XCTAssertEqual(rowCount(config.historyDbPath), 1)
   }
 
+  func testLateUsageUpdatesMatchingRowAndTracksLRU() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var config = EngineConfiguration()
+    config.historyDbPath = directory.appendingPathComponent("history.db").path
+    let store = HistoryStore(config: config)
+    defer { store.close() }
+    let retained = UUID()
+    let evicted = UUID()
+    store.record(Self.turn("retained"), token: retained)
+    store.record(Self.turn("evicted"), token: evicted)
+    for _ in 0..<62 { store.record(Self.turn("other"), token: UUID()) }
+    store.updateTurnUsage(
+      token: retained, inputTokens: 1, outputTokens: nil, transcriptionCostUSD: nil,
+      totalCostUSD: nil)
+    store.record(Self.turn("new"), token: UUID())
+    store.updateTurnUsage(
+      token: retained, inputTokens: 12, outputTokens: 4, transcriptionCostUSD: 0.125,
+      totalCostUSD: 0.25)
+    store.updateTurnUsage(
+      token: evicted, inputTokens: 99, outputTokens: 99, transcriptionCostUSD: 1, totalCostUSD: 1)
+
+    try store.queue.sync {
+      let db = try XCTUnwrap(store.db)
+      var stmt: OpaquePointer?
+      XCTAssertEqual(sqlite3_prepare_v2(db, "PRAGMA busy_timeout;", -1, &stmt, nil), SQLITE_OK)
+      XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+      XCTAssertEqual(sqlite3_column_int(stmt, 0), 2000)
+      sqlite3_finalize(stmt)
+      stmt = nil
+      let sql = """
+        SELECT input_tokens, output_tokens, tokens_metered, transcription_cost_usd, cost_usd
+        FROM transcriptions WHERE text IN ('retained', 'evicted') ORDER BY id;
+        """
+      defer { sqlite3_finalize(stmt) }
+      XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &stmt, nil), SQLITE_OK)
+      XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+      XCTAssertEqual(sqlite3_column_int(stmt, 0), 12)
+      XCTAssertEqual(sqlite3_column_int(stmt, 1), 4)
+      XCTAssertEqual(sqlite3_column_int(stmt, 2), 1)
+      XCTAssertEqual(sqlite3_column_double(stmt, 3), 0.125)
+      XCTAssertEqual(sqlite3_column_double(stmt, 4), 0.25)
+      XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+      XCTAssertEqual(sqlite3_column_type(stmt, 0), SQLITE_NULL)
+      XCTAssertEqual(sqlite3_column_type(stmt, 1), SQLITE_NULL)
+      XCTAssertEqual(sqlite3_column_int(stmt, 2), 0)
+      XCTAssertEqual(sqlite3_column_type(stmt, 3), SQLITE_NULL)
+      XCTAssertEqual(sqlite3_column_double(stmt, 4), 0)
+      XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+    }
+  }
+
   // Holds the database's single write slot from a second connection, the way another
   // process browsing history would.
   private final class WriteLock {

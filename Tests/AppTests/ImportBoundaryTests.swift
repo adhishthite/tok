@@ -77,6 +77,23 @@ final class ImportBoundaryTests: XCTestCase {
     }
   }
 
+  func testImportStripsConsentPrivacyAndStorageKeys() throws {
+    try withSettings { settings, root in
+      let keys = [
+        "LEARN_CORRECTIONS", "POST_PROCESS_ENABLED", "POST_PROCESS_APP_CONTEXT",
+        "KEEP_MICROPHONE_WARM", "MIC_WARM_HOLD_SECONDS", "PRIVACY_MODE", "SHARE_USAGE_METRICS",
+        "HISTORY", "STATS", "STATS_WORDS", "HISTORY_DB", "HISTORY_RETENTION_DAYS",
+        "AX_INJECTION_ENABLED",
+      ]
+      let file = root.appendingPathComponent("settings.env")
+      let rows = keys.map { "\($0)=1" } + ["HOTKEY=RIGHT_OPTION"]
+      try rows.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+      try settings.importConfiguration(from: file)
+      XCTAssertEqual(settings.values, ["HOTKEY": "RIGHT_OPTION"])
+      for key in keys { XCTAssertNil(settings.values[key], key) }
+    }
+  }
+
   private func withSettings(_ body: (SettingsStore, URL) throws -> Void) throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

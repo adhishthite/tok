@@ -15,6 +15,20 @@ import XCTest
 @testable import TokEngine
 
 final class ClipboardRegressionTests: XCTestCase {
+  func testSyntheticPasteEventsCarryMarkerWithoutSuppressingLocalEvents() throws {
+    let source = try XCTUnwrap(CGEventSource(stateID: .hidSystemState))
+    source.localEventsSuppressionInterval = 0.25
+    let (down, up) = try XCTUnwrap(TextInjector.pasteEvents(source: source))
+    XCTAssertEqual(source.localEventsSuppressionInterval, 0)
+    XCTAssertEqual(down.type, .keyDown)
+    XCTAssertEqual(up.type, .keyUp)
+    for event in [down, up] {
+      XCTAssertEqual(event.flags, .maskCommand)
+      XCTAssertEqual(
+        event.getIntegerValueField(.eventSourceUserData), TextInjector.syntheticEventMarker)
+    }
+  }
+
   func testReferenceFixtures() throws {
     // These tests use an in-memory provider. They never read or write the system clipboard.
 

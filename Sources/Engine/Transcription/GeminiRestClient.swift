@@ -93,14 +93,12 @@ struct GeminiRestClient {
       return
     }
 
-    let urlString =
-      "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent"
-    guard let url = URL(string: urlString) else {
+    guard let url = GeminiEndpoint.generateContentURL(for: model) else {
       completion(
         .failure(
           NSError(
             domain: "Tok", code: -2,
-            userInfo: [NSLocalizedDescriptionKey: "Invalid REST URL."])))
+            userInfo: [NSLocalizedDescriptionKey: "Invalid Gemini REST model name."])))
       return
     }
 
@@ -110,58 +108,22 @@ struct GeminiRestClient {
     request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
     request.timeoutInterval = 10.0
 
-    // The small prompt/system strings still go through JSONSerialization for real escaping.
-    let audioPart = Self.audioPart(audio)
-
-    let body: String
-    if model.contains("transcribe") {
-      // Dedicated STT Foundation Model (Pure Audio, zero developer instruction requirement)
-      body = "{\"contents\":[{\"parts\":[" + audioPart + "]}]}"
-    } else {
-      // General Multimodal LLM (Prompt & System Instruction guided)
-      // The live route polishes only when SMART transcription is on. Asking the fallback to
-      // polish regardless made the same speech come back differently depending on which
-      // route won the race, so the prompt now follows the same setting.
-      var promptText =
-        smartTranscription
-        ? "Transcribe this audio precisely. Fix punctuation, capitalization, and grammar. Remove filler words (um, uh, you know). Preserve technical terms, acronyms, code snippets, numbers, and formatting. Output ONLY the polished transcription without commentary, explanations, or quotes."
-        : "Transcribe this audio verbatim. Keep every spoken word, including fillers. Add only standard punctuation and capitalization. Output ONLY the transcription."
-      var systemText =
-        smartTranscription
-        ? "You are a professional voice dictation engine. Transcribe and polish the spoken audio into clean text. Output ONLY the final text."
-        : "You are a verbatim voice transcription engine. Write exactly what was said. Output ONLY the final text."
-
-      if !languageCodes.isEmpty {
-        let langList = languageCodes.joined(separator: ", ")
-        promptText += "\nTarget language(s): \(langList)"
-        systemText += "\nTarget language(s): \(langList)"
-      }
-
-      if !customVocabulary.isEmpty {
-        let vocabList = customVocabulary.joined(separator: ", ")
-        promptText += "\nCustom vocabulary & technical terms to recognize accurately: \(vocabList)"
-        systemText += "\nCustom vocabulary: \(vocabList)"
-      }
-
-      guard let promptJson = jsonFragment(["text": promptText]),
-        let systemJson = jsonFragment(["parts": [["text": systemText]]])
-      else {
-        completion(
-          .failure(
-            NSError(
-              domain: "Tok", code: -3,
-              userInfo: [NSLocalizedDescriptionKey: "Failed to serialize REST JSON."])))
-        return
-      }
-      body =
-        "{\"contents\":[{\"parts\":[" + audioPart + "," + promptJson + "]}],"
-        + "\"generationConfig\":{\"temperature\":0},"
-        + "\"systemInstruction\":" + systemJson + "}"
+    do {
+      request.httpBody = try requestBody(
+        audio: audio, model: model, languageCodes: languageCodes,
+        customVocabulary: customVocabulary,
+        smartTranscription: smartTranscription)
+    } catch {
+      completion(
+        .failure(
+          NSError(
+            domain: "Tok", code: -3,
+            userInfo: [NSLocalizedDescriptionKey: "Failed to serialize REST JSON."])))
+      return
     }
 
-    request.httpBody = Data(body.utf8)
-
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = PostProcessingRedirectPolicy.session.dataTask(with: request) {
+      data, response, error in
       scope.completedTask()
       guard !scope.isCancelled else { return }
       let elapsedMs = (ProcessInfo.processInfo.systemUptime - startTime) * 1000.0
@@ -189,13 +151,14 @@ struct GeminiRestClient {
           completion(.failure(RESTResponse.dailyQuotaError()))
           return
         }
-        let delay =
-          Self.retryDelaySeconds(from: data, response: response as? HTTPURLResponse) ?? 2.0
-        if !isRetry, delay <= 8.0 {
+        if !isRetry,
+          let delay = Self.rateLimitRetryDelay(
+            from: data, response: response as? HTTPURLResponse)
+        {
           Log.warn(
             "REST",
             "429 rate limited on \(model) - retrying once after \(String(format: "%.1f", delay))s.")
-          scope.schedule(after: max(0, delay)) {
+          scope.schedule(after: delay) {
             Self.perform(
               audio: audio, apiKey: apiKey, model: model, languageCodes: languageCodes,
               customVocabulary: customVocabulary, smartTranscription: smartTranscription,
@@ -232,31 +195,13 @@ struct GeminiRestClient {
         outputTokens = usage["candidatesTokenCount"] as? Int
       }
 
-      // One shared reader for both REST routes: it joins every non-thought part and reports
-      // the finish reason, so a truncated or blocked answer can no longer pass as a whole one.
-      switch GenerateContentDecoder.decode(json) {
+      switch Self.decodeTranscription(json, model: model) {
       case .text(let text):
-        // The REST path prompts a general-purpose model to transcribe; its documented
-        // failure mode is answering instead of transcribing. Gate before this text
-        // ever reaches insertion (Feature: RestValidationGate).
-        let cleanedText = RestValidationGate.clean(text)
-        if let reason = RestValidationGate.rejectionReason(cleanedText) {
-          Log.warn(
-            "GATE", "REST result rejected (\(reason)); \(cleanedText.count) characters withheld.")
-          completion(
-            .failure(
-              NSError(
-                domain: "Tok", code: -7,
-                userInfo: [
-                  NSLocalizedDescriptionKey: "REST result rejected by validation gate: \(reason)"
-                ])))
-        } else {
-          completion(
-            .success(
-              (
-                text: cleanedText, latencyMs: elapsedMs, inputTokens: inputTokens,
-                outputTokens: outputTokens
-              )))
+        do {
+          let transcript = try Self.validatedTranscript(text, model: model)
+          completion(.success((transcript, elapsedMs, inputTokens, outputTokens)))
+        } catch {
+          completion(.failure(error))
         }
       case .empty:
         // Speech model returned empty transcription (e.g. silent or non-speech audio)
@@ -284,23 +229,95 @@ struct GeminiRestClient {
     scope.start(task)
   }
 
-  /// Serializes one small object to a JSON string for splicing into the hand-built envelope.
-  private static func jsonFragment(_ obj: Any) -> String? {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-    return String(data: data, encoding: .utf8)
+  static func requestBody(
+    audio: (data: Data, mimeType: String), model: String, languageCodes: [String],
+    customVocabulary: [String], smartTranscription: Bool
+  ) throws -> Data {
+    let audioPart = Self.audioPart(audio)
+    if ModelCapabilities.isDedicatedSTT(model) {
+      var transcription: [String: Any] = ["mode": smartTranscription ? "SMART" : "VERBATIM"]
+      if !languageCodes.isEmpty { transcription["languageCodes"] = languageCodes }
+      if !customVocabulary.isEmpty { transcription["customVocabulary"] = customVocabulary }
+      let generation = try jsonFragment(["audioTranscriptionConfig": transcription])
+      return Data(
+        ("{\"store\":false,\"contents\":[{\"parts\":[" + audioPart
+          + "]}],\"generationConfig\":" + generation + "}").utf8)
+    }
+
+    // General Multimodal LLM (Prompt & System Instruction guided)
+    // The live route polishes only when SMART transcription is on. Asking the fallback to
+    // polish regardless made the same speech come back differently depending on which
+    // route won the race, so the prompt now follows the same setting.
+    var promptText =
+      smartTranscription
+      ? "Transcribe this audio precisely. Fix punctuation, capitalization, and grammar. Remove filler words (um, uh, you know). Preserve technical terms, acronyms, code snippets, numbers, and formatting. Output ONLY the polished transcription without commentary, explanations, or quotes."
+      : "Transcribe this audio verbatim. Keep every spoken word, including fillers. Add only standard punctuation and capitalization. Output ONLY the transcription."
+    var systemText =
+      smartTranscription
+      ? "You are a professional voice dictation engine. Transcribe and polish the spoken audio into clean text. Output ONLY the final text."
+      : "You are a verbatim voice transcription engine. Write exactly what was said. Output ONLY the final text."
+
+    if !languageCodes.isEmpty {
+      let langList = languageCodes.joined(separator: ", ")
+      promptText += "\nTarget language(s): \(langList)"
+      systemText += "\nTarget language(s): \(langList)"
+    }
+
+    if !customVocabulary.isEmpty {
+      let vocabList = customVocabulary.joined(separator: ", ")
+      promptText += "\nCustom vocabulary & technical terms to recognize accurately: \(vocabList)"
+      systemText += "\nCustom vocabulary: \(vocabList)"
+    }
+
+    let prompt = try jsonFragment(["text": promptText])
+    let instruction = try jsonFragment(["parts": [["text": systemText]]])
+    return Data(
+      ("{\"store\":false,\"contents\":[{\"parts\":[" + audioPart + "," + prompt + "]}],"
+        + "\"generationConfig\":{\"temperature\":0},"
+        + "\"systemInstruction\":" + instruction + "}").utf8)
   }
 
-  /// Extracts a short retry hint from a 429: the `Retry-After` header (seconds), else the
-  /// google.rpc.RetryInfo "retryDelay": "2s" detail in the response body. nil if neither parses.
-  private static func retryDelaySeconds(from data: Data, response: HTTPURLResponse?) -> Double? {
-    if let header = response?.value(forHTTPHeaderField: "Retry-After"), let seconds = Double(header)
-    {
-      return seconds
+  static func decodeTranscription(_ json: [String: Any], model: String)
+    -> GenerateContentDecoder.Outcome
+  {
+    ModelCapabilities.isDedicatedSTT(model)
+      ? GenerateContentDecoder.decodeAudioTranscription(json) : GenerateContentDecoder.decode(json)
+  }
+
+  static func validatedTranscript(_ text: String, model: String) throws -> String {
+    // The gate catches general models answering the speaker instead of transcribing them.
+    guard !ModelCapabilities.isDedicatedSTT(model) else { return text }
+    let cleaned = RestValidationGate.clean(text)
+    if let reason = RestValidationGate.rejectionReason(cleaned) {
+      Log.warn("GATE", "REST result rejected (\(reason)); \(cleaned.count) characters withheld.")
+      throw NSError(
+        domain: "Tok", code: -7,
+        userInfo: [
+          NSLocalizedDescriptionKey: "REST result rejected by validation gate: \(reason)"
+        ])
     }
+    return cleaned
+  }
+
+  /// Serialize only the small metadata, leaving the already encoded audio part untouched.
+  private static func jsonFragment(_ object: [String: Any]) throws -> String {
+    String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+  }
+
+  static func rateLimitRetryDelay(
+    from data: Data, response: HTTPURLResponse?, now: Date = Date()
+  ) -> TimeInterval? {
+    let header = response?.value(forHTTPHeaderField: "Retry-After")
+    let delay =
+      header.flatMap { HTTPRetryAfter.delay($0, now: now) } ?? retryInfoDelay(from: data) ?? 2
+    return delay <= 8 ? delay : nil
+  }
+
+  private static func retryInfoDelay(from data: Data) -> TimeInterval? {
     guard let body = String(data: data, encoding: .utf8) else { return nil }
     if let range = body.range(of: #""retryDelay"\s*:\s*"([0-9.]+)s""#, options: .regularExpression)
     {
-      let match = String(body[range])
+      let match = body[range]
       let digits = match.drop(while: { !$0.isNumber }).prefix(while: { $0.isNumber || $0 == "." })
       return Double(digits)
     }

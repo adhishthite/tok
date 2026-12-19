@@ -4,6 +4,17 @@
 import Foundation
 
 final class PostProcessingRedirectPolicy: NSObject, URLSessionTaskDelegate {
+  static let session = makeSession()
+
+  static func makeSession(resourceTimeout: TimeInterval = 10) -> URLSession {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForResource = resourceTimeout
+    configuration.urlCache = nil
+    configuration.httpCookieStorage = nil
+    return URLSession(
+      configuration: configuration, delegate: PostProcessingRedirectPolicy(), delegateQueue: nil)
+  }
+
   func urlSession(
     _ session: URLSession, task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,

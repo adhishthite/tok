@@ -124,6 +124,7 @@ public struct EngineConfiguration: Sendable {
   // Release the mic (status-bar indicator off) after this many seconds without a dictation;
   // the next key-down re-arms it. 0 = keep the mic always on (lowest latency, indicator lit).
   public var keepMicrophoneWarm: Bool = false
+  public var micWarmHoldSeconds: Int = 0
   public var micIdleTimeoutSec: Int = 300
   // Token pricing (USD per 1M tokens), used only for the per-dictation cost line in the
   // diagnostics. Defaults match Aug 2026 public-preview pricing for the two default models.
@@ -153,8 +154,8 @@ public struct EngineConfiguration: Sendable {
   // Assigned by SettingsStore; never a user preference or imported .env setting.
   public var buildId: String = ""
   // Analyzer-only knobs (--analyze / make analyze). Analysis is rare and offline, so it
-  // can afford a stronger model than the REST fallback; empty falls back to GEMINI_MODEL.
-  public var analyzeModel: String = "gemini-3.7-flash"
+  // can use a stronger model than the REST fallback. An empty value uses the analyzer fallback.
+  public var analyzeModel: String = ModelCatalog.defaultAnalyzeModel
   // Free-text persona for the analysis prompt ("solutions architect at ...; daily terms:
   // GCP services, AI products") so the model can judge what a garbled phrase plausibly
   // meant. Also settable as "# context: ..." lines in the vocabulary file; the knob wins.

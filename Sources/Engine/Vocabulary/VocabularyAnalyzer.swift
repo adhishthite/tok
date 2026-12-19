@@ -13,13 +13,14 @@ public enum VocabularyAnalyzer {
       string: config.historyDbPath.isEmpty
         ? "~/Library/Application Support/Tok/history.db" : config.historyDbPath
     ).expandingTildeInPath
-    let rows = try loadRows(dbPath: path, days: max(1, min(365, days)))
+    let model = analysisModel(config)
+    guard GeminiEndpoint.isValidModelID(model), ModelCapabilities.allowsCleanupAndAnalysis(model)
+    else { throw VocabularyAnalysisError.invalidModel }
+    let (rows, observed) = try loadHistory(dbPath: path, days: max(1, min(365, days)))
     guard rows.count >= 5 else { throw VocabularyAnalysisError.insufficientHistory }
     try Task.checkCancellation()
-    let observed = loadCorrections(dbPath: path, days: days)
     let prompt = buildPrompt(
       rows: rows, pairs: findRetryPairs(rows), observed: observed, config: config)
-    let model = config.analyzeModel.isEmpty ? config.geminiModel : config.analyzeModel
     let raw = try await requestAnalysis(prompt: prompt, model: model, config: config)
     try Task.checkCancellation()
     var known = Set(config.customVocabulary.map { $0.lowercased() })
@@ -33,26 +34,67 @@ public enum VocabularyAnalyzer {
     !value.isEmpty && !value.hasPrefix("#") && !value.contains("=>") && !value.contains(",")
       && value.rangeOfCharacter(from: .newlines) == nil
   }
-  private static func requestAnalysis(prompt: String, model: String, config: EngineConfiguration)
-    async throws -> [String: Any]
+  static func analysisModel(_ config: EngineConfiguration) -> String {
+    config.analyzeModel.isEmpty ? ModelCatalog.fallbackAnalyzeModel : config.analyzeModel
+  }
+
+  static func makeRequest(prompt: String, model: String, config: EngineConfiguration) throws
+    -> URLRequest
   {
-    guard
-      let url = URL(
-        string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")
-    else { throw VocabularyAnalysisError.invalidResponse }
+    guard let url = GeminiEndpoint.generateContentURL(for: model),
+      ModelCapabilities.allowsCleanupAndAnalysis(model)
+    else { throw VocabularyAnalysisError.invalidModel }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue(config.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
-    request.httpBody = try JSONSerialization.data(withJSONObject: [
+    request.timeoutInterval = 30
+
+    func arraySchema(fields: [String], limit: Int) -> [String: Any] {
+      [
+        "type": "array", "maxItems": limit,
+        "items": [
+          "type": "object", "required": fields,
+          "properties": Dictionary(uniqueKeysWithValues: fields.map { ($0, ["type": "string"]) }),
+        ] as [String: Any],
+      ]
+    }
+
+    var generation: [String: Any] = [
+      "maxOutputTokens": ModelCapabilities.recommendedMaxOutputTokens(model),
+      "responseFormat": [
+        "text": [
+          "mimeType": "APPLICATION_JSON",
+          "schema": [
+            "type": "object", "required": ["vocabulary", "replacements"],
+            "properties": [
+              "vocabulary": arraySchema(fields: ["term", "reason"], limit: 15),
+              "replacements": arraySchema(fields: ["wrong", "right", "reason"], limit: 10),
+            ],
+          ] as [String: Any],
+        ]
+      ],
+    ]
+    if !ModelCapabilities.isGemini4Family(model) { generation["temperature"] = 0.2 }
+    if let level = ModelCapabilities.defaultAnalyzeThinkingLevel(model) {
+      generation["thinkingConfig"] = ["thinkingLevel": level]
+    }
+    var body: [String: Any] = [
+      "store": false,
       "contents": [["parts": [["text": prompt]]]],
-      "generationConfig": ["temperature": 0.2, "responseMimeType": "application/json"],
-    ])
-    let settings = URLSessionConfiguration.ephemeral
-    settings.timeoutIntervalForRequest = 30
-    settings.timeoutIntervalForResource = 45
-    let session = URLSession(configuration: settings)
-    defer { session.invalidateAndCancel() }
+      "generationConfig": generation,
+    ]
+    if ModelCapabilities.supportsCacheControl(model) { body["cacheControl"] = ["mode": "OFF"] }
+    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    return request
+  }
+
+  private static let session = PostProcessingRedirectPolicy.makeSession(resourceTimeout: 45)
+
+  private static func requestAnalysis(prompt: String, model: String, config: EngineConfiguration)
+    async throws -> [String: Any]
+  {
+    let request = try makeRequest(prompt: prompt, model: model, config: config)
     let (data, response) = try await session.data(for: request)
     guard let response = response as? HTTPURLResponse else {
       throw VocabularyAnalysisError.invalidResponse
@@ -60,28 +102,63 @@ public enum VocabularyAnalyzer {
     guard (200...299).contains(response.statusCode) else {
       throw VocabularyAnalysisError.http(response.statusCode)
     }
-    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let candidates = json["candidates"] as? [[String: Any]],
-      let content = candidates.first?["content"] as? [String: Any],
-      let parts = content["parts"] as? [[String: Any]],
-      let text = parts.first?["text"] as? String, let bytes = text.data(using: .utf8),
-      let result = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+    return try decodeResponse(data)
+  }
+
+  static func decodeResponse(_ data: Data) throws -> [String: Any] {
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { throw VocabularyAnalysisError.invalidResponse }
+    if let usage = json["usageMetadata"] as? [String: Any] {
+      let input = (usage["promptTokenCount"] as? Int).map(String.init) ?? "unknown"
+      let output = (usage["candidatesTokenCount"] as? Int).map(String.init) ?? "unknown"
+      let thinking = (usage["thoughtsTokenCount"] as? Int).map(String.init) ?? "unknown"
+      Log.info("ANALYZE", "Usage tokens: input=\(input) output=\(output) thinking=\(thinking)")
+    }
+    guard case .text(let text) = GenerateContentDecoder.decode(json),
+      let result = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
     else { throw VocabularyAnalysisError.invalidResponse }
     return result
   }
-  private static func loadRows(dbPath: String, days: Int) throws -> [Row] {
-    var handle: OpaquePointer?
-    guard sqlite3_open_v2(dbPath, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db = handle
-    else {
-      let msg =
-        handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown sqlite3_open_v2 error"
-      if let handle = handle { sqlite3_close(handle) }
-      Log.error("ANALYZE", "Failed to open history DB: \(msg)")
-      throw VocabularyAnalysisError.historyUnavailable
-    }
-    defer { sqlite3_close(db) }
-    sqlite3_exec(db, "PRAGMA busy_timeout=2000;", nil, nil, nil)
 
+  static func openHistory(dbPath: String) throws -> OpaquePointer {
+    if let db = openHistory(dbPath: dbPath, flags: SQLITE_OPEN_READONLY) { return db }
+
+    // Read-only WAL access can fail on the first read when either sidecar is missing.
+    // Allow SQLite to create the sidecars, with statement-level writes disabled.
+    let files = FileManager.default
+    if !files.fileExists(atPath: dbPath + "-wal") || !files.fileExists(atPath: dbPath + "-shm"),
+      let db = openHistory(dbPath: dbPath, flags: SQLITE_OPEN_READWRITE)
+    {
+      return db
+    }
+    throw VocabularyAnalysisError.historyUnavailable
+  }
+
+  private static func openHistory(dbPath: String, flags: Int32) -> OpaquePointer? {
+    var handle: OpaquePointer?
+    guard sqlite3_open_v2(dbPath, &handle, flags, nil) == SQLITE_OK, let db = handle else {
+      if let handle { sqlite3_close(handle) }
+      return nil
+    }
+    guard
+      sqlite3_exec(
+        db, "PRAGMA busy_timeout=2000; PRAGMA query_only=ON; SELECT count(*) FROM sqlite_schema;",
+        nil, nil, nil) == SQLITE_OK
+    else {
+      sqlite3_close(db)
+      return nil
+    }
+    return db
+  }
+
+  private static func loadHistory(dbPath: String, days: Int) throws -> ([Row], [ObservedCorrection])
+  {
+    let db = try openHistory(dbPath: dbPath)
+    defer { sqlite3_close(db) }
+    return (try loadRows(db: db, days: days), loadCorrections(db: db, days: days))
+  }
+
+  private static func loadRows(db: OpaquePointer, days: Int) throws -> [Row] {
     let sql = """
       SELECT ts_epoch, app_name, text FROM transcriptions
       WHERE outcome = 'success' AND text IS NOT NULL AND length(trim(text)) > 0 AND ts_epoch >= ?
@@ -132,16 +209,7 @@ public enum VocabularyAnalyzer {
   // Lenient companion to loadRows: the corrections table only exists once
   // LEARN_CORRECTIONS has run, so a failed prepare on an older DB is expected silence,
   // not an error.
-  private static func loadCorrections(dbPath: String, days: Int) -> [ObservedCorrection] {
-    var handle: OpaquePointer?
-    guard sqlite3_open_v2(dbPath, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db = handle
-    else {
-      if let handle = handle { sqlite3_close(handle) }
-      return []
-    }
-    defer { sqlite3_close(db) }
-    sqlite3_exec(db, "PRAGMA busy_timeout=2000;", nil, nil, nil)
-
+  private static func loadCorrections(db: OpaquePointer, days: Int) -> [ObservedCorrection] {
     let sql = """
       SELECT ts_epoch, wrong_text, right_text, app_name FROM corrections
       WHERE ts_epoch >= ? ORDER BY ts_epoch DESC LIMIT 200

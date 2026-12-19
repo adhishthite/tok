@@ -138,6 +138,15 @@ public enum SettingCatalog {
       config.keepMicrophoneWarm = (value.lowercased() == "true" || value == "1")
     },
     SettingDefinition(
+      key: "MIC_WARM_HOLD_SECONDS", title: "Keep microphone ready after dictation",
+      help:
+        "Set a time such as 25 seconds to keep the microphone ready briefly after a spoken dictation so the next one starts faster. macOS shows the microphone indicator during that time. Audio stays in memory between dictations. Zero turns this off.",
+      group: .audio, section: "Microphone", kind: .integer(0...300), unit: .seconds,
+      enabledWhen: .isOff("KEEP_MICROPHONE_WARM"), defaultValue: "0", restartsEngine: false
+    ) { config, value in
+      if let seconds = Int(value) { config.micWarmHoldSeconds = min(300, max(0, seconds)) }
+    },
+    SettingDefinition(
       key: "MIC_IDLE_TIMEOUT", title: "Release an idle microphone",
       help:
         "Seconds before releasing warm capture. Zero keeps it open. Applies only when “Keep microphone ready” is on.",
@@ -306,7 +315,7 @@ public enum SettingCatalog {
       key: "ANALYZE_MODEL", title: "Vocabulary analysis model",
       help: "Used only when you request suggestions from history.", group: .advanced,
       section: "Models", kind: .text,
-      defaultValue: "gemini-3.7-flash"
+      defaultValue: ModelCatalog.defaultAnalyzeModel
     ) { config, value in
       config.analyzeModel = value
     },
@@ -377,7 +386,8 @@ public enum SettingCatalog {
       key: "PRE_ROLL_MS", title: "Pre-roll",
       help: "Milliseconds retained before pressing the shortcut when warm capture is enabled.",
       group: .advanced, section: "Capture timing", kind: .integer(0...1000), unit: .milliseconds,
-      enabledWhen: .isOn("KEEP_MICROPHONE_WARM"), defaultValue: "400"
+      enabledWhen: .isOn("KEEP_MICROPHONE_WARM").or(.isPositive("MIC_WARM_HOLD_SECONDS")),
+      defaultValue: "400"
     ) { config, value in
       if let ms = Int(value) { config.preRollMs = min(1000, max(0, ms)) }
     },

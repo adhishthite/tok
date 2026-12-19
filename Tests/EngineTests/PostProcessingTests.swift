@@ -196,21 +196,42 @@ final class PostProcessingTests: XCTestCase {
         text: original, configuration: config, appName: nil, appBundleId: nil))
   }
 
-  func testMinimalThinkingAppliesOnlyToTheDefaultCleanupModel() throws {
+  func testCleanupWireConfigurationByModel() throws {
     var config = EngineConfiguration()
     config.geminiApiKey = "fixture"
-    func thinking(_ model: String) throws -> Any? {
+    let cases: [(String, String?, Bool)] = [
+      ("gemini-helium", "MINIMAL", true), ("gemini-4-hydrogen", "LOW", true),
+      ("gemini-4-neon", "LOW", true), ("gemini-4-carbon", "LOW", true),
+      ("gemini-3.5-flash-lite", "MINIMAL", false), ("gemini-3.1-flash-lite", nil, false),
+    ]
+    for (model, level, gemini4) in cases {
       config.postProcessModel = model
       let request = try PostProcessingClient.makeRequest(
         text: "hello", configuration: config, appName: nil, appBundleId: nil)
       let body = try XCTUnwrap(
         JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+      XCTAssertEqual(body["store"] as? Bool, false)
+      XCTAssertEqual(body["cacheControl"] as? [String: String], gemini4 ? ["mode": "OFF"] : nil)
       let generation = try XCTUnwrap(body["generationConfig"] as? [String: Any])
-      return generation["thinkingConfig"]
+      XCTAssertEqual(generation["temperature"] as? Int, gemini4 ? nil : 0)
+      XCTAssertEqual(generation["maxOutputTokens"] as? Int, gemini4 ? 32768 : 8192)
+      XCTAssertEqual((generation["thinkingConfig"] as? [String: String])?["thinkingLevel"], level)
+      XCTAssertNil(generation["responseMimeType"])
+      XCTAssertNil(generation["responseSchema"])
+      let text = try XCTUnwrap((generation["responseFormat"] as? [String: [String: Any]])?["text"])
+      XCTAssertEqual(text["mimeType"] as? String, "APPLICATION_JSON")
+      let schema = try XCTUnwrap(text["schema"] as? [String: Any])
+      XCTAssertEqual(schema["required"] as? [String], ["text"])
     }
-    let minimal = try XCTUnwrap(try thinking("gemini-3.5-flash-lite") as? [String: String])
-    XCTAssertEqual(minimal, ["thinkingLevel": "minimal"])
-    XCTAssertNil(try thinking("gemini-3.1-flash-lite"))
+  }
+
+  func testCleanupRejectsDedicatedTranscriptionModels() {
+    var config = EngineConfiguration()
+    config.geminiApiKey = "fixture"
+    config.postProcessModel = "gemini-transcribe-1"
+    XCTAssertThrowsError(
+      try PostProcessingClient.makeRequest(
+        text: "hello", configuration: config, appName: nil, appBundleId: nil))
   }
 
   func testMalformedTruncatedAndOversizedOutputFallBackWithUsagePreserved() throws {

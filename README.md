@@ -83,8 +83,9 @@ make check    # Run tests, lint, and reference checks
 stays in `build/`. Run `make format` before `make check`.
 
 For local development, `make run` can seed settings from an ignored `.env` and
-store its API key in Keychain. It preserves the current history path and retention
-choice. Never commit credentials.
+store its API key in Keychain. Change consent, privacy, and storage settings in Tok.
+See [the configuration template](.env.example) for keys the import skips.
+Never commit credentials.
 
 | Task | Guide |
 | --- | --- |
@@ -148,6 +149,7 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | --- | --- | --- | --- | --- |
 | Microphone | <code>INPUT_DEVICE</code> | (empty) | System Default, Automatic, or a connected microphone | System Default follows your Mac’s sound settings. Automatic uses the built-in microphone with the lid open and an external microphone with it closed. |
 | Keep microphone ready | <code>KEEP_MICROPHONE_WARM</code> | <code>false</code> | true, false | Keep capturing between dictations for pre-roll. macOS will show microphone use while idle. |
+| Keep microphone ready after dictation | <code>MIC_WARM_HOLD_SECONDS</code> | <code>0</code> | 0 to 300 | Set a time such as 25 seconds to keep the microphone ready briefly after a spoken dictation so the next one starts faster. macOS shows the microphone indicator during that time. Audio stays in memory between dictations. Zero turns this off. |
 | Release an idle microphone | <code>MIC_IDLE_TIMEOUT</code> | <code>300</code> | 0 to 7200 | Seconds before releasing warm capture. Zero keeps it open. Applies only when “Keep microphone ready” is on. |
 | Lower other audio while dictating | <code>DUCK_AUDIO</code> | <code>false</code> | true, false | Restore the volume after capture. Your manual volume changes take priority. |
 | Background volume fraction | <code>DUCK_FRACTION</code> | <code>0.2</code> | 0.0 to 1.0 | How much output volume to keep while dictating, from zero to one. |

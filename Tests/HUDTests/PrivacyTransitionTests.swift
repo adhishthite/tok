@@ -110,6 +110,44 @@ final class HUDPrivacyTransitionTests: XCTestCase {
     XCTAssertFalse(hud.notchPanel.isVisible)
   }
 
+  func testHUDTearsDownBothObserversAndCachesReduceMotion() {
+    let screen = ObserverTrackingCenter()
+    let accessibility = ObserverTrackingCenter()
+    var reads = 0
+    weak var weakHUD: FloatingHUD?
+    autoreleasepool {
+      let hud = FloatingHUD(
+        reduceMotion: {
+          reads += 1
+          return true
+        },
+        accessibilityNotifications: accessibility, screenNotifications: screen)
+      weakHUD = hud
+      hud.showListening()
+      hud.applyFrame()
+      hud.applyFrame()
+      XCTAssertEqual(reads, 1)
+      accessibility.post(
+        name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+      XCTAssertEqual(reads, 2)
+      hud.stopTick()
+      hud.hostPanel.orderOut(nil)
+      hud.notchPanel.orderOut(nil)
+    }
+    XCTAssertNil(weakHUD)
+    XCTAssertEqual(screen.removals, 1)
+    XCTAssertEqual(accessibility.removals, 1)
+  }
+
+  private final class ObserverTrackingCenter: NotificationCenter, @unchecked Sendable {
+    @MainActor private(set) var removals = 0
+
+    override func removeObserver(_ observer: Any) {
+      MainActor.assumeIsolated { removals += 1 }
+      super.removeObserver(observer)
+    }
+  }
+
   func testStoppingAuraMotionRemovesAnActiveRipple() {
     let aura = AuraView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
     let ripple = CAShapeLayer()

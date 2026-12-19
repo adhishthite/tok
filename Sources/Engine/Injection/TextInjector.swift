@@ -11,7 +11,9 @@ import IOKit
 import Network
 import SQLite3
 
-struct TextInjector {
+public struct TextInjector {
+  public static let syntheticEventMarker: Int64 = 0x546F_6B50_6173_7465
+
   // Marker types so clipboard managers (Paste, Maccy, Raycast Clipboard History, ...) skip
   // archiving ephemeral dictation text - org.nspasteboard.org convention.
   private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
@@ -62,6 +64,18 @@ struct TextInjector {
     }
   }
 
+  static func pasteEvents(source: CGEventSource) -> (CGEvent, CGEvent)? {
+    source.localEventsSuppressionInterval = 0
+    guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+      let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
+    else { return nil }
+    keyDown.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+    keyUp.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+    keyDown.flags = .maskCommand
+    keyUp.flags = .maskCommand
+    return (keyDown, keyUp)
+  }
+
   static func inject(
     text: String, restorePreviousClipboard: Bool = true, completionSound: Bool = true,
     appendSpace: Bool = false, shouldDispatch: () -> Bool = { true }
@@ -74,14 +88,9 @@ struct TextInjector {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return result(.failed) }
     let payload = appendSpace ? trimmed + " " : trimmed
-    let source = CGEventSource(stateID: .hidSystemState)
-    guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
-      let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-    else {
-      return result(.failed)
-    }
-    keyDown.flags = .maskCommand
-    keyUp.flags = .maskCommand
+    guard let source = CGEventSource(stateID: .hidSystemState),
+      let (keyDown, keyUp) = pasteEvents(source: source)
+    else { return result(.failed) }
     let item = NSPasteboardItem()
     guard item.setString(payload, forType: .string),
       item.setData(Data(), forType: transientType),

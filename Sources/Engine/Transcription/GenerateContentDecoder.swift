@@ -27,6 +27,14 @@ enum GenerateContentDecoder {
   ]
 
   static func decode(_ json: [String: Any]) -> Outcome {
+    decode(json, audio: false)
+  }
+
+  static func decodeAudioTranscription(_ json: [String: Any]) -> Outcome {
+    decode(json, audio: true)
+  }
+
+  private static func decode(_ json: [String: Any], audio: Bool) -> Outcome {
     // promptFeedback records a block decided before generation started. In that case there
     // is usually no candidate at all, so it has to be read before the candidate list.
     if let feedback = json["promptFeedback"] as? [String: Any],
@@ -43,8 +51,14 @@ enum GenerateContentDecoder {
     let text =
       parts
       .filter { $0["thought"] as? Bool != true }
-      .compactMap { $0["text"] as? String }
-      .joined()
+      .compactMap { part -> String? in
+        let plain = part["text"] as? String
+        guard audio else { return plain }
+        let transcription = (part["audioTranscription"] as? [String: Any])?["text"] as? String
+        let segment = (transcription ?? plain)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return segment?.isEmpty == false ? segment : nil
+      }
+      .joined(separator: audio ? " " : "")
     let finishReason = (candidate["finishReason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     switch finishReason {
     case "STOP":

@@ -7,15 +7,6 @@ import Foundation
 enum PostProcessingClient {
   static let maximumInputUTF16 = 20_000
   static let maximumResponseBytes = 262_144
-  private static let session: URLSession = {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForResource = 10
-    configuration.urlCache = nil
-    configuration.httpCookieStorage = nil
-    return URLSession(
-      configuration: configuration, delegate: PostProcessingRedirectPolicy(), delegateQueue: nil)
-  }()
-
   static func process(
     text: String, configuration: EngineConfiguration, appName: String?, appBundleId: String?,
     completion: @escaping (PostProcessingResult) -> Void
@@ -37,7 +28,8 @@ enum PostProcessingClient {
       return scope
     }
     let initialMetrics = metrics
-    let task = session.dataTask(with: request) { data, response, error in
+    let task = PostProcessingRedirectPolicy.session.dataTask(with: request) {
+      data, response, error in
       scope.completedTask()
       guard !scope.isCancelled else { return }
       var result = PostProcessingResult(text: text, metrics: initialMetrics)
@@ -64,13 +56,11 @@ enum PostProcessingClient {
     text: String, configuration: EngineConfiguration, appName: String?, appBundleId: String?
   ) throws -> URLRequest {
     let model = configuration.postProcessModel
-    guard !configuration.geminiApiKey.isEmpty, !model.isEmpty, model.utf8.count <= 128,
-      model.hasPrefix("gemini-"),
-      model.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil,
+    guard !configuration.geminiApiKey.isEmpty,
+      let url = GeminiEndpoint.generateContentURL(for: model),
+      ModelCapabilities.allowsCleanupAndAnalysis(model),
       text.utf16.count <= maximumInputUTF16
     else { throw CocoaError(.validationMissingMandatoryProperty) }
-    let url = URL(
-      string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")!
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue(configuration.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
@@ -93,21 +83,30 @@ enum PostProcessingClient {
       Return a JSON object containing only text, the cleaned dictation. No commentary or code fences.
       """
     var generation: [String: Any] = [
-      "temperature": 0, "maxOutputTokens": 8192, "responseMimeType": "application/json",
-      "responseSchema": [
-        "type": "OBJECT", "properties": ["text": ["type": "STRING"]], "required": ["text"],
+      "maxOutputTokens": ModelCapabilities.recommendedMaxOutputTokens(model),
+      "responseFormat": [
+        "text": [
+          "mimeType": "APPLICATION_JSON",
+          "schema": [
+            "type": "object", "properties": ["text": ["type": "string"]], "required": ["text"],
+          ] as [String: Any],
+        ]
       ],
     ]
-    if model == "gemini-3.5-flash-lite" {
-      generation["thinkingConfig"] = ["thinkingLevel": "minimal"]
+    if !ModelCapabilities.isGemini4Family(model) { generation["temperature"] = 0 }
+    if let level = ModelCapabilities.defaultCleanupThinkingLevel(model) {
+      generation["thinkingConfig"] = ["thinkingLevel": level]
     }
-    request.httpBody = try JSONSerialization.data(withJSONObject: [
+    var body: [String: Any] = [
+      "store": false,
       "systemInstruction": ["parts": [["text": instruction]]],
       "contents": [
         ["role": "user", "parts": [["text": String(decoding: inputData, as: UTF8.self)]]]
       ],
       "generationConfig": generation,
-    ])
+    ]
+    if ModelCapabilities.supportsCacheControl(model) { body["cacheControl"] = ["mode": "OFF"] }
+    request.httpBody = try JSONSerialization.data(withJSONObject: body)
     return request
   }
 
