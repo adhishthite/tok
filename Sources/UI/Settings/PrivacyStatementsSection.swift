@@ -41,6 +41,19 @@ struct PrivacyStatementsSection: View {
       Text("Leaves this Mac")
     }
     Section {
+      Text(
+        "Tok sends “store”: false on Gemini REST requests to opt out of default request storage where supported."
+      )
+      Text(
+        "Google may review Free tier prompts and responses under its terms. Google does not use Paid tier prompts or responses to improve its products."
+      )
+      Text(
+        "Gemini 4 models such as Gemini Helium can store implicit cache prefixes of 4,096 tokens or more on encrypted SSD storage for up to 12 hours. Tok sends cacheControl with mode OFF to opt out of new cache writes. Google documents that this takes effect on January 12, 2027."
+      )
+    } header: {
+      Text("How Google handles requests")
+    }
+    Section {
       PrivacyStatementRow(
         emoji: "🗂️", title: "Dictation history",
         detail: "A local database on this Mac. Retention is set below.",

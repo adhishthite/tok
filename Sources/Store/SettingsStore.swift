@@ -23,11 +23,13 @@ final class SettingsStore {
   /// Sentinel key for a change that is wider than the catalog: an API key update, an
   /// imported configuration file, or a reloaded vocabulary file.
   static let everySetting = "*"
+  private static let modelDefaultsMigrationKey = "tok.modelDefaultsMigrationVersion"
   @ObservationIgnored var stageVocabularyImport: ((URL, String) -> Bool)?
   @ObservationIgnored private let defaults: UserDefaults
   /// Seam for tests: defaults to the real Keychain read, so `load()` can be exercised
   /// against injected failures without touching the actual Keychain.
   @ObservationIgnored private let readKey: () throws -> String?
+  @ObservationIgnored private let environmentValue: (String) -> String?
   let supportDirectory: URL
   var vocabularyURL: URL { supportDirectory.appendingPathComponent("vocabulary.txt") }
   var resolvedVocabularyURL: URL {
@@ -43,15 +45,57 @@ final class SettingsStore {
 
   init(
     defaults: UserDefaults = .standard, supportDirectory: URL? = nil,
+    environmentValue: @escaping (String) -> String? = { ProcessInfo.processInfo.environment[$0] },
     readKey: @escaping () throws -> String? = Keychain.readAPIKey
   ) {
     self.defaults = defaults
     self.readKey = readKey
+    self.environmentValue = environmentValue
     self.supportDirectory =
       supportDirectory
       ?? FileManager.default.urls(
         for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(
         "Tok", isDirectory: true)
+    Self.migrateModelDefaults(in: defaults)
+  }
+
+  private static func migrateModelDefaults(in defaults: UserDefaults) {
+    guard defaults.integer(forKey: modelDefaultsMigrationKey) < 1 else { return }
+    let previousDefaults: [(key: String, model: String, prices: (String, String)?)] = [
+      ("GEMINI_LIVE_MODEL", "gemini-3.5-transcribe-live", ("3.50", "21.00")),
+      ("GEMINI_MODEL", "gemini-3.5-flash-lite", ("0.30", "2.50")),
+      ("ANALYZE_MODEL", "gemini-3.7-flash", nil),
+      ("POST_PROCESS_MODEL", "gemini-3.5-flash-lite", ("0.30", "2.50")),
+    ]
+    let shipped = Dictionary(
+      uniqueKeysWithValues: SettingCatalog.all.map {
+        ($0.key, $0.defaultValue)
+      })
+    for previous in previousDefaults {
+      guard defaults.object(forKey: previous.key) as? String == previous.model,
+        let model = shipped[previous.key]
+      else { continue }
+      if let prices = previous.prices, let keys = priceKeys(for: previous.key),
+        defaults.object(forKey: keys.input) as? String == prices.0,
+        defaults.object(forKey: keys.output) as? String == prices.1
+      {
+        defaults.set(shipped[keys.input], forKey: keys.input)
+        defaults.set(shipped[keys.output], forKey: keys.output)
+      }
+      defaults.set(model, forKey: previous.key)
+    }
+    defaults.set(1, forKey: modelDefaultsMigrationKey)
+  }
+
+  private static func priceKeys(for modelKey: String) -> (input: String, output: String)? {
+    let prefix: String
+    switch modelKey {
+    case "GEMINI_LIVE_MODEL": prefix = "LIVE"
+    case "GEMINI_MODEL": prefix = "REST"
+    case "POST_PROCESS_MODEL": prefix = "POST_PROCESS"
+    default: return nil
+    }
+    return ("\(prefix)_INPUT_PRICE_PER_1M", "\(prefix)_OUTPUT_PRICE_PER_1M")
   }
 
   func load() {
@@ -73,7 +117,7 @@ final class SettingsStore {
       overrides = [:]
       for setting in SettingCatalog.all {
         if let value = defaults.string(forKey: setting.key) { values[setting.key] = value }
-        if let value = ProcessInfo.processInfo.environment[setting.key] {
+        if let value = environmentValue(setting.key) {
           overrides[setting.key] = value
         }
       }
@@ -90,12 +134,31 @@ final class SettingsStore {
   }
   func bool(_ key: String) -> Bool { ["true", "1"].contains(string(key).lowercased()) }
   func isOverridden(_ key: String) -> Bool { overrides[key] != nil }
-  func set(_ key: String, _ value: String) {
+  func set(_ key: String, _ value: String, syncCatalogPrices: Bool = false) {
     guard !isOverridden(key), SettingCatalog.all.contains(where: { $0.key == key }) else { return }
-    defaults.set(value, forKey: key)
-    values[key] = value
+    var changes = [key: value]
+    if syncCatalogPrices, value != string(key), let slot = ModelCatalog.slot(forSetting: key),
+      let keys = Self.priceKeys(for: key), !isOverridden(keys.input), !isOverridden(keys.output),
+      let previous = ModelCatalog.prices(for: string(key), in: slot),
+      let next = ModelCatalog.prices(for: value, in: slot),
+      Double(string(keys.input)) == previous.inputUSDPerMillion,
+      Double(string(keys.output)) == previous.outputUSDPerMillion
+    {
+      let locale = Locale(identifier: "en_US_POSIX")
+      for (priceKey, price) in [
+        (keys.input, next.inputUSDPerMillion), (keys.output, next.outputUSDPerMillion),
+      ] {
+        if Double(string(priceKey)) != price {
+          changes[priceKey] = String(format: "%.2f", locale: locale, price)
+        }
+      }
+    }
+    for (changedKey, changedValue) in changes {
+      defaults.set(changedValue, forKey: changedKey)
+      values[changedKey] = changedValue
+    }
     rebuild()
-    didChange?([key])
+    didChange?(Set(changes.keys))
   }
   func reset() {
     for setting in SettingCatalog.all { defaults.removeObject(forKey: setting.key) }

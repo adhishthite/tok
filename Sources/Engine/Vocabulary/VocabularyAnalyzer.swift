@@ -35,7 +35,7 @@ public enum VocabularyAnalyzer {
       && value.rangeOfCharacter(from: .newlines) == nil
   }
   static func analysisModel(_ config: EngineConfiguration) -> String {
-    config.analyzeModel.isEmpty ? ModelCatalog.fallbackAnalyzeModel : config.analyzeModel
+    config.analyzeModel.isEmpty ? ModelCatalog.defaultAnalyzeModel : config.analyzeModel
   }
 
   static func makeRequest(prompt: String, model: String, config: EngineConfiguration) throws

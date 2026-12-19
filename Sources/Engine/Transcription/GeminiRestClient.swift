@@ -271,10 +271,13 @@ struct GeminiRestClient {
 
     let prompt = try jsonFragment(["text": promptText])
     let instruction = try jsonFragment(["parts": [["text": systemText]]])
+    let cacheControl =
+      ModelCapabilities.supportsCacheControl(model)
+      ? ",\"cacheControl\":{\"mode\":\"OFF\"}" : ""
     return Data(
       ("{\"store\":false,\"contents\":[{\"parts\":[" + audioPart + "," + prompt + "]}],"
         + "\"generationConfig\":{\"temperature\":0},"
-        + "\"systemInstruction\":" + instruction + "}").utf8)
+        + "\"systemInstruction\":" + instruction + cacheControl + "}").utf8)
   }
 
   static func decodeTranscription(_ json: [String: Any], model: String)

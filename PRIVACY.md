@@ -31,6 +31,23 @@ TypeSafe judgments through a third-party API. Build 16 removes that feature. On
 first launch it deletes any saved TypeSafe key from the Keychain and the
 judgment columns from the history database.
 
+### Gemini request storage
+
+Tok sends `"store": false` on Gemini REST (`generateContent`) requests to opt
+out of default request storage where supported. See [Google's logging documentation](https://aistudio.google.com/docs/logs-datasets).
+
+Google's Gemini API terms differ for Free and Paid tier keys. Google may use
+Free tier prompts and responses to improve its products, and human reviewers
+may review them under the applicable terms. Google does not use Paid tier
+prompts and responses to improve its products. See the
+[Gemini API terms](https://aistudio.google.com/docs/terms).
+
+Gemini 4 models, including Gemini Helium (`gemini-helium`), can store implicit
+cache prefixes of 4,096 tokens or more on encrypted SSD storage for up to 12
+hours. Tok sends `"cacheControl": {"mode": "OFF"}` on supported requests to
+opt out of new cache writes. Google documents that this setting takes effect
+on January 12, 2027. See [Google's caching documentation](https://aistudio.google.com/docs/caching?generate-content=true).
+
 ## What stays on your Mac
 
 - **Warm microphone audio** stays in memory between dictations. Tok releases

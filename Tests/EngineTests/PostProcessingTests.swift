@@ -41,6 +41,7 @@ final class PostProcessingTests: XCTestCase {
     let config = EngineConfiguration.load(values: [:])
     XCTAssertFalse(config.postProcessEnabled)
     XCTAssertFalse(config.postProcessAppContext)
+    XCTAssertEqual(config.postProcessModel, "gemini-helium")
     let queue = DispatchQueue(label: "test.cleanup.off")
     let stage = PostProcessingStage(queue: queue) { _, _, _, _, _ in
       XCTFail("Disabled cleanup must not contact a model")
@@ -249,7 +250,7 @@ final class PostProcessingTests: XCTestCase {
     let valid = try decode(["candidates": [candidate], "usageMetadata": usage])
     XCTAssertEqual(valid.text, "1, 2, 3")
     XCTAssertEqual(valid.metrics.status, "completed")
-    XCTAssertEqual(try XCTUnwrap(valid.metrics.costUSD), 0.0001525, accuracy: 0.000000001)
+    XCTAssertEqual(try XCTUnwrap(valid.metrics.costUSD), 0.0005775, accuracy: 0.000000001)
     XCTAssertEqual(valid.metrics.thinkingTokens, 7)
     let malformedUsage = try decode([
       "candidates": [candidate],

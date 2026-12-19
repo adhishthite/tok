@@ -32,24 +32,40 @@ public enum ServiceProbe {
     if let problem = message(forStatus: keyStatus) {
       throw failure(code: keyStatus, message: problem)
     }
-    // Then each model the engine will actually call, in the order a dictation uses them. A
-    // REST-only configuration never opens a live session, so its live model is not checked.
+    // Check transcription and enabled cleanup first, then on-demand vocabulary analysis.
     for model in modelsToProbe(configuration) {
-      guard let modelURL = modelURL(for: model) else {
+      switch try await modelStatus(for: model, apiKey: configuration.geminiApiKey) {
+      case .available: break
+      case .invalidModelID:
         throw failure(code: 5, message: "The model name \"\(model)\" is not valid.")
-      }
-      let modelStatus = try await status(of: modelURL, apiKey: configuration.geminiApiKey)
-      if let problem = message(forModel: model, status: modelStatus) {
-        throw failure(code: modelStatus, message: problem)
+      case .missingAPIKey:
+        throw failure(code: 1, message: "Enter an API key first.")
+      case .unavailable(let status):
+        throw failure(
+          code: status, message: "The model \"\(model)\" is not available for this key.")
+      case .requestFailed(let status):
+        throw failure(
+          code: status, message: message(forStatus: status) ?? "Gemini is unavailable right now.")
       }
     }
+  }
+
+  /// Checks model availability through metadata only. Transport and cancellation errors throw.
+  public static func modelStatus(for model: String, apiKey: String) async throws -> ModelProbeStatus
+  {
+    guard !apiKey.isEmpty else { return .missingAPIKey }
+    guard let url = modelURL(for: model) else { return .invalidModelID }
+    return ModelProbeStatus(httpStatus: try await status(of: url, apiKey: apiKey))
   }
 
   static func modelsToProbe(_ configuration: EngineConfiguration) -> [String] {
     var models: [String] = []
     if configuration.enableLiveWebSocket { models.append(configuration.geminiLiveModel) }
     models.append(configuration.geminiModel)
-    return models.filter { !$0.isEmpty }
+    if configuration.postProcessEnabled { models.append(configuration.postProcessModel) }
+    models.append(VocabularyAnalyzer.analysisModel(configuration))
+    var seen: Set<String> = []
+    return models.filter { !$0.isEmpty && seen.insert($0).inserted }
   }
 
   private static func status(of url: URL, apiKey: String) async throws -> Int {
@@ -73,21 +89,14 @@ public enum ServiceProbe {
     return http.statusCode
   }
 
-  /// nil means the model exists for this key. 403 and 404 name the model, because the key
-  /// itself already passed.
-  static func message(forModel model: String, status: Int) -> String? {
-    switch status {
-    case 200...299: return nil
-    case 403, 404: return "The model \"\(model)\" is not available for this key."
-    default: return message(forStatus: status)
-    }
-  }
-
   /// nil means the key works. Every other status maps to one short, actionable line.
   static func message(forStatus status: Int) -> String? {
     switch status {
     case 200...299: return nil
-    case 400, 401, 403: return "The API key was rejected. Check the key and try again."
+    case 401:
+      return
+        "The API key was rejected. New keys can take up to a minute to activate; wait a minute and try again."
+    case 400, 403: return "The API key was rejected. Check the key and try again."
     case 429: return "Rate limited. Try again in a minute."
     case 500...599: return "Gemini is unavailable right now."
     default: return "Gemini could not verify the key. Try again."

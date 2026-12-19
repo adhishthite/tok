@@ -38,9 +38,11 @@ final class RESTResponseTests: XCTestCase {
     let labels = ["en-IN", "mr-IN"]
     let vocabulary = ["Word with \"quotes\""]
     for (model, smart, dedicated) in [
-      ("gemini-transcribe-1", true, true),
+      (EngineConfiguration().geminiModel, true, true),
+      ("gemini-transcribe-1", false, true),
       ("gemini-3.5-transcribe", false, true),
       ("gemini-3.5-flash-lite", false, false),
+      ("gemini-helium", false, false),
     ] {
       let data = try GeminiRestClient.requestBody(
         audio: (Data([1, 2, 3]), "audio/flac"), model: model,
@@ -48,7 +50,8 @@ final class RESTResponseTests: XCTestCase {
         smartTranscription: smart)
       let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
       XCTAssertEqual(body["store"] as? Bool, false)
-      XCTAssertNil(body["cacheControl"])
+      XCTAssertEqual(
+        body["cacheControl"] as? [String: String], model == "gemini-helium" ? ["mode": "OFF"] : nil)
       let contents = try XCTUnwrap(body["contents"] as? [[String: Any]])
       let parts = try XCTUnwrap(contents.first?["parts"] as? [[String: Any]])
       XCTAssertEqual(

@@ -299,7 +299,8 @@ public enum SettingCatalog {
     },
     SettingDefinition(
       key: "GEMINI_LIVE_MODEL", title: "Live model", help: "Used for streaming transcription.",
-      group: .advanced, section: "Models", kind: .text, defaultValue: "gemini-3.5-transcribe-live"
+      group: .advanced, section: "Models", kind: .text,
+      defaultValue: ModelCatalog.recommendedLiveModel
     ) { config, value in
       config.geminiLiveModel = value
     },
@@ -307,7 +308,7 @@ public enum SettingCatalog {
       key: "GEMINI_MODEL", title: "Fallback model",
       help: "Used when the live connection cannot finish a dictation.", group: .advanced,
       section: "Models",
-      kind: .text, defaultValue: "gemini-3.5-flash-lite"
+      kind: .text, defaultValue: ModelCatalog.recommendedRESTModel
     ) { config, value in
       config.geminiModel = value
     },
@@ -322,9 +323,9 @@ public enum SettingCatalog {
     SettingDefinition(
       key: "POST_PROCESS_MODEL", title: "Cleanup model",
       help:
-        "Default: Gemini 3.5 Flash-Lite. Update cleanup token prices if you choose another model.",
+        "Uses Gemini Helium by default. Check the cleanup token prices if you change models.",
       group: .advanced, section: "Cleanup", kind: .text, enabledWhen: .isOn("POST_PROCESS_ENABLED"),
-      defaultValue: "gemini-3.5-flash-lite"
+      defaultValue: ModelCatalog.defaultCleanupModel
     ) { config, value in
       config.postProcessModel = value.trimmingCharacters(in: .whitespacesAndNewlines)
     },
@@ -437,11 +438,13 @@ public enum SettingCatalog {
     },
     SettingDefinition(
       key: "VAD_MODE", title: "Speech boundary detection",
-      help: "Manual uses the shortcut. Tuned and automatic use server speech detection.",
-      group: .advanced, section: "Speech detection", kind: .choice(["manual", "tuned", "auto"]),
+      help:
+        "Manual uses the shortcut. Tuned and automatic use server speech detection. Hybrid tests experimental pre-release endpointing.",
+      group: .advanced, section: "Speech detection",
+      kind: .choice(["manual", "tuned", "auto", "hybrid"]),
       defaultValue: "manual"
     ) { config, value in
-      if ["manual", "tuned", "auto"].contains(value.lowercased()) {
+      if ["manual", "tuned", "auto", "hybrid"].contains(value.lowercased()) {
         config.vadMode = value.lowercased()
       }
     },
@@ -457,7 +460,7 @@ public enum SettingCatalog {
       key: "LIVE_INPUT_PRICE_PER_1M", title: "Live input price",
       help: "US dollars per million tokens, used for cost estimates.", group: .advanced,
       section: "Pricing",
-      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "3.50",
+      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "2.50",
       restartsEngine: false
     ) { config, value in
       if let p = Double(value), p >= 0 { config.liveInputPricePer1M = p }
@@ -466,7 +469,7 @@ public enum SettingCatalog {
       key: "LIVE_OUTPUT_PRICE_PER_1M", title: "Live output price",
       help: "US dollars per million tokens, used for cost estimates.", group: .advanced,
       section: "Pricing",
-      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "21.00",
+      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "15.00",
       restartsEngine: false
     ) { config, value in
       if let p = Double(value), p >= 0 { config.liveOutputPricePer1M = p }
@@ -475,7 +478,7 @@ public enum SettingCatalog {
       key: "REST_INPUT_PRICE_PER_1M", title: "REST input price",
       help: "US dollars per million tokens, used for cost estimates.", group: .advanced,
       section: "Pricing",
-      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "0.30",
+      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "1.25",
       restartsEngine: false
     ) { config, value in
       if let p = Double(value), p >= 0 { config.restInputPricePer1M = p }
@@ -484,7 +487,7 @@ public enum SettingCatalog {
       key: "REST_OUTPUT_PRICE_PER_1M", title: "REST output price",
       help: "US dollars per million tokens, used for cost estimates.", group: .advanced,
       section: "Pricing",
-      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "2.50",
+      kind: .decimal(0...1000), unit: .usdPerMillionTokens, defaultValue: "7.50",
       restartsEngine: false
     ) { config, value in
       if let p = Double(value), p >= 0 { config.restOutputPricePer1M = p }
@@ -492,9 +495,9 @@ public enum SettingCatalog {
     SettingDefinition(
       key: "POST_PROCESS_INPUT_PRICE_PER_1M", title: "Cleanup input price",
       help:
-        "USD per million input tokens, for cost estimates. Default matches Gemini 3.5 Flash-Lite standard pricing.",
+        "US dollars per million input tokens, used for cleanup cost estimates.",
       group: .advanced, section: "Pricing", kind: .decimal(0...1000), unit: .usdPerMillionTokens,
-      enabledWhen: .isOn("POST_PROCESS_ENABLED"), defaultValue: "0.30"
+      enabledWhen: .isOn("POST_PROCESS_ENABLED"), defaultValue: "1.50"
     ) { config, value in
       if let value = Double(value), value.isFinite {
         config.postProcessInputPricePer1M = min(1000, max(0, value))
@@ -505,7 +508,7 @@ public enum SettingCatalog {
       help:
         "USD per million output tokens, including reported thinking tokens. Costs remain unknown when usage is not reported.",
       group: .advanced, section: "Pricing", kind: .decimal(0...1000), unit: .usdPerMillionTokens,
-      enabledWhen: .isOn("POST_PROCESS_ENABLED"), defaultValue: "2.50"
+      enabledWhen: .isOn("POST_PROCESS_ENABLED"), defaultValue: "7.50"
     ) { config, value in
       if let value = Double(value), value.isFinite {
         config.postProcessOutputPricePer1M = min(1000, max(0, value))

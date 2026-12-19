@@ -84,6 +84,11 @@ struct APIKeySection: View {
         }
         Text(
           "Your key stays in the macOS Keychain. Tok sends audio to Gemini only while you dictate.")
+        Text(
+          "Google may review Free tier requests under its terms. Google does not use Paid tier prompts or responses to improve its products."
+        )
+        Link(
+          "Gemini API terms", destination: URL(string: "https://aistudio.google.com/docs/terms")!)
       }
     }
     .onChange(of: store.settings.values) { invalidateCheck() }

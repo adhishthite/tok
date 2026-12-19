@@ -40,7 +40,7 @@ final class ModelCapabilitiesTests: XCTestCase {
     XCTAssertNil(ModelCapabilities.defaultCleanupThinkingLevel("gemini-3.7-flash"))
   }
 
-  func testCatalogPricesAndSlotsKeepCurrentDefault() {
+  func testCatalogPricesAndSlots() {
     let expected: [(String, ModelCatalog.Slot, Double, Double)] = [
       ("gemini-transcribe-live-1", .transcribeLive, 2.5, 15),
       ("gemini-transcribe-1", .transcribeRest, 1.25, 7.5),
@@ -56,7 +56,32 @@ final class ModelCapabilitiesTests: XCTestCase {
       XCTAssertEqual(entries[id]?.inputUSDPerMillion, input)
       XCTAssertEqual(entries[id]?.outputUSDPerMillion, output)
     }
+    XCTAssertEqual(ModelCatalog.models(for: .transcribeLive), ["gemini-transcribe-live-1"])
+    XCTAssertEqual(ModelCatalog.models(for: .transcribeRest), ["gemini-transcribe-1"])
+    XCTAssertEqual(ModelCatalog.models(for: .generalRest), ["gemini-helium", "gemini-4-hydrogen"])
     XCTAssertEqual(
-      EngineConfiguration.load(values: [:], vocabularyText: "").analyzeModel, "gemini-3.7-flash")
+      ModelCatalog.prices(for: "gemini-3.5-flash-lite", in: .transcribeRest)?.inputUSDPerMillion,
+      0.30)
+    XCTAssertNil(ModelCatalog.prices(for: "gemini-transcribe-live-1", in: .generalRest))
+    XCTAssertNil(ModelCatalog.prices(for: "gemini-custom", in: .generalRest))
+  }
+
+  func testShippedModelAndPriceDefaults() {
+    for config in [
+      EngineConfiguration(), EngineConfiguration.load(values: [:], vocabularyText: ""),
+    ] {
+      XCTAssertEqual(config.geminiLiveModel, "gemini-transcribe-live-1")
+      XCTAssertEqual(config.geminiModel, "gemini-transcribe-1")
+      XCTAssertEqual(config.analyzeModel, "gemini-helium")
+      XCTAssertEqual(config.postProcessModel, "gemini-helium")
+      XCTAssertEqual(config.liveInputPricePer1M, 2.50)
+      XCTAssertEqual(config.liveOutputPricePer1M, 15.00)
+      XCTAssertEqual(config.restInputPricePer1M, 1.25)
+      XCTAssertEqual(config.restOutputPricePer1M, 7.50)
+      XCTAssertEqual(config.postProcessInputPricePer1M, 1.50)
+      XCTAssertEqual(config.postProcessOutputPricePer1M, 7.50)
+      XCTAssertEqual(config.vadMode, "manual")
+    }
+    XCTAssertEqual(EngineConfiguration.load(values: ["VAD_MODE": "hybrid"]).vadMode, "hybrid")
   }
 }

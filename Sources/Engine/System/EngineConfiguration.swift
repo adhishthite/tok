@@ -14,15 +14,15 @@ import SQLite3
 public struct EngineConfiguration: Sendable {
   public init() {}
   public var geminiApiKey: String = ""
-  public var geminiModel: String = "gemini-3.5-flash-lite"
-  public var geminiLiveModel: String = "gemini-3.5-transcribe-live"
+  public var geminiModel: String = ModelCatalog.recommendedRESTModel
+  public var geminiLiveModel: String = ModelCatalog.recommendedLiveModel
   public var smartTranscription: Bool = true
   public var postProcessEnabled = false
   public var postProcessAppContext = false
-  public var postProcessModel = "gemini-3.5-flash-lite"
+  public var postProcessModel = ModelCatalog.defaultCleanupModel
   public var postProcessTimeoutMs = 2500
-  public var postProcessInputPricePer1M = 0.30
-  public var postProcessOutputPricePer1M = 2.50
+  public var postProcessInputPricePer1M = 1.50
+  public var postProcessOutputPricePer1M = 7.50
   // Region-qualified BCP-47 codes, matching the live-transcribe language table (en-IN, mr-IN,
   // hi-IN, ...). Bare "en"/"mr" is not what the documented table lists.
   public var languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"]
@@ -127,11 +127,11 @@ public struct EngineConfiguration: Sendable {
   public var micWarmHoldSeconds: Int = 0
   public var micIdleTimeoutSec: Int = 300
   // Token pricing (USD per 1M tokens), used only for the per-dictation cost line in the
-  // diagnostics. Defaults match Aug 2026 public-preview pricing for the two default models.
-  public var liveInputPricePer1M: Double = 3.50  // gemini-3.5-transcribe-live audio input
-  public var liveOutputPricePer1M: Double = 21.00  // gemini-3.5-transcribe-live text output
-  public var restInputPricePer1M: Double = 0.30  // gemini-3.5-flash-lite input
-  public var restOutputPricePer1M: Double = 2.50  // gemini-3.5-flash-lite output
+  // diagnostics. Defaults match standard pricing for the default models.
+  public var liveInputPricePer1M: Double = 2.50
+  public var liveOutputPricePer1M: Double = 15.00
+  public var restInputPricePer1M: Double = 1.25
+  public var restOutputPricePer1M: Double = 7.50
   public var restoreClipboard: Bool = true
   // Append one trailing space to the injected/copied payload so back-to-back dictations
   // don't fuse ("...are you?Are you..."). Logs, HUD, and history keep the unpadded text.
