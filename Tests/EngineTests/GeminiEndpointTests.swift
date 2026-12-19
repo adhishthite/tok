@@ -30,22 +30,25 @@ final class GeminiEndpointTests: XCTestCase {
     XCTAssertEqual(
       GeminiEndpoint.modelListURL.absoluteString,
       "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
-    let session = PostProcessingRedirectPolicy.session
+    let session = PostProcessingRedirectPolicy.transcriptionSession
     XCTAssertTrue(session.delegate is PostProcessingRedirectPolicy)
     XCTAssertNil(session.configuration.urlCache)
+    XCTAssertNil(session.configuration.httpCookieStorage)
+    XCTAssertGreaterThanOrEqual(session.configuration.timeoutIntervalForResource, 30)
   }
 
-  func testRedirectPolicyDeclinesSameOriginAndCrossOriginRedirects() throws {
-    let policy = PostProcessingRedirectPolicy()
+  func testTranscriptionSessionDeclinesSameOriginAndCrossOriginRedirects() throws {
+    let session = PostProcessingRedirectPolicy.transcriptionSession
+    let policy = try XCTUnwrap(session.delegate as? PostProcessingRedirectPolicy)
     let origin = try XCTUnwrap(GeminiEndpoint.modelURL(for: "fixture"))
     let response = try XCTUnwrap(
       HTTPURLResponse(url: origin, statusCode: 307, httpVersion: nil, headerFields: nil))
-    let task = URLSession.shared.dataTask(with: origin)
+    let task = session.dataTask(with: origin)
     defer { task.cancel() }
     for target in [origin, try XCTUnwrap(URL(string: "https://example.invalid"))] {
       var called = false
       policy.urlSession(
-        .shared, task: task, willPerformHTTPRedirection: response,
+        session, task: task, willPerformHTTPRedirection: response,
         newRequest: URLRequest(url: target)
       ) {
         called = true

@@ -113,8 +113,12 @@ public struct TextInjector {
         restoreClipboard(outcome)
       }
     }
+    clearPendingRestoration(for: ourChangeCount)
+  }
+
+  private static func clearPendingRestoration(for changeCount: Int) {
     restorationLock.lock()
-    if pendingRestoration?.version == ourChangeCount { pendingRestoration = nil }
+    if pendingRestoration?.version == changeCount { pendingRestoration = nil }
     restorationLock.unlock()
   }
 
@@ -199,7 +203,12 @@ public struct TextInjector {
         keyPressDispatcher.dispatch(
           keyDown: keyDown, keyUp: keyUp, shouldPost: shouldPost, completion: finished)
       },
-      completion: { completion(makeResult($0)) })
+      completion: { outcome in
+        if outcome == .copied || outcome == .dispatchCancelled {
+          clearPendingRestoration(for: ourChangeCount)
+        }
+        completion(makeResult(outcome))
+      })
   }
 
   static func dispatchWrittenPaste(
@@ -223,7 +232,7 @@ public struct TextInjector {
             ) {
               restore()
             }
-          } else {
+          } else if dispatchOutcome == .failed {
             clipboardQueue.async { restore() }
           }
         }
@@ -233,7 +242,8 @@ public struct TextInjector {
           if completionSound { SoundManager.playCommitSound() }
           completion(.dispatched)
         case .cancelled:
-          completion(.dispatchCancelled)
+          // Keep the transcript available for manual paste unless something replaced it.
+          completion(clipboardMatches() ? .copied : .dispatchCancelled)
         case .failed:
           completion(.failed)
         }

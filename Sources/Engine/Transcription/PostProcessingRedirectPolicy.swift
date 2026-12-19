@@ -5,6 +5,7 @@ import Foundation
 
 final class PostProcessingRedirectPolicy: NSObject, URLSessionTaskDelegate {
   static let session = makeSession()
+  static let transcriptionSession = makeSession(resourceTimeout: 35)
 
   static func makeSession(resourceTimeout: TimeInterval = 10) -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral

@@ -300,12 +300,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   // transcribe models do so when VAD_MODE=manual. Either way the client must bracket each
   // turn with explicit activityStart/activityEnd signals.
   private var usesManualActivity: Bool {
-    !model.contains("transcribe") || vadMode == "manual"
+    !ModelCapabilities.isDedicatedSTT(model) || vadMode == "manual"
   }
 
   /// Experimental arm (VAD_MODE=hybrid): server speech detection stays on, so text can be final
   /// before the key is released, and the release is signalled with audioStreamEnd alone.
-  private var usesHybridVad: Bool { model.contains("transcribe") && vadMode == "hybrid" }
+  private var usesHybridVad: Bool { ModelCapabilities.isDedicatedSTT(model) && vadMode == "hybrid" }
 
   /// Whether an explicit end signal owes this client an authoritative final, so that interim
   /// text gets the longer wait before it is trusted.
@@ -314,7 +314,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   // Only the transcribe model in SMART mode carries text from one turn into the next.
   // VERBATIM finals cover the current segment alone, so those sessions are reused as before.
   private var usesSmartSessionContext: Bool {
-    model.contains("transcribe") && smartTranscription
+    ModelCapabilities.isDedicatedSTT(model) && smartTranscription
   }
 
   // Event-driven settlement timers for transcribe-model turn completion (see commitTurn/attemptSettle).
@@ -571,7 +571,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     lock.lock()
     let customVocabulary = vocabularyOmitted ? [] : self.customVocabulary
     lock.unlock()
-    if model.contains("transcribe") {
+    if ModelCapabilities.isDedicatedSTT(model) {
       // Dedicated STT Live Streaming Model. Documented setup shape (live-transcribe guide):
       // transcription options live in top-level setup.inputAudioTranscription - NOT inside
       // generationConfig - so mode/languages/vocabulary are actually honored by the server.
@@ -1956,7 +1956,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// server detection turned off.
   private var terminalFrames: [String] {
     if usesHybridVad { return [Self.audioStreamEndFrame] }
-    let aligned = endpointAligned && model.contains("transcribe")
+    let aligned = endpointAligned && ModelCapabilities.isDedicatedSTT(model)
     var frames: [String] = []
     if !(aligned && usesManualActivity) { frames.append(Self.audioStreamEndFrame) }
     if usesManualActivity { frames.append(Self.activityEndFrame) }
@@ -1988,7 +1988,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
     let initialItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
     let maxItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
-    if model.contains("transcribe") {
+    if ModelCapabilities.isDedicatedSTT(model) {
       settleWorkItem?.cancel()
       settleMaxWorkItem?.cancel()
       settleWorkItem = initialItem
@@ -1997,7 +1997,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     lock.unlock()
     // Preserve finals and server completion received before the send callbacks drained.
     completeServerTurnIfReady(turn: expectedTurn)
-    if model.contains("transcribe") {
+    if ModelCapabilities.isDedicatedSTT(model) {
       attemptSettle(turn: expectedTurn)
       settleQueue.asyncAfter(
         deadline: .now() + initialDelay + Self.settleTimerCushion, execute: initialItem)

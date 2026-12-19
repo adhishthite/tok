@@ -122,7 +122,7 @@ struct GeminiRestClient {
       return
     }
 
-    let task = PostProcessingRedirectPolicy.session.dataTask(with: request) {
+    let task = PostProcessingRedirectPolicy.transcriptionSession.dataTask(with: request) {
       data, response, error in
       scope.completedTask()
       guard !scope.isCancelled else { return }

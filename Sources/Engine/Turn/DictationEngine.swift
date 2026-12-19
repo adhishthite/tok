@@ -611,7 +611,8 @@ public final class DictationEngine {
       var prewarmRequest = URLRequest(url: GeminiEndpoint.modelListURL)
       prewarmRequest.timeoutInterval = 10.0
       prewarmRequest.setValue(config.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
-      PostProcessingRedirectPolicy.session.dataTask(with: prewarmRequest) { _, response, _ in
+      PostProcessingRedirectPolicy.transcriptionSession.dataTask(with: prewarmRequest) {
+        _, response, _ in
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - prewarmStart) * 1000.0
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         Log.debug(
@@ -2381,6 +2382,7 @@ public final class DictationEngine {
           injectMs = result.latencyMs + (declinedInsertMs ?? 0)
           switch result.outcome {
           case .dispatched: break
+          case .copied: copyOnlyReason = "focus changed"
           case .clipboardUnavailable:
             deliveryError =
               config.historyEnabled

@@ -29,10 +29,11 @@ final class ClipboardRegressionTests: XCTestCase {
     }
   }
 
-  func testDeliveryRevokedAfterClipboardWriteCancelsKeyPostAndRestoresClipboard() {
+  func testDeliveryRevokedAfterClipboardWriteCancelsKeyPostAndKeepsDictation() {
     let keyQueue = DispatchQueue(label: "tok.test.late-paste-cancellation")
     let completed = expectation(description: "paste cancelled")
     let restored = expectation(description: "clipboard restored")
+    restored.isInverted = true
     let clipboard = ClipboardFixture()
     let dispatcher = KeyPressDispatcher(
       queue: keyQueue,
@@ -68,14 +69,15 @@ final class ClipboardRegressionTests: XCTestCase {
           dispatcher.dispatchPaste(shouldPost: shouldPost, completion: finished)
         },
         completion: { outcome in
-          XCTAssertEqual(outcome, .dispatchCancelled)
+          XCTAssertEqual(outcome, .copied)
           completed.fulfill()
         })
       allowed = false
     }
 
-    wait(for: [completed, restored], timeout: 2)
-    XCTAssertEqual(clipboard.read(), "original")
+    wait(for: [completed], timeout: 2)
+    wait(for: [restored], timeout: 0.1)
+    XCTAssertEqual(clipboard.read(), "dictation")
   }
 
   func testReferenceFixtures() throws {
