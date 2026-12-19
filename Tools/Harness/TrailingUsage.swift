@@ -15,7 +15,8 @@ final class TrailingUsage: @unchecked Sendable {
     condition.unlock()
   }
 
-  /// The turn's latest counts, as soon as both are known or at the timeout.
+  /// The turn's latest counts, as soon as both are known or at the timeout. Reading them removes
+  /// them, so a long run does not keep every finished turn.
   func wait(for turn: UUID, timeout: TimeInterval) -> (input: Int?, output: Int?)? {
     let deadline = Date(timeIntervalSinceNow: timeout)
     condition.lock()
@@ -23,6 +24,6 @@ final class TrailingUsage: @unchecked Sendable {
     while counts[turn]?.input == nil || counts[turn]?.output == nil {
       guard condition.wait(until: deadline) else { break }
     }
-    return counts[turn]
+    return counts.removeValue(forKey: turn)
   }
 }

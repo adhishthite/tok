@@ -119,8 +119,9 @@ final class DirectRunner: BackgroundRunner {
 
     let readyBy = ProcessInfo.processInfo.systemUptime + Self.readyTimeout
     // Only a client with no socket at all needs a connect here. One that is mid-handshake
-    // (a post-turn session reset, or a scheduled reconnect) is already on its way to ready,
-    // and connecting again would cancel that handshake and open a second socket.
+    // (a post-turn session reset) is already on its way to ready, and connecting again would
+    // cancel that handshake and open a second socket. A reconnect still waiting out its backoff
+    // has no socket, so connecting here only replaces the wait.
     if ["closed", "parked"].contains(client.socketStateAtKeydown.state) {
       client.connect(onlyWhenIdle: true, reason: "reconnect")
     }

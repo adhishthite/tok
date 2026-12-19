@@ -209,10 +209,38 @@ class ValidatorModelTests(unittest.TestCase):
 
     def test_temperature_is_left_out_for_gemini_4(self):
         for model in ("gemini-helium", "gemini-4-hydrogen"):
-            self.assertNotIn("generationConfig", harness_clips.validation_body(model, b"x"))
+            body = harness_clips.validation_body(model, b"x")
+            self.assertNotIn("temperature", body.get("generationConfig", {}))
         self.assertEqual(
             harness_clips.validation_body("gemini-3.5-flash-lite", b"x")["generationConfig"],
             {"temperature": 0})
+
+    def test_validation_requests_are_not_stored_cached_or_reasoned_over(self):
+        helium = harness_clips.validation_body("gemini-helium", b"x")
+        self.assertIs(helium["store"], False)
+        self.assertEqual(helium["cacheControl"], {"mode": "OFF"})
+        self.assertEqual(helium["generationConfig"],
+                         {"thinkingConfig": {"thinkingLevel": "MINIMAL"}})
+        # Other Gemini 4 models do not accept MINIMAL.
+        hydrogen = harness_clips.validation_body("gemini-4-hydrogen", b"x")
+        self.assertIs(hydrogen["store"], False)
+        self.assertEqual(hydrogen["cacheControl"], {"mode": "OFF"})
+        self.assertNotIn("generationConfig", hydrogen)
+        older = harness_clips.validation_body("gemini-3.5-flash-lite", b"x")
+        self.assertIs(older["store"], False)
+        self.assertNotIn("cacheControl", older)
+
+    def test_thought_parts_are_never_part_of_the_transcript(self):
+        def response(parts):
+            return {"candidates": [{"content": {"parts": parts}}]}
+
+        self.assertEqual(harness_clips.validation_text(response([
+            {"text": "The speaker says", "thought": True},
+            {"text": "Ship "}, {"text": "it.", "thought": False}, {"thoughtSignature": "x"},
+        ])), "Ship it.")
+        self.assertEqual(
+            harness_clips.validation_text(response([{"text": "Hmm", "thought": True}])), "")
+        self.assertEqual(harness_clips.validation_text({"candidates": [{"content": {}}]}), "")
 
     def test_tts_stays_on_the_models_that_exist(self):
         self.assertTrue(all(m.startswith("gemini-3.8-") and m.endswith("-tts")

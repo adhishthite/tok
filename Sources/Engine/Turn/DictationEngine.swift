@@ -604,23 +604,20 @@ public final class DictationEngine {
 
     // Pre-warm the REST fallback route's connection (DNS + TCP + TLS handshake) so that if
     // the REST fallback is ever needed, it isn't paying cold-connection cost on the critical
-    // path. Uses URLSession.shared, the same pool GeminiRestClient makes its calls from.
+    // path. Uses the session GeminiRestClient makes its calls from: another session would warm a
+    // pool no fallback reads, and this one never follows a redirect with the API key.
     if !config.geminiApiKey.isEmpty {
       let prewarmStart = ProcessInfo.processInfo.systemUptime
-      if let prewarmUrl = URL(
-        string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
-      {
-        var prewarmRequest = URLRequest(url: prewarmUrl)
-        prewarmRequest.timeoutInterval = 10.0
-        prewarmRequest.setValue(config.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
-        URLSession.shared.dataTask(with: prewarmRequest) { _, response, _ in
-          let elapsedMs = (ProcessInfo.processInfo.systemUptime - prewarmStart) * 1000.0
-          let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-          Log.debug(
-            "REST", "Connection pre-warmed (\(String(format: "%.0f", elapsedMs))ms, HTTP \(status))"
-          )
-        }.resume()
-      }
+      var prewarmRequest = URLRequest(url: GeminiEndpoint.modelListURL)
+      prewarmRequest.timeoutInterval = 10.0
+      prewarmRequest.setValue(config.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
+      PostProcessingRedirectPolicy.session.dataTask(with: prewarmRequest) { _, response, _ in
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - prewarmStart) * 1000.0
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        Log.debug(
+          "REST", "Connection pre-warmed (\(String(format: "%.0f", elapsedMs))ms, HTTP \(status))"
+        )
+      }.resume()
     }
 
     registerPowerObservers()
@@ -1425,9 +1422,9 @@ public final class DictationEngine {
     // room tone never leaves the machine. peakDb/speechFrames were accumulated inline
     // during capture (peak = dead-room test; speech-frame count = room tone whose peak is
     // spiked by the hotkey's own click) - nothing rescans the clip on this critical path.
-    // nil peak = no real audio = "not silent".
+    // A clip that was never measured (nil peak) counts as silent, so it stays on the machine.
     let isSilentClip =
-      peakDb.map { $0 < silentClipPeakDb || speechFrames <= silentClipMaxSpeechFrames } ?? false
+      peakDb.map { $0 < silentClipPeakDb || speechFrames <= silentClipMaxSpeechFrames } ?? true
     let hasSpeech = !cancelled && !capture.interrupted && !isMicroClick && !isSilentClip
     DispatchQueue.main.async { [weak self] in
       self?.releaseOnDemandMicrophone(holdAfterSpeech: hasSpeech)
@@ -1491,10 +1488,11 @@ public final class DictationEngine {
 
     // Abandons the turn the same way the micro-click guard above does (isProcessing
     // cleared, the WS turn never committed).
-    if let peakDb, isSilentClip {
+    if isSilentClip {
+      let peak = peakDb.map { String(format: "%.1f dBFS", $0) } ?? "not measured"
       Log.warn(
         "INPUT",
-        "No speech detected in clip (peak \(String(format: "%.1f", peakDb)) dBFS, \(speechFrames) speech frames) - skipping API call."
+        "No speech detected in clip (peak \(peak), \(speechFrames) speech frames) - skipping API call."
       )
       liveClient?.abandonTurn()
       noteNoSpeechTurn()
@@ -2155,7 +2153,19 @@ public final class DictationEngine {
     let config = turn.configuration
     let targetPID = turn.target?.processIdentifier
     let insertDirectly = declinedInsertMs == nil && insertsDirectly(into: turn.target)
-    // Leaves sessionQueue and comes back here with the snapshot, so every check runs again.
+    // Starts over for the clipboard route, so every check runs again, focus included.
+    // Takes the engine as an argument so the clipboard wait below does not keep it alive.
+    func resume(_ engine: DictationEngine, snapshotReady: Bool, declinedInsertMs: Double?) {
+      engine.handleTranscribedText(
+        rawText, transport: transport,
+        firstTokenMs: firstTokenMs, roundtripMs: roundtripMs,
+        audioDuration: audioDuration, totalStartTime: totalStartTime,
+        captureFinalizeMs: captureFinalizeMs, fallbackReason: fallbackReason,
+        isLiveRoute: isLiveRoute, inputTokens: inputTokens, outputTokens: outputTokens,
+        clipboardPrepared: true, clipboardSnapshotReady: snapshotReady,
+        declinedInsertMs: declinedInsertMs, postProcessing: postProcessing)
+    }
+    // Leaves sessionQueue and comes back here with the snapshot.
     func resumeWithPreparedClipboard(declinedInsertMs: Double?) {
       clipboard.awaitPrepared { [weak self] ready in
         guard let self = self else { return }
@@ -2164,14 +2174,7 @@ public final class DictationEngine {
             Log.debug("SESSION", "Turn #\(turnId) retired during the clipboard wait; not pasting.")
             return
           }
-          self.handleTranscribedText(
-            rawText, transport: transport,
-            firstTokenMs: firstTokenMs, roundtripMs: roundtripMs,
-            audioDuration: audioDuration, totalStartTime: totalStartTime,
-            captureFinalizeMs: captureFinalizeMs, fallbackReason: fallbackReason,
-            isLiveRoute: isLiveRoute, inputTokens: inputTokens, outputTokens: outputTokens,
-            clipboardPrepared: true, clipboardSnapshotReady: ready,
-            declinedInsertMs: declinedInsertMs, postProcessing: postProcessing)
+          resume(self, snapshotReady: ready, declinedInsertMs: declinedInsertMs)
         }
       }
     }
@@ -2349,14 +2352,17 @@ public final class DictationEngine {
             ? "Text may be missing. Check the app before you paste. Text saved in history."
             : "Text may be missing. Check the app before you dictate it again."
           Log.warn("INJECT", "Insertion not confirmed (\(reason.rawValue)); not pasting a copy.")
-        case .fallback, nil:
-          if let reason = direct?.fallbackReason {
-            Log.debug("INJECT", "Accessibility declined the text (\(reason.label)); pasting.")
-            if config.restoreClipboard {
-              resumeWithPreparedClipboard(declinedInsertMs: insertMs)
-              return
-            }
+        case .fallback(let reason):
+          // Focus can move during the attempt. Going through the checks again copies the text
+          // in that case, where a paste from here would be cancelled and the words lost.
+          Log.debug("INJECT", "Accessibility declined the text (\(reason.label)).")
+          if config.restoreClipboard {
+            resumeWithPreparedClipboard(declinedInsertMs: insertMs)
+          } else {
+            resume(self, snapshotReady: false, declinedInsertMs: insertMs)
           }
+          return
+        case nil:
           // No snapshot means the previous clipboard cannot be put back, but refusing the
           // paste would lose the dictation instead - the worse trade (audit F27). The
           // dictation simply stays on the clipboard afterwards.
@@ -2372,7 +2378,7 @@ public final class DictationEngine {
               self.mayDeliver && self.frontmostApps.verifiedProcessIdentifier() == targetPID
             })
           injected = result.outcome == .dispatched
-          injectMs = result.latencyMs + (declinedInsertMs ?? (direct == nil ? 0 : insertMs))
+          injectMs = result.latencyMs + (declinedInsertMs ?? 0)
           switch result.outcome {
           case .dispatched: break
           case .clipboardUnavailable:

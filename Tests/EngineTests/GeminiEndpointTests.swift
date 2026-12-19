@@ -26,6 +26,15 @@ final class GeminiEndpointTests: XCTestCase {
     }
   }
 
+  func testTheRESTSessionThatPrewarmsKeepsTheKeyOnTheFixedOrigin() {
+    XCTAssertEqual(
+      GeminiEndpoint.modelListURL.absoluteString,
+      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
+    let session = PostProcessingRedirectPolicy.session
+    XCTAssertTrue(session.delegate is PostProcessingRedirectPolicy)
+    XCTAssertNil(session.configuration.urlCache)
+  }
+
   func testRedirectPolicyDeclinesSameOriginAndCrossOriginRedirects() throws {
     let policy = PostProcessingRedirectPolicy()
     let origin = try XCTUnwrap(GeminiEndpoint.modelURL(for: "fixture"))

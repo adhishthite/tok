@@ -158,6 +158,41 @@ final class DirectInsertionTests: XCTestCase {
     XCTAssertEqual(record.deliveryOutcome, "copied")
   }
 
+  func testAFocusChangeDuringTheAttemptCopiesWhateverTheRestoreSetting() throws {
+    for restoreClipboard in [true, false] {
+      var focused: pid_t = 4242
+      let harness = makeHarness(restoreClipboard: restoreClipboard, focused: { focused })
+      let provider = harness.provider
+      // The engine's own check passes. The app changes before the injector's last one.
+      provider.onFrontmostPID = { call in
+        guard call == 2 else { return }
+        focused = 77
+        provider.pid = 77
+      }
+      let record = try deliver(harness)
+      XCTAssertTrue(provider.writtenTexts.isEmpty)
+      XCTAssertEqual(
+        harness.clipboard.calls,
+        restoreClipboard ? ["await", "copy:Fixture words."] : ["copy:Fixture words."])
+      XCTAssertEqual(record.outcome, "success")
+      XCTAssertEqual(record.deliveryOutcome, "copied")
+      XCTAssertNil(record.error)
+    }
+  }
+
+  func testAMismatchWithTheDestinationStillInFrontPastes() throws {
+    // Some apps host their text field in a helper process. The app itself never lost focus.
+    for restoreClipboard in [true, false] {
+      let harness = makeHarness(restoreClipboard: restoreClipboard)
+      harness.provider.elementPIDResult = .value(99)
+      let record = try deliver(harness)
+      XCTAssertEqual(
+        harness.clipboard.calls.last,
+        "paste:Fixture words. restore=\(restoreClipboard) space=true allowed=true")
+      XCTAssertEqual(record.deliveryOutcome, "dispatched")
+    }
+  }
+
   func testEscapeDuringTheFallbackWaitCopiesInsteadOfPasting() throws {
     let harness = makeHarness()
     harness.provider.roleResult = .value(kAXButtonRole as String)
