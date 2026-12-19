@@ -354,7 +354,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
   init(
     apiKey: String,
-    model: String = "gemini-3.5-transcribe-live",
+    model: String = ModelCatalog.defaultLiveModel,
     smartTranscription: Bool = true,
     languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"],
     customVocabulary: [String] = [],
@@ -1030,7 +1030,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       // A whitespace-only payload counts as absent, so the next form in priority order is
       // read instead. Non-empty text reaches the accumulator exactly as sent: its joins
       // depend on the server's own spacing and line breaks.
-      // PRIORITY 1: Finalized inputTranscription (e.g. gemini-3.5-transcribe-live) -
+      // PRIORITY 1: Finalized inputTranscription (e.g. gemini-transcribe-live-1) -
       // closes the current speech segment; earlier segments must be preserved.
       let primaryFinal = Self.transcription(in: serverContent, key: "inputTranscription")
       // PRIORITY 2: Progressive Interim Transcription - rewrites only the live segment.

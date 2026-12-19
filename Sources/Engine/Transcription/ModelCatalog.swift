@@ -25,6 +25,7 @@ public enum ModelCatalog {
   public static let defaultAnalyzeModel = "gemini-helium"
   public static let defaultCleanupModel = defaultAnalyzeModel
   public static let recommendedLiveModel = "gemini-transcribe-live-1"
+  public static let defaultLiveModel = recommendedLiveModel
   public static let recommendedRESTModel = "gemini-transcribe-1"
 
   private static let currentEntries: [Entry] = [
