@@ -302,6 +302,21 @@ final class AXTextInjectorTests: XCTestCase {
     XCTAssertTrue(provider.writtenTexts.isEmpty)
   }
 
+  func testSystemAXProviderBoundsEveryElementAndNeverFallsBackToTheProcessDefault() {
+    var applied: [Float] = []
+    let provider = SystemAXProvider(
+      currentPID: { nil },
+      applyTimeout: { _, seconds in
+        applied.append(seconds)
+        return .success
+      })
+    let element = provider.appElement(for: 4242)
+    XCTAssertEqual(applied, [0.050], "an element never starts on the 0.25 s process default")
+    XCTAssertEqual(provider.setMessagingTimeout(element, timeoutSeconds: 0.020), .success)
+    XCTAssertEqual(provider.setMessagingTimeout(element, timeoutSeconds: 0), .success)
+    XCTAssertEqual(applied, [0.050, 0.020, SystemAXProvider.minimumTimeoutSeconds])
+  }
+
   func testSystemAXProviderUsesInjectedCurrentPIDWithoutMainSync() {
     let provider = SystemAXProvider(currentPID: { 1234 })
     let queue = DispatchQueue(label: "com.adhishthite.tok.test.ax-pid")

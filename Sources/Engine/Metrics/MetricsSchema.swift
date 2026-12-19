@@ -57,7 +57,7 @@ public enum MetricsSchema {
           "outcome", kind: "category", "success, empty, error, delivery_failed, or other."),
         MetricFieldDefinition("route", kind: "category", "live, fallback, or none."),
         MetricFieldDefinition(
-          "delivery", kind: "category", "dispatched, copied, failed, or none."),
+          "delivery", kind: "category", "dispatched, copied, failed, other, or none."),
         MetricFieldDefinition(
           "finish", kind: "category",
           "release, lock_press, lock_limit, session_limit, input_interrupted, or other."),

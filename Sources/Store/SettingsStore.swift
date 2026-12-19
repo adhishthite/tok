@@ -13,6 +13,8 @@ final class SettingsStore {
     !(ProcessInfo.processInfo.environment["GEMINI_API_KEY"] ?? "").isEmpty
   }
   private(set) var loadError: String?
+  /// Why Keychain could not answer for the API key. Nil when it answered, even with no key.
+  private(set) var keychainError: KeychainError?
   private(set) var values: [String: String] = [:]
   private(set) var overrides: [String: String] = [:]
   @ObservationIgnored private(set) var configuration = EngineConfiguration()
@@ -29,6 +31,8 @@ final class SettingsStore {
   /// Seam for tests: defaults to the real Keychain read, so `load()` can be exercised
   /// against injected failures without touching the actual Keychain.
   @ObservationIgnored private let readKey: () throws -> String?
+  /// Drops the remembered failure behind `readKey`, so the next read asks Keychain again.
+  @ObservationIgnored private let invalidateKeyCache: () -> Void
   @ObservationIgnored private let environmentValue: (String) -> String?
   let supportDirectory: URL
   var vocabularyURL: URL { supportDirectory.appendingPathComponent("vocabulary.txt") }
@@ -46,10 +50,12 @@ final class SettingsStore {
   init(
     defaults: UserDefaults = .standard, supportDirectory: URL? = nil,
     environmentValue: @escaping (String) -> String? = { ProcessInfo.processInfo.environment[$0] },
-    readKey: @escaping () throws -> String? = Keychain.readAPIKey
+    readKey: @escaping () throws -> String? = Keychain.readAPIKey,
+    invalidateKeyCache: @escaping () -> Void = Keychain.invalidateCache
   ) {
     self.defaults = defaults
     self.readKey = readKey
+    self.invalidateKeyCache = invalidateKeyCache
     self.environmentValue = environmentValue
     self.supportDirectory =
       supportDirectory
@@ -123,9 +129,27 @@ final class SettingsStore {
       }
       rebuild(rereadVocabulary: true)
       loadError = nil
+      keychainError = nil
+    } catch let error as KeychainError {
+      keychainError = error
+      loadError = "Tok can’t read your API key. Unlock your Mac’s keychain, then retry."
     } catch {
+      keychainError = nil
       loadError = "Could not load settings. Check file permissions and Keychain access."
     }
+  }
+
+  /// Asks Keychain again at once. A failed read is otherwise remembered for 30 seconds, which is
+  /// right for the automatic retries and wrong for someone who just unlocked the keychain.
+  /// Returns whether Keychain answered.
+  @discardableResult
+  func retryKeychain() -> Bool {
+    invalidateKeyCache()
+    load()
+    guard loadError == nil else { return false }
+    // The failed load skipped every stored setting, so each consumer starts over.
+    didChange?([Self.everySetting])
+    return true
   }
 
   func string(_ key: String) -> String {
@@ -196,6 +220,8 @@ final class SettingsStore {
     try Keychain.saveAPIKey(trimmed)
     configuration.geminiApiKey = trimmed
     rebuild()
+    // Keychain just took a write, so a load it blocked earlier can finish now.
+    if loadError != nil { load() }
     didChange?([Self.everySetting])
   }
   func testConnection() async throws {

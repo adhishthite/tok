@@ -96,6 +96,13 @@ public struct TextInjector {
     }
   }
 
+  /// The exact characters a destination receives, or nil when there is nothing to deliver.
+  static func payload(for text: String, appendSpace: Bool) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return appendSpace ? trimmed + " " : trimmed
+  }
+
   static func pasteEvents(source: CGEventSource) -> (CGEvent, CGEvent)? {
     KeyPressDispatcher.pasteEvents(source: source)
   }
@@ -121,12 +128,10 @@ public struct TextInjector {
       InjectionResult(
         outcome: outcome, latencyMs: (ProcessInfo.processInfo.systemUptime - start) * 1000)
     }
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
+    guard let payload = payload(for: text, appendSpace: appendSpace) else {
       completion(makeResult(.failed))
       return
     }
-    let payload = appendSpace ? trimmed + " " : trimmed
     guard let source = CGEventSource(stateID: .hidSystemState),
       let (keyDown, keyUp) = pasteEvents(source: source)
     else {
@@ -254,9 +259,7 @@ public struct TextInjector {
   /// the copy-only fallback for secure-input and mid-turn focus changes, so the text stays put
   /// for the user to paste manually.
   static func copyOnly(text: String, appendSpace: Bool = false) -> Bool {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return false }
-    let payload = appendSpace ? trimmed + " " : trimmed
+    guard let payload = payload(for: text, appendSpace: appendSpace) else { return false }
     let item = NSPasteboardItem()
     guard item.setString(payload, forType: .string),
       item.setData(Data(), forType: transientType),

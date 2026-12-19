@@ -58,11 +58,10 @@ public final class PermissionHealthProbe: Sendable {
 
   private static func probeFocusedApplication() -> AXError {
     let system = AXUIElementCreateSystemWide()
-    let timeout = AXUIElementSetMessagingTimeout(system, 0.25)
+    // On this element the timeout is the process default, which FrontmostAppCache sets once and
+    // the turn pipeline relies on. Resetting it here would let a hung app stall a paste.
+    let timeout = AXUIElementSetMessagingTimeout(system, FrontmostAppCache.queryTimeout)
     guard timeout == .success else { return timeout }
-    // The system-wide element changes the process default. Restore it as
-    // soon as this call returns. The probe queue serializes these changes.
-    defer { AXUIElementSetMessagingTimeout(system, 0) }
     var application: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(
       system, kAXFocusedApplicationAttribute as CFString, &application)

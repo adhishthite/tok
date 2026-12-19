@@ -1,0 +1,184 @@
+// Copyright 2026 Adhish Thite
+// SPDX-License-Identifier: Apache-2.0
+
+import ApplicationServices
+import XCTest
+
+@testable import TokEngine
+
+/// Which route a settled transcript takes to the destination, with both routes replaced.
+final class DirectInsertionTests: XCTestCase {
+  private let notes = FrontmostApp(
+    processIdentifier: 4242, name: "Notes", bundleIdentifier: "com.apple.Notes")
+  private let terminal = FrontmostApp(
+    processIdentifier: 4242, name: "Terminal", bundleIdentifier: "com.apple.Terminal")
+  private let paste = "paste:Fixture words. restore=true space=true allowed=true"
+
+  private struct Harness {
+    let engine: DictationEngine
+    let provider: FakeAXProvider
+    let clipboard: ClipboardDeliveryRecorder
+    let recorder: EngineEventRecorder
+  }
+
+  private func makeHarness(
+    enabled: Bool = true, restoreClipboard: Bool = true, target: FrontmostApp? = nil,
+    shippedInjector: Bool = false, focused: @escaping () -> pid_t? = { 4242 }
+  ) -> Harness {
+    let target = target ?? notes
+    var config = EngineConfiguration()
+    config.axInjectionEnabled = enabled
+    config.restoreClipboard = restoreClipboard
+    config.trailingSpace = true
+    config.enableLiveWebSocket = false
+    config.historyEnabled = false
+    config.learnCorrections = false
+    config.soundFeedback = false
+    config.duckAudio = false
+    config.keepMicrophoneWarm = true
+    config.micIdleTimeoutSec = 0
+    let engine = DictationEngine(config: config)
+    let recorder = EngineEventRecorder()
+    engine.delegate = recorder
+    let clipboard = ClipboardDeliveryRecorder()
+    engine.clipboard = clipboard.delivery
+    engine.isSecureInputActive = { false }
+    engine.isAccessibilityTrusted = { true }
+    engine.frontmostApps = FrontmostAppCache(
+      center: NotificationCenter(), initial: target, focusedProcess: focused,
+      isRegularApp: { _ in true })
+    let provider = FakeAXProvider()
+    if !shippedInjector { engine.directInjector = AXTextInjector(provider: provider) }
+    engine.turn = TurnContext(
+      turnID: 0, target: target, configuration: config, settings: HotSettings(config),
+      liveClient: nil, keyDownUptime: 0)
+    return Harness(engine: engine, provider: provider, clipboard: clipboard, recorder: recorder)
+  }
+
+  /// Settles the fresh engine's turn #0, waits out a clipboard wait, and returns its one row.
+  private func deliver(_ harness: Harness, file: StaticString = #filePath, line: UInt = #line)
+    throws -> TurnRecord
+  {
+    let engine = harness.engine
+    engine.sessionQueue.sync {
+      engine.isProcessing = true
+      engine.settle(
+        turnId: 0, route: "fixture",
+        outcome: .success(
+          text: "Fixture words.", transport: "fixture", firstTokenMs: 0, roundtripMs: 0,
+          audioDuration: 1, keyUpTime: ProcessInfo.processInfo.systemUptime,
+          captureFinalizeMs: 0, fallbackReason: nil, isLiveRoute: false,
+          inputTokens: nil, outputTokens: nil))
+    }
+    for _ in 0..<3 { engine.sessionQueue.sync {} }
+    XCTAssertFalse(engine.isProcessing, "the turn released the engine", file: file, line: line)
+    let records = harness.recorder.events.compactMap { event -> TurnRecord? in
+      if case .turnSettled(let record) = event { return record }
+      return nil
+    }
+    XCTAssertEqual(records.count, 1, file: file, line: line)
+    return try XCTUnwrap(records.first, file: file, line: line)
+  }
+
+  func testOffPastesFromTheClipboardAndNeverAsksAccessibility() throws {
+    let harness = makeHarness(enabled: false)
+    harness.engine.prepareClipboard(for: notes)
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["prepare", "await", paste])
+    XCTAssertTrue(harness.provider.calls.isEmpty)
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
+  }
+
+  func testInsertedTextLeavesTheClipboardAlone() throws {
+    let harness = makeHarness()
+    harness.engine.prepareClipboard(for: notes)
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.provider.writtenTexts, ["Fixture words. "])
+    XCTAssertEqual(harness.clipboard.calls, [])
+    XCTAssertEqual(record.outcome, "success")
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
+    XCTAssertEqual(record.injected, true)
+    XCTAssertEqual(record.text, "Fixture words.", "history keeps the text without the space")
+    XCTAssertNil(record.error)
+  }
+
+  func testADeclinedInsertPastesOnceWithALateSnapshot() throws {
+    let harness = makeHarness()
+    harness.provider.settableResult = .value(false)
+    harness.engine.prepareClipboard(for: notes)
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["await", paste])
+    XCTAssertTrue(harness.provider.writtenTexts.isEmpty)
+    XCTAssertEqual(
+      harness.provider.calls.filter { $0 == "focusedElement" }.count, 1, "one attempt per turn")
+    XCTAssertEqual(record.outcome, "success")
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
+  }
+
+  func testADeclinedInsertPastesAtOnceWhenNothingIsRestored() throws {
+    let harness = makeHarness(restoreClipboard: false)
+    harness.provider.setSelectedTextStatus = .attributeUnsupported
+    let record = try deliver(harness)
+    XCTAssertEqual(
+      harness.clipboard.calls, ["paste:Fixture words. restore=false space=true allowed=true"])
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
+  }
+
+  func testAnUnconfirmedInsertNeverPastes() throws {
+    for status in [AXError.cannotComplete, .failure] {
+      for restoreClipboard in [true, false] {
+        let harness = makeHarness(restoreClipboard: restoreClipboard)
+        harness.provider.setSelectedTextStatus = status
+        let record = try deliver(harness)
+        XCTAssertEqual(harness.provider.writtenTexts.count, 1)
+        XCTAssertEqual(harness.clipboard.calls, [], "a paste could put the text in twice")
+        XCTAssertEqual(record.outcome, "delivery_failed")
+        XCTAssertEqual(record.deliveryOutcome, "unconfirmed")
+        XCTAssertEqual(record.injected, false)
+        XCTAssertEqual(record.text, "Fixture words.", "the words are kept")
+        XCTAssertNotNil(record.error)
+      }
+    }
+  }
+
+  func testAnExcludedAppKeepsTheEagerSnapshotAndThePaste() throws {
+    let harness = makeHarness(target: terminal)
+    harness.engine.prepareClipboard(for: terminal)
+    _ = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["prepare", "await", paste])
+    XCTAssertTrue(harness.provider.calls.isEmpty)
+  }
+
+  func testALiveFocusChangeCopiesInsteadOfInserting() throws {
+    // The cache still says Notes. Only the live answer knows better.
+    let harness = makeHarness(focused: { 77 })
+    let record = try deliver(harness)
+    XCTAssertTrue(harness.provider.calls.isEmpty)
+    XCTAssertEqual(harness.clipboard.calls, ["copy:Fixture words."])
+    XCTAssertEqual(record.deliveryOutcome, "copied")
+  }
+
+  func testEscapeDuringTheFallbackWaitCopiesInsteadOfPasting() throws {
+    let harness = makeHarness()
+    harness.provider.roleResult = .value(kAXButtonRole as String)
+    let engine = harness.engine
+    // The engine calls this on sessionQueue, so the cancel lands before the wait ends.
+    harness.clipboard.onAwait = { engine.cancelTurn(source: "escape") }
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["await", "copy:Fixture words."])
+    XCTAssertEqual(record.deliveryOutcome, "copied")
+  }
+
+  func testTheShippedInjectorStopsWhenSecureInputStarts() throws {
+    let harness = makeHarness(shippedInjector: true)
+    // The first check passes; a password field takes over before the insertion begins.
+    var checks = 0
+    harness.engine.isSecureInputActive = {
+      checks += 1
+      return checks > 1
+    }
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["await", "copy:Fixture words."])
+    XCTAssertEqual(record.deliveryOutcome, "copied")
+  }
+}

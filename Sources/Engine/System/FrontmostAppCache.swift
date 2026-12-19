@@ -70,7 +70,8 @@ final class FrontmostAppCache: @unchecked Sendable {
   }
 
   /// How long an unresponsive app may hold up the query. The default is several seconds.
-  private static let queryTimeout: Float = 0.25
+  /// PermissionHealthProbe sets the same value, so neither undoes the other's limit.
+  static let queryTimeout: Float = 0.25
 
   private static let systemWide: AXUIElement = {
     let element = AXUIElementCreateSystemWide()

@@ -6,10 +6,23 @@ import ApplicationServices
 import Foundation
 
 struct SystemAXProvider: AXTextInjector.Provider {
-  private let currentPIDProvider: (() -> pid_t?)?
+  /// Every element this provider hands out starts with this limit. Without one of its own, an
+  /// element inherits the process default, which FrontmostAppCache sets to 0.25 s: five times
+  /// the whole insertion budget. AXTextInjector then narrows it to what is left of that budget.
+  static let elementTimeoutSeconds = Float(AXTextInjector.defaultTimeoutSeconds)
+  /// Accessibility reads a timeout of 0 as "use the process default", so a spent budget must
+  /// never round down to it.
+  static let minimumTimeoutSeconds: Float = 0.001
 
-  init(currentPID: (() -> pid_t?)? = nil) {
+  private let currentPIDProvider: (() -> pid_t?)?
+  private let applyTimeout: (AXUIElement, Float) -> AXError
+
+  init(
+    currentPID: (() -> pid_t?)? = nil,
+    applyTimeout: @escaping (AXUIElement, Float) -> AXError = AXUIElementSetMessagingTimeout
+  ) {
     self.currentPIDProvider = currentPID
+    self.applyTimeout = applyTimeout
   }
 
   func frontmostPID() -> pid_t? {
@@ -22,11 +35,16 @@ struct SystemAXProvider: AXTextInjector.Provider {
   }
 
   func appElement(for pid: pid_t) -> AXUIElement {
-    AXUIElementCreateApplication(pid)
+    bounded(AXUIElementCreateApplication(pid))
   }
 
   func setMessagingTimeout(_ element: AXUIElement, timeoutSeconds: Float) -> AXError {
-    AXUIElementSetMessagingTimeout(element, timeoutSeconds)
+    applyTimeout(element, max(timeoutSeconds, Self.minimumTimeoutSeconds))
+  }
+
+  private func bounded(_ element: AXUIElement) -> AXUIElement {
+    _ = applyTimeout(element, Self.elementTimeoutSeconds)
+    return element
   }
 
   func pid(of element: AXUIElement) -> AXTextInjector.ProbeResult<pid_t> {
@@ -43,7 +61,7 @@ struct SystemAXProvider: AXTextInjector.Provider {
     guard let anyRef = ref, CFGetTypeID(anyRef) == AXUIElementGetTypeID() else {
       return .error(.noValue)
     }
-    return .value(anyRef as! AXUIElement)
+    return .value(bounded(anyRef as! AXUIElement))
   }
 
   func role(of element: AXUIElement) -> AXTextInjector.ProbeResult<String> {

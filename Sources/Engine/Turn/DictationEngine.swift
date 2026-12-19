@@ -70,6 +70,18 @@ public final class DictationEngine {
   private var hotkeyManager: HotkeyManager?
   /// Replaceable so a test can say which app is in front.
   var frontmostApps = FrontmostAppCache()
+  // How a settled transcript reaches the destination. Replaceable so a test can answer for the
+  // system and for both routes; nothing else assigns them.
+  var clipboard = ClipboardDelivery()
+  var isSecureInputActive: () -> Bool = { SecureInputMonitor.isActive }
+  var isAccessibilityTrusted: () -> Bool = { AXIsProcessTrusted() }
+  /// sessionQueue-only. It asks which process is in front when it starts and again right before
+  /// it writes, and gets no answer once the turn may no longer deliver.
+  lazy var directInjector = AXTextInjector(
+    provider: SystemAXProvider(currentPID: { [weak self] in
+      guard let self, self.mayDeliver else { return nil }
+      return self.frontmostApps.verifiedProcessIdentifier()
+    }))
   private var correctionWatcher: CorrectionWatcher?
 
   // Cross-thread "is a turn active" flag: set on main at key-up, cleared on sessionQueue when
@@ -1161,7 +1173,7 @@ public final class DictationEngine {
     feedback.showListening(lockAfter: holdToLockInterval)
     feedback.captureStarted(
       pid: pendingTurn.target?.processIdentifier, followFocus: hot.hudFollowFocus)
-    if config.restoreClipboard, !isHeadless { TextInjector.prepareClipboard() }
+    prepareClipboard(for: pendingTurn.target)
     armHoldToLock()
     armSessionLimit()
 
@@ -1177,6 +1189,24 @@ public final class DictationEngine {
       pendingDuckItem = duckItem
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: duckItem)
     }
+  }
+
+  /// Main-thread-only, as a capture starts. Reads the clipboard while the user speaks, so the
+  /// paste does not wait for it. Text that will go in through Accessibility leaves the clipboard
+  /// alone; if that is declined after all, the fallback takes its snapshot then.
+  func prepareClipboard(for target: FrontmostApp?) {
+    guard config.restoreClipboard, !isHeadless, !insertsDirectly(into: target) else { return }
+    clipboard.prepare()
+  }
+
+  private func insertsDirectly(into target: FrontmostApp?) -> Bool {
+    hot.axInjectionEnabled && !isHeadless
+      && !AXTextInjector.isExcluded(bundleID: target?.bundleIdentifier)
+  }
+
+  /// Any thread. Whether text may go into another app at this instant, whichever one is in front.
+  private var mayDeliver: Bool {
+    !isStopping && !isSecureInputActive() && isAccessibilityTrusted()
   }
 
   private func handleKeyUp(finish: String = "release", eventTime: TimeInterval? = nil) {
@@ -2113,6 +2143,8 @@ public final class DictationEngine {
     // False when the prepared snapshot never arrived inside awaitPreparedClipboard's wait.
     // The paste still happens; only the clipboard restore is given up (audit F27).
     clipboardSnapshotReady: Bool = true,
+    // Set once Accessibility declined this text: how long the attempt took. It is never retried.
+    declinedInsertMs: Double? = nil,
     postProcessing: PostProcessingMetrics = .off
   ) {
     guard !isStopping else { return }
@@ -2122,11 +2154,10 @@ public final class DictationEngine {
     let turnId = currentTurnId
     let config = turn.configuration
     let targetPID = turn.target?.processIdentifier
-    // The cached answer is enough to prepare: the paste itself asks again before it commits.
-    if config.restoreClipboard, !isHeadless, !clipboardPrepared, !SecureInputMonitor.isActive,
-      AXIsProcessTrusted(), frontmostApps.current?.processIdentifier == targetPID
-    {
-      TextInjector.awaitPreparedClipboard { [weak self] ready in
+    let insertDirectly = declinedInsertMs == nil && insertsDirectly(into: turn.target)
+    // Leaves sessionQueue and comes back here with the snapshot, so every check runs again.
+    func resumeWithPreparedClipboard(declinedInsertMs: Double?) {
+      clipboard.awaitPrepared { [weak self] ready in
         guard let self = self else { return }
         self.sessionQueue.async {
           guard self.currentTurnId == turnId, !self.isStopping else {
@@ -2140,9 +2171,16 @@ public final class DictationEngine {
             captureFinalizeMs: captureFinalizeMs, fallbackReason: fallbackReason,
             isLiveRoute: isLiveRoute, inputTokens: inputTokens, outputTokens: outputTokens,
             clipboardPrepared: true, clipboardSnapshotReady: ready,
-            postProcessing: postProcessing)
+            declinedInsertMs: declinedInsertMs, postProcessing: postProcessing)
         }
       }
+    }
+    // The cached answer is enough to prepare: the paste itself asks again before it commits.
+    if config.restoreClipboard, !isHeadless, !clipboardPrepared, !insertDirectly,
+      !isSecureInputActive(), isAccessibilityTrusted(),
+      frontmostApps.current?.processIdentifier == targetPID
+    {
+      resumeWithPreparedClipboard(declinedInsertMs: declinedInsertMs)
       return
     }
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2210,15 +2248,17 @@ public final class DictationEngine {
       replacementRejected = true
     }
 
-    // Active Window Injection: paste, unless secure input is held or the frontmost app
-    // changed mid-turn - both downgrade to clipboard-only delivery instead of synthesizing
-    // a paste into the wrong (or a password) field. Auto-restores the previous clipboard
-    // after ~1s on the normal paste path.
+    // Active Window Injection: insert or paste, unless secure input is held or the frontmost
+    // app changed mid-turn - both downgrade to clipboard-only delivery instead of putting text
+    // into the wrong (or a password) field. Auto-restores the previous clipboard after ~1s on
+    // the normal paste path.
     let injected: Bool
     let injectMs: Double
     var deliveryError: String?
     // set on downgrade; drives the log message, HUD text and status label
     var copyOnlyReason: String?
+    // Accessibility could not say whether the text went in.
+    var insertionUnconfirmed = false
 
     if replacementRejected {
       injected = false
@@ -2234,9 +2274,9 @@ public final class DictationEngine {
       deliver(config.trailingSpace ? text + " " : text)
       injectMs = (ProcessInfo.processInfo.systemUptime - sinkStart) * 1000.0
       injected = true
-    } else if SecureInputMonitor.isActive {
+    } else if isSecureInputActive() {
       let copyStart = ProcessInfo.processInfo.systemUptime
-      if !TextInjector.copyOnly(text: text, appendSpace: config.trailingSpace) {
+      if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
       }
       injectMs = (ProcessInfo.processInfo.systemUptime - copyStart) * 1000.0
@@ -2248,18 +2288,18 @@ public final class DictationEngine {
       // Escape landed after the transcript: the user did not want it in this field, but the
       // words are paid for, so they stay on the clipboard.
       let copyStart = ProcessInfo.processInfo.systemUptime
-      if !TextInjector.copyOnly(text: text, appendSpace: config.trailingSpace) {
+      if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
       }
       injectMs = (ProcessInfo.processInfo.systemUptime - copyStart) * 1000.0
       injected = false
       Log.info("INJECT", "Cancelled after the transcript arrived - copied, not pasted.")
       copyOnlyReason = "cancelled"
-    } else if !AXIsProcessTrusted() {
+    } else if !isAccessibilityTrusted() {
       // Accessibility revoked while running: the synthesized Cmd+V would be silently
       // dropped by the system, losing the dictation. Copy instead and say why.
       let copyStart = ProcessInfo.processInfo.systemUptime
-      if !TextInjector.copyOnly(text: text, appendSpace: config.trailingSpace) {
+      if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
       }
       injectMs = (ProcessInfo.processInfo.systemUptime - copyStart) * 1000.0
@@ -2274,7 +2314,7 @@ public final class DictationEngine {
 
       if let targetPID, let frontPID, targetPID != frontPID {
         let copyStart = ProcessInfo.processInfo.systemUptime
-        if !TextInjector.copyOnly(text: text, appendSpace: config.trailingSpace) {
+        if !clipboard.copyOnly(text, config.trailingSpace) {
           deliveryError = "Clipboard write failed. Text not copied."
         }
         injectMs = (ProcessInfo.processInfo.systemUptime - copyStart) * 1000.0
@@ -2285,36 +2325,65 @@ public final class DictationEngine {
         )
         copyOnlyReason = "focus changed"
       } else {
-        // No snapshot means the previous clipboard cannot be put back, but refusing the
-        // paste would lose the dictation instead - the worse trade (audit F27). The
-        // dictation simply stays on the clipboard afterwards.
-        let restorePrevious = config.restoreClipboard && clipboardSnapshotReady
-        if config.restoreClipboard, !clipboardSnapshotReady {
-          Log.warn(
-            "INJECT",
-            "Clipboard snapshot unavailable; pasted without restoring the previous clipboard")
-        }
-        let result = TextInjector.inject(
-          text: text, restorePreviousClipboard: restorePrevious,
-          completionSound: hot.soundFeedback, appendSpace: config.trailingSpace,
-          shouldDispatch: {
-            guard !self.isStopping, !SecureInputMonitor.isActive, AXIsProcessTrusted() else {
-              return false
-            }
-            return self.frontmostApps.verifiedProcessIdentifier() == targetPID
-          })
-        injected = result.outcome == .dispatched
-        injectMs = result.latencyMs
-        switch result.outcome {
-        case .dispatched: break
-        case .clipboardUnavailable:
+        let insertStart = ProcessInfo.processInfo.systemUptime
+        let direct =
+          insertDirectly
+          ? directInjector.inject(
+            text: TextInjector.payload(for: text, appendSpace: config.trailingSpace) ?? "",
+            targetPID: targetPID, bundleID: turn.target?.bundleIdentifier) : nil
+        let insertMs = (ProcessInfo.processInfo.systemUptime - insertStart) * 1000.0
+        switch direct {
+        case .inserted:
+          injected = true
+          injectMs = insertMs
+          Log.debug("INJECT", "Text inserted through Accessibility; clipboard not used.")
+          if hot.soundFeedback { SoundManager.playCommitSound() }
+        case .indeterminate(let reason):
+          // The app may already have the text, so a paste here could put it in twice. Say so and
+          // leave the choice to the user.
+          injected = false
+          injectMs = insertMs
+          insertionUnconfirmed = true
           deliveryError =
             config.historyEnabled
-            ? "Clipboard busy. Text saved in history." : "Clipboard busy. Text not pasted."
-        case .dispatchCancelled: deliveryError = "Destination changed. Text not pasted."
-        case .failed: deliveryError = "Paste failed. Text not pasted."
+            ? "Text may be missing. Check the app before you paste. Text saved in history."
+            : "Text may be missing. Check the app before you dictate it again."
+          Log.warn("INJECT", "Insertion not confirmed (\(reason.rawValue)); not pasting a copy.")
+        case .fallback, nil:
+          if let reason = direct?.fallbackReason {
+            Log.debug("INJECT", "Accessibility declined the text (\(reason.label)); pasting.")
+            if config.restoreClipboard {
+              resumeWithPreparedClipboard(declinedInsertMs: insertMs)
+              return
+            }
+          }
+          // No snapshot means the previous clipboard cannot be put back, but refusing the
+          // paste would lose the dictation instead - the worse trade (audit F27). The
+          // dictation simply stays on the clipboard afterwards.
+          let restorePrevious = config.restoreClipboard && clipboardSnapshotReady
+          if config.restoreClipboard, !clipboardSnapshotReady {
+            Log.warn(
+              "INJECT",
+              "Clipboard snapshot unavailable; pasted without restoring the previous clipboard")
+          }
+          let result = clipboard.paste(
+            text, restorePrevious, hot.soundFeedback, config.trailingSpace,
+            {
+              self.mayDeliver && self.frontmostApps.verifiedProcessIdentifier() == targetPID
+            })
+          injected = result.outcome == .dispatched
+          injectMs = result.latencyMs + (declinedInsertMs ?? (direct == nil ? 0 : insertMs))
+          switch result.outcome {
+          case .dispatched: break
+          case .clipboardUnavailable:
+            deliveryError =
+              config.historyEnabled
+              ? "Clipboard busy. Text saved in history." : "Clipboard busy. Text not pasted."
+          case .dispatchCancelled: deliveryError = "Destination changed. Text not pasted."
+          case .failed: deliveryError = "Paste failed. Text not pasted."
+          }
         }
-        // Arm the typed-correction read-back only on a real paste into a verified
+        // Arm the typed-correction read-back only on text delivered to a verified
         // frontmost app; copy-only downgrades never observe anything.
         if injected, config.learnCorrections, let pid = frontPID ?? targetPID {
           let appName =
@@ -2416,7 +2485,9 @@ public final class DictationEngine {
       settlePath: evidence.settlePath,
       finishMode: turn.finishMode,
       eventQueueMs: turn.eventQueueMs,
-      deliveryOutcome: injected ? "dispatched" : (deliveryError == nil ? "copied" : "failed"),
+      deliveryOutcome: injected
+        ? "dispatched"
+        : insertionUnconfirmed ? "unconfirmed" : (deliveryError == nil ? "copied" : "failed"),
       reconnectedDuringTurn: evidence.reconnectedDuringTurn,
       hedgeFired: evidence.hedgeFired,
       hedgeWinner: evidence.hedgeWinner,

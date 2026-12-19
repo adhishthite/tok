@@ -11,6 +11,16 @@ enum Keychain {
     case available(String)
     case signedOut
     case unavailable(status: OSStatus)
+
+    /// The key, nil when none is stored. Throws when Keychain could not answer, which says
+    /// nothing about whether a key exists.
+    func key() throws -> String? {
+      switch self {
+      case .available(let key): key
+      case .signedOut: nil
+      case .unavailable(let status): throw KeychainError(status: status)
+      }
+    }
   }
 
   private static let readCache = KeychainReadCache { copyAPIKey() }
@@ -21,13 +31,7 @@ enum Keychain {
 
   static func invalidateCache() { readCache.invalidateCache() }
 
-  static func readAPIKey() throws -> String? {
-    switch apiKeyState() {
-    case .available(let key): key
-    case .signedOut: nil
-    case .unavailable(let status): throw KeychainError(status: status)
-    }
-  }
+  static func readAPIKey() throws -> String? { try apiKeyState().key() }
 
   private static func copyAPIKey() -> APIKeyState {
     var query = baseQuery

@@ -12,6 +12,20 @@ struct APIKeySection: View {
   private var testing: Bool { checkStatus == .checking }
   var body: some View {
     Section {
+      if let error = store.settings.keychainError {
+        LabeledContent {
+          Button("Retry Keychain") {
+            // Changed settings clear the last result, so only a failure is left to report.
+            result =
+              store.settings.retryKeychain()
+              ? nil : "Keychain is still unavailable. Unlock it in Keychain Access, then retry."
+          }
+          .disabled(testing)
+        } label: {
+          Text("Keychain is unavailable")
+          Text(error.localizedDescription)
+        }
+      }
       LabeledContent("API key") {
         SecureField(
           "API key", text: $key,

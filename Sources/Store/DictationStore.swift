@@ -15,10 +15,12 @@ final class DictationStore: DictationEngineDelegate {
   let history = HistoryViewStore()
   let stats = StatsViewStore()
   let metrics: MetricsStore
+  let permissionHealth: PermissionHealthStore
   @ObservationIgnored var showVocabulary: (() -> Void)?
   @ObservationIgnored var showSetup: (() -> Void)?
   private(set) var status = DictationStatus.setup
-  private(set) var permissions = PermissionStatus.current()
+  private(set) var permissions: PermissionStatus
+  @ObservationIgnored private let currentPermissions: () -> PermissionStatus
   private(set) var message = "Grant permissions to start dictating."
   private(set) var lastText = ""
   private(set) var liveText = ""
@@ -47,6 +49,8 @@ final class DictationStore: DictationEngineDelegate {
   @ObservationIgnored private var scheduledScope = SettingReloadScope.hot
   /// Setup state is recorded once after launch and again only when completeness flips.
   @ObservationIgnored private var lastSetupComplete: Bool?
+  /// What failed, when macOS reports a permission as granted and it does not work.
+  var staleGrantDetail: String? { permissionHealth.staleGrantDetail }
   var needsSetup: Bool { !permissions.allGranted || !settings.hasAPIKey }
   var shortcutLabel: String { settings.configuration.shortcutLabel }
   var dictationActive: Bool { active }
@@ -66,11 +70,21 @@ final class DictationStore: DictationEngineDelegate {
   private var readyMessage: String {
     ShortcutPrompt.ready(shortcut: shortcutLabel, toggleMode: toggleMode)
   }
-  init(settings: SettingsStore = SettingsStore()) {
+  init(
+    settings: SettingsStore = SettingsStore(),
+    permissionHealth: PermissionHealthStore = PermissionHealthStore(),
+    currentPermissions: @escaping () -> PermissionStatus = PermissionStatus.current
+  ) {
     self.settings = settings
+    self.permissionHealth = permissionHealth
+    self.currentPermissions = currentPermissions
+    self.permissions = currentPermissions()
     self.metrics = MetricsStore(supportDirectory: settings.supportDirectory)
     self.crashDiagnostics = CrashDiagnostics(supportDirectory: settings.supportDirectory)
     settings.didChange = { [weak self] keys in self?.settingsChanged(keys) }
+    permissionHealth.foundStaleGrant = { [weak self] detail in
+      self?.appendDiagnostic("[WARNING] [PERMISSION] Granted but not working. \(detail)")
+    }
   }
   func start() {
     settings.load()
@@ -99,7 +113,9 @@ final class DictationStore: DictationEngineDelegate {
   }
   func refreshPermissions() {
     defer { reportRuntime() }
-    permissions = .current()
+    permissions = currentPermissions()
+    // The shortcut and the paste need these two. The microphone reports its own failures.
+    permissionHealth.refresh(granted: permissions.accessibility && permissions.inputMonitoring)
     if hasLoaded, lastSetupComplete != !needsSetup {
       lastSetupComplete = !needsSetup
       recordSetupState()
@@ -427,6 +443,15 @@ final class DictationStore: DictationEngineDelegate {
     (log?.reportContents() ?? "") + crashes.reportSection()
   }
 
+  private var permissionHealthLine: String {
+    switch permissionHealth.result {
+    case .healthy: "working"
+    case .denied: "not granted"
+    case .staleGrant(let detail): "granted but not working. \(detail)"
+    case nil: "not checked"
+    }
+  }
+
   /// App version, OS version, last latency line, permissions, and the
   /// non-secret protocol knobs worth including in a support report. Never
   /// the API key.
@@ -443,6 +468,7 @@ final class DictationStore: DictationEngineDelegate {
       Tok \(BuildIdentity.version), \(os)
       \(lastLatencyLine)
       Permissions: \(permissionsLine)
+      Permission check: \(permissionHealthLine)
       Presses refused while busy: \(engine?.busyPressCount ?? 0)
       \(settingsLines)
 

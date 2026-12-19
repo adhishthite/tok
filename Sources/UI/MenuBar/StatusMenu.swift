@@ -25,10 +25,19 @@ struct StatusMenu: View {
           .padding(.horizontal, 8).padding(.vertical, 4)
           .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
       }
-      if store.needsSetup {
+      if store.settings.keychainError != nil {
+        // The key may well be stored, so this is not a setup step.
+        Text("Tok can’t read your API key from Keychain.").foregroundStyle(.secondary)
+        Button("Retry Keychain") { store.settings.retryKeychain() }
+          .buttonStyle(.borderedProminent)
+      } else if store.needsSetup {
         Text("Finish setup to start dictating.").foregroundStyle(.secondary)
         Button("Set up Tok") { store.showSetup?() }.buttonStyle(.borderedProminent)
       } else {
+        if store.staleGrantDetail != nil {
+          Text("A permission stopped working.").font(.callout).foregroundStyle(.secondary)
+          Button("Repair permissions") { store.showSetup?() }
+        }
         // The last error no longer hides the transcript and the Copy button: a failed
         // delivery is exactly when the words are needed most (audit F04).
         if let error = store.lastError { errorRow(error) }

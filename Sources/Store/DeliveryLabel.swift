@@ -20,6 +20,7 @@ enum DeliveryLabel {
     case "dispatched": "Pasted"
     case "copied": "Copied to clipboard"
     case "failed": "Could not deliver"
+    case "unconfirmed": "Delivery not confirmed"
     default: nil
     }
   }
