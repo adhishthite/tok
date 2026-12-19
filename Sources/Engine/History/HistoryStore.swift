@@ -30,6 +30,8 @@ public final class HistoryStore {
   private let sessionId = UUID().uuidString
   private let isoFormatter = ISO8601DateFormatter()
   private var recentTurns: [(token: UUID, rowID: Int64)] = []
+  /// Usage whose row does not exist yet, oldest first. On `queue`.
+  private var pendingUsage: [(token: UUID, usage: TurnUsage)] = []
   private static let recentTurnLimit = 64
 
   // A/B knob values, constant per process, stamped onto every row so experiment eras are
@@ -355,9 +357,16 @@ public final class HistoryStore {
     }
   }
 
+  /// `token` is the turn's identity, which lets updateTurnUsage find the row later. Usage that
+  /// arrived before the row is written with it, in the same insert.
   public func record(_ entry: TurnRecord, token: UUID? = nil) {
     queue.async { [weak self] in
       guard let self = self else { return }
+      var entry = entry
+      if let token, let index = self.pendingUsage.firstIndex(where: { $0.token == token }) {
+        let usage = self.pendingUsage.remove(at: index).usage
+        if entry.isLiveRoute == true { usage.apply(to: &entry) }
+      }
       self.openIfNeeded()
       guard let db = self.db else {
         self.report(success: false)
@@ -373,36 +382,48 @@ public final class HistoryStore {
     }
   }
 
-  public func updateTurnUsage(
-    token: UUID, inputTokens: Int?, outputTokens: Int?, transcriptionCostUSD: Double?,
-    totalCostUSD: Double?
-  ) {
+  /// Adds usage the service reported after the turn settled. It can arrive before the row,
+  /// because cleanup delays record(), so an unknown token waits for its record(). Rows the live
+  /// route did not settle are left alone.
+  func updateTurnUsage(token: UUID, usage: TurnUsage) {
     queue.async { [weak self] in
-      guard let self, let db = self.db,
-        let index = self.recentTurns.firstIndex(where: { $0.token == token })
-      else { return }
+      guard let self else { return }
+      guard let index = self.recentTurns.firstIndex(where: { $0.token == token }) else {
+        self.pendingUsage.removeAll { $0.token == token }
+        self.pendingUsage.append((token, usage))
+        if self.pendingUsage.count > Self.recentTurnLimit { self.pendingUsage.removeFirst() }
+        return
+      }
+      guard let db = self.db else { return }
       let turn = self.recentTurns.remove(at: index)
       self.recentTurns.append(turn)
-      let sql = """
-        UPDATE transcriptions
-        SET input_tokens=?, output_tokens=?, tokens_metered=?, transcription_cost_usd=?, cost_usd=?
-        WHERE id=?
-        """
-      let ok = self.withInsertRetry {
-        var stmt: OpaquePointer?
-        let prepared = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-        defer { sqlite3_finalize(stmt) }
-        guard prepared == SQLITE_OK else { return prepared }
-        self.bindInt(stmt, 1, inputTokens)
-        self.bindInt(stmt, 2, outputTokens)
-        self.bindBool(stmt, 3, inputTokens != nil || outputTokens != nil)
-        self.bindDouble(stmt, 4, transcriptionCostUSD)
-        self.bindDouble(stmt, 5, totalCostUSD)
-        sqlite3_bind_int64(stmt, 6, turn.rowID)
-        return sqlite3_step(stmt)
-      }
-      self.report(success: ok)
+      self.report(success: self.withInsertRetry { self.updateUsage(db, turn.rowID, usage) })
     }
+  }
+
+  // The SQL form of TurnUsage.apply(to:): the cleanup cost is the row's own, and a cleanup
+  // that ran without a known cost keeps the total unknown.
+  private func updateUsage(_ db: OpaquePointer, _ rowID: Int64, _ usage: TurnUsage) -> Int32 {
+    let sql = """
+      UPDATE transcriptions
+      SET input_tokens=?1, output_tokens=?2, tokens_metered=?3,
+        transcription_cost_usd=COALESCE(?4, transcription_cost_usd),
+        cost_usd=CASE
+          WHEN ?4 IS NULL THEN cost_usd
+          WHEN post_process_status IS NULL THEN ?4
+          ELSE ?4 + post_process_cost_usd END
+      WHERE id=?5 AND is_live_route=1
+      """
+    var stmt: OpaquePointer?
+    let prepared = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+    defer { sqlite3_finalize(stmt) }
+    guard prepared == SQLITE_OK else { return prepared }
+    bindInt(stmt, 1, usage.inputTokens)
+    bindInt(stmt, 2, usage.outputTokens)
+    bindBool(stmt, 3, usage.isMetered)
+    bindDouble(stmt, 4, usage.transcriptionCostUSD)
+    sqlite3_bind_int64(stmt, 5, rowID)
+    return sqlite3_step(stmt)
   }
 
   // Returns the sqlite result code of the step (or of a failed prepare) so the caller can
@@ -636,6 +657,7 @@ public final class HistoryStore {
       sqlite3_close(db)
       self.db = nil
       self.recentTurns.removeAll()
+      self.pendingUsage.removeAll()
     }
   }
 }

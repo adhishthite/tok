@@ -368,15 +368,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       onlyWhenIdle: onlyWhenIdle, expectedConnection: expectedConnection)
     lock.unlock()
     guard mayProceed else { return }
-
-    let wsUrlString =
-      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    guard let url = URL(string: wsUrlString) else {
-      Log.error("WS", "Invalid WebSocket URL.")
+    guard GeminiEndpoint.isValidModelID(model) else {
+      stopForInvalidModel()
       return
     }
 
-    var request = URLRequest(url: url)
+    var request = URLRequest(url: GeminiEndpoint.bidiGenerateContentURL)
     request.timeoutInterval = 10.0
     request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
@@ -470,6 +467,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       listenForMessages(task: task, epoch: epoch)
     }
     onConnectionEvent?(Self.connectionEventKind(forConnectReason: reason), turnOpenAtConnect, nil)
+  }
+
+  /// The configured live model cannot name a Gemini model, so no socket is opened and turns use
+  /// the backup route. Stops like a refused setup: reported once, and tried again only after an
+  /// explicit connect() or a system wake.
+  private func stopForInvalidModel() {
+    lock.lock()
+    reconnectEnabled = false
+    parked = false
+    lock.unlock()
+    Log.error("WS", "The live model ID is not valid; not connecting. Check it in Settings.")
+    onSetupRejected?()
   }
 
   /// Whether a connect attempt goes ahead. Caller holds `lock`. A scheduled attempt whose

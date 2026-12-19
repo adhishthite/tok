@@ -13,8 +13,11 @@ final class LiveSetupRejectionTests: XCTestCase {
   private var setupRejections = 0
   private var keyRejections = 0
 
-  private func connectingClient(vocabulary: [String]) -> GeminiLiveClient {
-    let client = GeminiLiveClient(apiKey: "fixture-key", customVocabulary: vocabulary)
+  private func connectingClient(
+    vocabulary: [String] = [], model: String = "gemini-3.5-transcribe-live"
+  ) -> GeminiLiveClient {
+    let client = GeminiLiveClient(
+      apiKey: "fixture-key", model: model, customVocabulary: vocabulary)
     client.fixtureOffline()
     client.onConnectionEvent = { [weak self] kind, _, _ in self?.kinds.append(kind) }
     client.onSetupRejected = { [weak self] in self?.setupRejections += 1 }
@@ -31,6 +34,35 @@ final class LiveSetupRejectionTests: XCTestCase {
   private func reject(_ client: GeminiLiveClient) {
     client.fixtureServerClose(
       code: .invalidFramePayloadData, reason: "Request contains an invalid argument.")
+  }
+
+  func testAnInvalidModelIDNeverOpensASocket() {
+    for model in ["", "../files", "models/fixture", "fixture?key=1", "fixturé", "a..b"] {
+      setupRejections = 0
+      let client = connectingClient(model: model)
+      XCTAssertNil(client.webSocketTask, model)
+      XCTAssertEqual(setupRejections, 1, model)
+      // The next dictation goes straight to the backup route and does not report it again.
+      client.wakeIfParked()
+      client.startNewTurn()
+      XCTAssertFalse(client.canCommitTurn, model)
+      client.abandonTurn()
+      // A system wake allows one more report, and the key-downs after it none.
+      client.parkAfterSystemWake()
+      client.wakeIfParked()
+      client.wakeIfParked()
+      XCTAssertEqual(setupRejections, 2, model)
+      XCTAssertNil(client.webSocketTask, model)
+      client.shutdown()
+    }
+    XCTAssertEqual(kinds, [])
+  }
+
+  func testAValidModelIDUsesTheFixedOrigin() {
+    let client = connectingClient()
+    XCTAssertEqual(
+      client.webSocketTask?.originalRequest?.url, GeminiEndpoint.bidiGenerateContentURL)
+    client.shutdown()
   }
 
   func testOneRetryWithoutVocabularyThenStop() {

@@ -277,8 +277,9 @@ public final class DictationEngine {
   private var turnReleaseTime: TimeInterval = 0
   private var turnCaptureFinalizeMs: Double = 0
 
-  // Main-thread-only: pending mic release for MIC_IDLE_TIMEOUT. Cancelled on every key-down,
-  // re-armed whenever a turn finishes.
+  // Main-thread-only: pending mic release for MIC_IDLE_TIMEOUT, or for MIC_WARM_HOLD_SECONDS
+  // when the mic opens on demand. Cancelled on every key-down. The idle timeout is re-armed
+  // whenever a turn finishes; a warm hold is armed only by a spoken capture.
   var micIdleWorkItem: DispatchWorkItem?
   var scheduleRejectedTurnUI: (@escaping () -> Void) -> Void = { action in
     DispatchQueue.main.async(execute: action)
@@ -301,12 +302,13 @@ public final class DictationEngine {
     // Every turn ends here on main - the spot to apply a lid flip that arrived mid-turn.
     TextInjector.discardPreparedClipboard()
     audioCapture.applyPendingReselect()
-    micIdleWorkItem?.cancel()
-    micIdleWorkItem = nil
     if !config.keepMicrophoneWarm {
-      audioCapture.suspendEngine()
+      // A warm hold armed by this turn's speech outlives the turn and releases the mic itself.
+      if micIdleWorkItem == nil { audioCapture.suspendEngine() }
       return
     }
+    micIdleWorkItem?.cancel()
+    micIdleWorkItem = nil
     guard config.micIdleTimeoutSec > 0 else { return }
 
     let item = DispatchWorkItem { [weak self] in
@@ -321,6 +323,29 @@ public final class DictationEngine {
     micIdleWorkItem = item
     DispatchQueue.main.asyncAfter(
       deadline: .now() + Double(config.micIdleTimeoutSec), execute: item)
+  }
+
+  /// Main-thread-only. Releases a microphone that opens on demand once its capture is over:
+  /// now, or after MIC_WARM_HOLD_SECONDS when the capture held speech. Does nothing when the
+  /// microphone stays warm, or when a newer capture already owns it.
+  private func releaseOnDemandMicrophone(holdAfterSpeech: Bool = false) {
+    guard !config.keepMicrophoneWarm, !captureActive, !capturePending else { return }
+    micIdleWorkItem?.cancel()
+    micIdleWorkItem = nil
+    // Read here, not on sessionQueue, so a hold that Settings just turned off is never armed.
+    let holdSeconds = holdAfterSpeech && !isStopping ? hot.micWarmHoldSeconds : 0
+    guard holdSeconds > 0 else {
+      audioCapture.suspendEngine()
+      return
+    }
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.micIdleWorkItem = nil
+      self.audioCapture.suspendEngine()
+      Log.debug("MIC", "Microphone released after the warm hold.")
+    }
+    micIdleWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + Double(holdSeconds), execute: item)
   }
 
   public init(config: EngineConfiguration, delivery: Delivery = .paste) {
@@ -347,6 +372,22 @@ public final class DictationEngine {
     // onError arrives on the history queue, so the hop to main is this wiring's job.
     history?.onError = { [weak self] message in
       DispatchQueue.main.async { self?.delegate?.engineDidEmit(.historyError(message)) }
+    }
+    // Usage the service reports after the turn settled. The store applies it only to a row the
+    // live route settled, so the live prices are the right ones. Both counts are needed for a
+    // price; without them the row keeps the estimate it was recorded with.
+    liveClient?.onTrailingUsageUpdate = { [weak self] token, inputTokens, outputTokens in
+      guard let self else { return }
+      var cost: Double?
+      if let inputTokens, let outputTokens {
+        cost = Self.transcriptionCostUSD(
+          inputTokens: inputTokens, outputTokens: outputTokens, isLiveRoute: true,
+          prices: self.hot)
+      }
+      self.history?.updateTurnUsage(
+        token: token,
+        usage: TurnUsage(
+          inputTokens: inputTokens, outputTokens: outputTokens, transcriptionCostUSD: cost))
     }
     if config.learnCorrections {
       if config.historyEnabled {
@@ -582,6 +623,11 @@ public final class DictationEngine {
     hotLock.lock()
     hotSettings = HotSettings(configuration)
     hotLock.unlock()
+    // Turning the warm hold off must also end the hold in progress. Every key-down clears the
+    // item, so an armed one means no capture is using the microphone.
+    if configuration.micWarmHoldSeconds == 0, micIdleWorkItem != nil {
+      releaseOnDemandMicrophone()
+    }
     Log.configure(
       delegate: delegate, apiKey: config.geminiApiKey, privacyMode: configuration.privacyMode)
   }
@@ -614,7 +660,7 @@ public final class DictationEngine {
       stamped.socketStateAtKeydown = turnSocketStateAtKeydown
     }
     if stamped.socketAgeMs == nil { stamped.socketAgeMs = turnSocketAgeMs }
-    history?.record(stamped)
+    history?.record(stamped, token: currentTurnToken)
     delegate?.engineDidEmit(.turnSettled(stamped))
   }
 
@@ -904,8 +950,9 @@ public final class DictationEngine {
   /// and discarded and the live turn is abandoned uncommitted, the pattern the micro-click
   /// guard already uses. isProcessing is set here, before the drain is dispatched, for the
   /// same reason handleKeyUp sets it: stopRecording must not overlap the next key-down.
-  /// The sessionQueue block below is the only exit and clears it.
-  private func discardCapture(record: Bool, announce: Bool) {
+  /// The sessionQueue block below is the only exit and clears it. Not private, so a test can
+  /// cancel a capture without a physical key.
+  func discardCapture(record: Bool, announce: Bool) {
     captureActive = false
     // The gesture ended here, so a press right behind it is a bounce, not a cancel.
     lastKeyUpTime = ProcessInfo.processInfo.systemUptime
@@ -937,9 +984,7 @@ public final class DictationEngine {
       self.noteCaptureFinished()
       self.stampFinalizeStats(finalize)
       self.liveClient?.abandonTurn()
-      if !self.config.keepMicrophoneWarm {
-        DispatchQueue.main.async { [weak self] in self?.audioCapture.suspendEngine() }
-      }
+      DispatchQueue.main.async { [weak self] in self?.releaseOnDemandMicrophone() }
       // No pipeline ran for this turn, so the previous turn's first-interim value is still
       // in the field; a cancelled capture has none.
       self.turnFirstInterimMs = nil
@@ -999,6 +1044,8 @@ public final class DictationEngine {
     processingLock.unlock()
     DispatchQueue.main.async { [weak self] in
       self?.feedback.showCancelled()
+      // A cancelled turn earns no warm hold, even when its capture already armed one.
+      self?.releaseOnDemandMicrophone()
       self?.scheduleMicIdleRelease()
     }
   }
@@ -1277,8 +1324,19 @@ public final class DictationEngine {
       playReleaseSound(
         AudioDucker.shared.isDucked ? Float(1.0 / max(0.15, config.duckFraction)) : 1.0)
     }
-    if !config.keepMicrophoneWarm {
-      DispatchQueue.main.async { [weak self] in self?.audioCapture.suspendEngine() }
+    // Discard accidental micro-clicks (< 150ms or < 2KB of real captured audio, ignoring
+    // the fixed pre-roll/silence-flush padding that stopRecording always appends).
+    let isMicroClick = duration < 0.15 || capturedBytes <= 2000
+    // Silent-clip gate: judge the captured audio before spending an API call on it, so
+    // room tone never leaves the machine. peakDb/speechFrames were accumulated inline
+    // during capture (peak = dead-room test; speech-frame count = room tone whose peak is
+    // spiked by the hotkey's own click) - nothing rescans the clip on this critical path.
+    // nil peak = no real audio = "not silent".
+    let isSilentClip =
+      peakDb.map { $0 < silentClipPeakDb || speechFrames <= silentClipMaxSpeechFrames } ?? false
+    let hasSpeech = !interrupted && !isMicroClick && !isSilentClip
+    DispatchQueue.main.async { [weak self] in
+      self?.releaseOnDemandMicrophone(holdAfterSpeech: hasSpeech)
     }
     // Mic capture for this turn is over and every pipeline exit path passes this point -
     // one restore site instead of one per abandoned-turn/settle branch. The pending-duck
@@ -1318,10 +1376,8 @@ public final class DictationEngine {
       return
     }
 
-    // Discard accidental micro-clicks (< 150ms or < 2KB of real captured audio, ignoring
-    // the fixed pre-roll/silence-flush padding that stopRecording always appends).
     // isProcessing was set at key-up, so every abandoned-turn exit clears it.
-    guard duration >= 0.15 && capturedBytes > 2000 else {
+    guard !isMicroClick else {
       liveClient?.abandonTurn()
       Log.warn(
         "INPUT",
@@ -1338,13 +1394,9 @@ public final class DictationEngine {
       return
     }
 
-    // Silent-clip gate: judge the captured audio before spending an API call on it, so
-    // room tone never leaves the machine. peakDb/speechFrames were accumulated inline
-    // during capture (peak = dead-room test; speech-frame count = room tone whose peak is
-    // spiked by the hotkey's own click) - nothing rescans the clip on this critical path.
     // Abandons the turn the same way the micro-click guard above does (isProcessing
-    // cleared, the WS turn never committed). nil peak = no real audio = "not silent".
-    if let peakDb = peakDb, peakDb < silentClipPeakDb || speechFrames <= silentClipMaxSpeechFrames {
+    // cleared, the WS turn never committed).
+    if let peakDb, isSilentClip {
       Log.warn(
         "INPUT",
         "No speech detected in clip (peak \(String(format: "%.1f", peakDb)) dBFS, \(speechFrames) speech frames) - skipping API call."
@@ -1705,7 +1757,7 @@ public final class DictationEngine {
   /// model sometimes returns nothing for real speech; a dedicated transcription model that
   /// returns nothing heard nothing.
   private func shouldResendEmptyRest(duration: Double) -> Bool {
-    duration >= 0.6 && !restResent && !config.geminiModel.lowercased().contains("transcribe")
+    duration >= 0.6 && !restResent && !ModelCapabilities.isDedicatedSTT(config.geminiModel)
   }
 
   /// sessionQueue-only. The turn's budget ran out. An empty REST transcript with no error is
@@ -1963,6 +2015,15 @@ public final class DictationEngine {
     DispatchQueue.main.async { [weak self] in
       self?.scheduleMicIdleRelease()
     }
+  }
+
+  private static func transcriptionCostUSD(
+    inputTokens: Int, outputTokens: Int, isLiveRoute: Bool, prices: HotSettings
+  ) -> Double {
+    let inputPrice = isLiveRoute ? prices.liveInputPricePer1M : prices.restInputPricePer1M
+    let outputPrice = isLiveRoute ? prices.liveOutputPricePer1M : prices.restOutputPricePer1M
+    return Double(inputTokens) / 1_000_000.0 * inputPrice
+      + Double(outputTokens) / 1_000_000.0 * outputPrice
   }
 
   /// Runs on sessionQueue (called only from settle). isProcessing is cleared here at the end,
@@ -2244,11 +2305,9 @@ public final class DictationEngine {
     let usageMetered = inputTokens != nil && outputTokens != nil
     let effectiveInputTokens = inputTokens ?? Int((audioDuration + 1.0) * 25.0)
     let effectiveOutputTokens = outputTokens ?? max(1, text.count / 4)
-    let inputPrice = isLiveRoute ? hot.liveInputPricePer1M : hot.restInputPricePer1M
-    let outputPrice = isLiveRoute ? hot.liveOutputPricePer1M : hot.restOutputPricePer1M
-    let turnCostUSD =
-      Double(effectiveInputTokens) / 1_000_000.0 * inputPrice
-      + Double(effectiveOutputTokens) / 1_000_000.0 * outputPrice
+    let turnCostUSD = Self.transcriptionCostUSD(
+      inputTokens: effectiveInputTokens, outputTokens: effectiveOutputTokens,
+      isLiveRoute: isLiveRoute, prices: hot)
     statsLock.lock()
     sessionTurns += 1
     sessionInputTokens += (inputTokens ?? 0) + (postProcessing.inputTokens ?? 0)

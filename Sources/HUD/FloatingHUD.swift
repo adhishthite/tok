@@ -908,6 +908,18 @@ final class FloatingHUD: NSObject {
       return
     }
 
+    // An empty update is a spoken edit that removed every word ("Delete everything"), so the
+    // old words must go and the pill shrinks back.
+    if text.isEmpty {
+      if notchGlowView.state == .processing {
+        setTranscript("Finishing…", color: NSColor(white: 1.0, alpha: 0.70), caret: false)
+      } else {
+        setTranscript("", color: .white, caret: true)
+      }
+      retargetWidth(HUDMetrics.minPillWidth)
+      return
+    }
+
     let clean = String(text.suffix(512)).replacingOccurrences(of: "\n", with: " ")
       .trimmingCharacters(in: .whitespaces)
     guard !clean.isEmpty else { return }
@@ -917,19 +929,22 @@ final class FloatingHUD: NSObject {
     setTranscript(clean, color: .white, caret: true, truncation: .byTruncatingHead)
 
     // Fluid auto-expansion based on text width. Once the target is at max width it can
-    // only stay there until the next showListening resets it, so stop paying the
-    // full-transcript measurement on every interim update.
+    // only stay there until an empty update or the next showListening resets it, so stop
+    // paying the full-transcript measurement on every interim update.
     if widthSpring.target < HUDMetrics.maxPillWidth {
-      let needed = neededWidth(forText: clean)
-      if abs(needed - widthSpring.target) > 8.0 {
-        widthSpring.target = needed
-        if reduceMotion {
-          widthSpring.snap()
-          applyFrame()
-        } else {
-          startTick()
-        }
-      }
+      retargetWidth(neededWidth(forText: clean))
+    }
+  }
+
+  // Follows the text width, ignoring changes too small to notice.
+  private func retargetWidth(_ width: CGFloat) {
+    guard abs(width - widthSpring.target) > 8.0 else { return }
+    widthSpring.target = width
+    if reduceMotion {
+      widthSpring.snap()
+      applyFrame()
+    } else {
+      startTick()
     }
   }
 
@@ -1042,16 +1057,7 @@ final class FloatingHUD: NSObject {
     waveformView.reset()
     // A recovery instruction is useless truncated, so the pill sizes itself to the
     // message (capped at maxPillWidth by neededWidth).
-    let needed = neededWidth(forText: shown)
-    if abs(needed - widthSpring.target) > 8.0 {
-      widthSpring.target = needed
-      if reduceMotion {
-        widthSpring.snap()
-        applyFrame()
-      } else {
-        startTick()
-      }
-    }
+    retargetWidth(neededWidth(forText: shown))
     HUDAnnouncer.announce(message)
 
     let workItem = DispatchWorkItem { [weak self] in

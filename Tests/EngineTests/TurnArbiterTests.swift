@@ -133,7 +133,7 @@ final class TurnArbiterTests: XCTestCase {
   }
 
   func testALiveFailureAfterAnEmptyTranscribeHedgeSettlesEmpty() {
-    let (engine, recorder) = makeEngine(restModel: "Gemini-3.5-Transcribe")
+    let (engine, recorder) = makeEngine(restModel: "gemini-3.5-transcribe")
     runTurn(engine, seconds: 2.5)
     drain(engine)
     answerRest(engine, 0, empty)

@@ -15,6 +15,7 @@ public struct HotSettings: Sendable {
   public var restInputPricePer1M: Double
   public var restOutputPricePer1M: Double
   public var experimentTag: String?
+  public var micWarmHoldSeconds: Int
 
   public init(_ config: EngineConfiguration) {
     soundFeedback = config.soundFeedback
@@ -26,5 +27,6 @@ public struct HotSettings: Sendable {
     restInputPricePer1M = config.restInputPricePer1M
     restOutputPricePer1M = config.restOutputPricePer1M
     experimentTag = config.experimentTag
+    micWarmHoldSeconds = config.micWarmHoldSeconds
   }
 }

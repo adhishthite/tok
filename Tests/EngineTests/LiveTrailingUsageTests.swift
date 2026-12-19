@@ -97,6 +97,116 @@ final class LiveTrailingUsageTests: XCTestCase {
     client.shutdown()
   }
 
+  // MARK: Through the engine into history
+
+  /// An engine with one live turn committed and waiting for its transcript. VERBATIM keeps the
+  /// socket, so nothing here depends on the retired socket's grace timer.
+  private func committedEngine(
+    configure: (inout EngineConfiguration) -> Void = { _ in },
+    cleanup: PostProcessingStage.Request? = nil
+  ) -> DictationEngine {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var config = EngineConfiguration()
+    config.geminiApiKey = "fixture-key"
+    config.smartTranscription = false
+    config.restFallbackTimeout = 30
+    config.soundFeedback = false
+    config.duckAudio = false
+    config.learnCorrections = false
+    config.historyDbPath = directory.appendingPathComponent("history.db").path
+    config.postRollMs = 0
+    config.micIdleTimeoutSec = 0
+    config.keepMicrophoneWarm = true
+    config.liveInputPricePer1M = 2
+    config.liveOutputPricePer1M = 10
+    config.restInputPricePer1M = 500
+    config.restOutputPricePer1M = 500
+    configure(&config)
+    let engine = DictationEngine(config: config, delivery: .sink { _ in })
+    engine.restTranscribe = { _, _ in CancellableRequest() }
+    if let cleanup {
+      engine.postProcessingStage = PostProcessingStage(queue: engine.sessionQueue, request: cleanup)
+    }
+    let client = engine.liveClient!
+    client.fixtureOffline()
+    client.connect()
+    client.recoveryReady()
+    client.startNewTurn(token: engine.currentTurnToken)
+    client.fixtureDrainWrites()
+    engine.audioCapture.fixtureSpokenCapture(seconds: 1)
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+    drain(engine)
+    addTeardownBlock {
+      engine.stop()
+      engine.sessionQueue.sync {}
+      try? FileManager.default.removeItem(at: directory)
+    }
+    return engine
+  }
+
+  private func drain(_ engine: DictationEngine) {
+    for _ in 0..<5 {
+      engine.liveClient?.fixtureDrainWrites()
+      engine.sessionQueue.sync {}
+    }
+  }
+
+  private func answerLive(_ engine: DictationEngine) {
+    engine.liveClient?.fixtureMessage([
+      "inputTranscription": ["text": "Words."], "turnComplete": true,
+    ])
+    drain(engine)
+  }
+
+  func testUsageAfterTheRowIsRecordedReplacesItsEstimate() throws {
+    let engine = committedEngine()
+    let history = try XCTUnwrap(engine.history)
+    answerLive(engine)
+    let estimated = try XCTUnwrap(history.fixtureUsage(text: "Words.").first)
+    XCTAssertFalse(estimated.metered)
+    XCTAssertNil(estimated.input)
+    engine.liveClient?.fixtureServerMessage(usage(1_000, 100))
+    let rows = try history.fixtureUsage(text: "Words.")
+    XCTAssertEqual(rows.count, 1)
+    XCTAssertEqual(rows.first?.input, 1_000)
+    XCTAssertEqual(rows.first?.output, 100)
+    XCTAssertEqual(rows.first?.metered, true)
+    // 1,000 input tokens at $2 and 100 output tokens at $10 per million: the live prices.
+    XCTAssertEqual(try XCTUnwrap(rows.first?.transcriptionCost), 0.003, accuracy: 1e-12)
+    XCTAssertEqual(try XCTUnwrap(rows.first?.totalCost), 0.003, accuracy: 1e-12)
+  }
+
+  func testUsageDuringCleanupWaitsForTheRow() throws {
+    var finishCleanup: ((PostProcessingResult) -> Void)?
+    let engine = committedEngine(
+      configure: {
+        $0.postProcessEnabled = true
+        $0.postProcessTimeoutMs = 60_000
+      },
+      cleanup: { _, _, _, _, completion in
+        finishCleanup = completion
+        return CancellableRequest()
+      })
+    answerLive(engine)
+    engine.liveClient?.fixtureServerMessage(usage(1_000, 100))
+    engine.history?.queue.sync { XCTAssertNil(engine.history?.db, "no row exists yet") }
+    let finish = try XCTUnwrap(finishCleanup)
+    finish(
+      PostProcessingResult(
+        text: "Clean words.", metrics: PostProcessingMetrics(status: "completed", costUSD: 0.002)))
+    drain(engine)
+    let rows = try XCTUnwrap(engine.history).fixtureUsage(text: "Clean words.")
+    XCTAssertEqual(rows.count, 1)
+    XCTAssertEqual(rows.first?.input, 1_000)
+    XCTAssertEqual(rows.first?.output, 100)
+    XCTAssertEqual(rows.first?.metered, true)
+    XCTAssertEqual(rows.first?.cleanupCost, 0.002)
+    XCTAssertEqual(try XCTUnwrap(rows.first?.transcriptionCost), 0.003, accuracy: 1e-12)
+    XCTAssertEqual(try XCTUnwrap(rows.first?.totalCost), 0.005, accuracy: 1e-12)
+  }
+
   func testAnAbandonedTurnReportsNothing() {
     let client = readyClient()
     client.startNewTurn()
