@@ -26,7 +26,9 @@ final class DictationStore: DictationEngineDelegate {
   private(set) var diagnostics: [DiagnosticEntry] = []
   private(set) var lastLatency: LatencySnapshot?
   private(set) var completedTurns = 0
-  private(set) var settingsPending = false
+  /// The widest scope any unapplied settings change needs. Nil when nothing waits.
+  private(set) var pendingScope: SettingReloadScope?
+  var settingsPending: Bool { pendingScope != nil }
   private(set) var retentionError: String?
   private(set) var historyError: String?
   /// The last failure text, kept for the menu after `status` returns to ready (audit F03).
@@ -41,6 +43,8 @@ final class DictationStore: DictationEngineDelegate {
   private(set) var hasLoaded = false
   private(set) var isPaused = false
   @ObservationIgnored private var settingsWorkItem: DispatchWorkItem?
+  /// The widest scope in the burst of edits `settingsWorkItem` is waiting out.
+  @ObservationIgnored private var scheduledScope = SettingReloadScope.hot
   /// Setup state is recorded once after launch and again only when completeness flips.
   @ObservationIgnored private var lastSetupComplete: Bool?
   var needsSetup: Bool { !permissions.allGranted || !settings.hasAPIKey }
@@ -181,29 +185,37 @@ final class DictationStore: DictationEngineDelegate {
     configureVocabularyWatcher()
     hud?.update(configuration: settings.configuration)
     engine?.applyHotSettings(from: settings.configuration)
-    // Only a key the engine reads at construction is worth a rebuild. Sounds, overlay,
-    // pricing, stats, and retention are applied above or through hot settings (audit F30).
-    // A pending rebuild from an earlier change stays scheduled.
-    guard Self.requiresEngineRestart(keys) else { return }
+    // Sounds, overlay, pricing, stats, and retention are applied above or through hot
+    // settings (audit F30). Anything wider waits for the edits to settle and for the turn to
+    // end, and is applied once at the widest scope requested since the last time.
+    let scope = Self.reloadScope(for: keys)
+    guard scope > .hot else { return }
+    scheduledScope = max(scheduledScope, scope)
     settingsWorkItem?.cancel()
     let item = DispatchWorkItem { [weak self] in
       guard let self else { return }
-      self.settingsPending = true
+      self.pendingScope = max(self.pendingScope ?? .hot, self.scheduledScope)
+      self.scheduledScope = .hot
       self.applyPendingSettings()
     }
     settingsWorkItem = item
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
   }
-  /// A key outside the catalog, including the `everySetting` sentinel, always rebuilds.
-  private static func requiresEngineRestart(_ keys: Set<String>) -> Bool {
-    keys.contains { key in
-      guard let setting = SettingCatalog.all.first(where: { $0.key == key }) else { return true }
-      return setting.restartsEngine
-    }
+  /// The widest scope among `keys`. A key outside the catalog, including the `everySetting`
+  /// sentinel, always rebuilds.
+  static func reloadScope(for keys: Set<String>) -> SettingReloadScope {
+    keys.map { key in
+      SettingCatalog.all.first { $0.key == key }?.reloadScope ?? .restartEngine
+    }.max() ?? .hot
   }
   private func applyPendingSettings() {
-    guard settingsPending, !active else { return }
-    settingsPending = false
+    guard let scope = pendingScope, !active else { return }
+    pendingScope = nil
+    if scope == .reconnectLive, let engine {
+      // The engine still holds the change back if a turn it has not announced yet is running.
+      engine.applyLiveConfiguration(settings.configuration)
+      return
+    }
     history.configure(path: settings.configuration.historyDbPath)
     engine?.stop()
     engine = nil
@@ -431,6 +443,7 @@ final class DictationStore: DictationEngineDelegate {
       Tok \(BuildIdentity.version), \(os)
       \(lastLatencyLine)
       Permissions: \(permissionsLine)
+      Presses refused while busy: \(engine?.busyPressCount ?? 0)
       \(settingsLines)
 
       """

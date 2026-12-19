@@ -16,12 +16,12 @@ final class SettingsStore {
   private(set) var values: [String: String] = [:]
   private(set) var overrides: [String: String] = [:]
   @ObservationIgnored private(set) var configuration = EngineConfiguration()
-  /// Reports which settings changed, so DictationStore can skip the engine rebuild for
-  /// keys marked `restartsEngine: false` (audit F30). A set containing `everySetting`
+  /// Reports which settings changed, so DictationStore can apply the narrowest
+  /// `SettingReloadScope` that covers them (audit F30). A set containing `everySetting`
   /// means the change is not confined to catalog keys and every consumer must reapply.
   @ObservationIgnored var didChange: ((Set<String>) -> Void)?
-  /// Sentinel key for a change that is wider than the catalog: an API key update, an
-  /// imported configuration file, or a reloaded vocabulary file.
+  /// Sentinel key for a change that is wider than the catalog: an API key update or an
+  /// imported configuration file.
   static let everySetting = "*"
   private static let modelDefaultsMigrationKey = "tok.modelDefaultsMigrationVersion"
   @ObservationIgnored var stageVocabularyImport: ((URL, String) -> Bool)?
@@ -275,6 +275,6 @@ final class SettingsStore {
 
   func reloadVocabulary() {
     rebuild(rereadVocabulary: true)
-    didChange?([Self.everySetting])
+    didChange?(["CUSTOM_VOCABULARY_FILE"])
   }
 }

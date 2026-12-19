@@ -132,6 +132,7 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | Play a release cue | <code>RELEASE_SOUND</code> | <code>false</code> | true, false | An additional short cue when you release the shortcut. |
 | Restore clipboard | <code>RESTORE_CLIPBOARD</code> | <code>true</code> | true, false | Put your previous clipboard back after pasting, unless you copied something new. |
 | Add a trailing space | <code>TRAILING_SPACE</code> | <code>true</code> | true, false | Keep consecutive dictations separated. |
+| Insert directly when supported | <code>AX_INJECTION_ENABLED</code> | <code>false</code> | true, false | Insert text through Accessibility in apps that support it, without using the clipboard. Other apps still get a normal paste. |
 | Typing speed | <code>TYPING_WPM</code> | <code>40</code> | 10 to 200 | Your typing speed. Stats uses it to estimate the time dictation saves. |
 
 ### Transcription

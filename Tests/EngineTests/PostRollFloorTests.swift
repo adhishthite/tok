@@ -5,18 +5,18 @@ import XCTest
 
 @testable import TokEngine
 
-/// Audit F14. The post-roll wait used to notice its exit conditions only every 25 ms, so a
-/// turn whose quiet was already banked at key-up left at about 75 ms against a 60 ms floor.
+/// Audit F14. How long the trailing-capture wait may sleep before something other than new
+/// audio could end it. New audio wakes it on its own, so nothing here polls.
 final class PostRollFloorTests: XCTestCase {
   private let grace = 0.25
   private let floor = 0.06
   private let cap = 2.0
-  private let poll = 0.010
+  private let stale = 0.2
 
   private func delay(_ now: Double, quietStart: Double?) -> Double {
     AudioCaptureEngine.postRollWakeDelay(
       now: now, entryTime: 0, quietStart: quietStart, graceSec: grace, minTrailSec: floor,
-      maxTrailSec: cap, pollSec: poll)
+      maxTrailSec: cap, levelStaleAt: stale)
   }
 
   func testBankedQuietSleepsStraightToTheFloor() {
@@ -35,27 +35,28 @@ final class PostRollFloorTests: XCTestCase {
     XCTAssertEqual(delay(0.5, quietStart: 0.2), 0)
   }
 
-  func testOpenGraceWindowKeepsPolling() {
-    // New speech can still push the grace window out, so it is polled rather than slept
-    // through.
-    XCTAssertEqual(delay(0.1, quietStart: 0.1), poll, accuracy: 1e-9)
-    XCTAssertEqual(delay(0.3, quietStart: 0.2), poll, accuracy: 1e-9)
+  func testAnOpenQuietWindowSleepsToItsEnd() {
+    XCTAssertEqual(delay(0.1, quietStart: 0.1), 0.25, accuracy: 1e-9)
+    XCTAssertEqual(delay(0.3, quietStart: 0.2), 0.15, accuracy: 1e-9)
   }
 
-  func testSpeakingKeepsPolling() {
-    XCTAssertEqual(delay(0.1, quietStart: nil), poll, accuracy: 1e-9)
-    XCTAssertEqual(delay(1.5, quietStart: nil), poll, accuracy: 1e-9)
+  func testSpeechSleepsUntilItsLevelReadingGoesStale() {
+    XCTAssertEqual(delay(0.1, quietStart: nil), 0.1, accuracy: 1e-9)
   }
 
   func testHardCapEndsTheWaitAndIsNeverOvershot() {
     XCTAssertEqual(delay(cap, quietStart: nil), 0)
     XCTAssertEqual(delay(cap + 0.5, quietStart: 0), 0)
-    // Less than one poll left before the cap: sleep only to the cap.
-    XCTAssertEqual(delay(cap - 0.004, quietStart: nil), 0.004, accuracy: 1e-9)
+    // A quiet window, or a level reading, that would outlast the cap: sleep only to the cap.
+    XCTAssertEqual(delay(cap - 0.004, quietStart: cap - 0.01), 0.004, accuracy: 1e-9)
+    XCTAssertEqual(
+      AudioCaptureEngine.postRollWakeDelay(
+        now: cap - 0.004, entryTime: 0, quietStart: nil, graceSec: grace, minTrailSec: floor,
+        maxTrailSec: cap, levelStaleAt: cap + 1), 0.004, accuracy: 1e-9)
     // A floor that sits past the cap cannot extend the wait.
     XCTAssertEqual(
       AudioCaptureEngine.postRollWakeDelay(
         now: 0, entryTime: 0, quietStart: -1, graceSec: grace, minTrailSec: floor,
-        maxTrailSec: 0.03, pollSec: poll), 0.03, accuracy: 1e-9)
+        maxTrailSec: 0.03, levelStaleAt: stale), 0.03, accuracy: 1e-9)
   }
 }
