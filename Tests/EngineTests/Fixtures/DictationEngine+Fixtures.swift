@@ -15,6 +15,17 @@ import XCTest
 @testable import TokEngine
 
 extension DictationEngine {
+  /// The live client's handle for the turn this engine will finish next.
+  var currentTurnToken: UUID { turn.turnToken }
+
+  /// sessionQueue-only. Finishes the capture in place, without the trip through finalizeQueue.
+  func runTurnPipeline(keyUpTime: TimeInterval) {
+    let startTime = ProcessInfo.processInfo.systemUptime
+    turn = turn.finishing("release", releaseUptime: keyUpTime)
+    finishTurn(stopCapture(for: turn), startTime: startTime)
+  }
+}
+extension DictationEngine {
   func fixtureInterruptedTurn() {
     audioCapture.fixtureInterruptedCapture()
     isProcessing = true
@@ -122,7 +133,7 @@ extension DictationEngine {
   func fixtureHedgeStamping(recorder: EngineEventRecorder, hedgeFired: Bool, route: String) {
     let done = DispatchSemaphore(value: 0)
     sessionQueue.async {
-      if hedgeFired { self.turnHedgeFired = true }
+      if hedgeFired { self.evidence.hedgeFired = true }
       self.settle(turnId: 0, route: route, outcome: .empty(audioDuration: 1.0))
       done.signal()
     }

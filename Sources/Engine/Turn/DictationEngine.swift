@@ -30,7 +30,26 @@ public final class DictationEngine {
         delegate: delegate, apiKey: config.geminiApiKey, privacyMode: config.privacyMode)
     }
   }
-  let config: EngineConfiguration
+  // The configuration, live client and history store a live settings change replaces together,
+  // between turns. Read from main, the capture queue and sessionQueue: always copy it out under
+  // the lock, then act on the copy. A turn never looks here; it carries its own TurnContext.
+  private let liveClientLock = NSLock()
+  private var liveRoute: LiveRoute
+  private var currentRoute: LiveRoute {
+    liveClientLock.lock()
+    defer { liveClientLock.unlock() }
+    return liveRoute
+  }
+  var config: EngineConfiguration { currentRoute.configuration }
+  var liveClient: GeminiLiveClient? { currentRoute.client }
+  var history: HistoryStore? { currentRoute.history }
+  /// Builds the client for a configuration, or nil when the live route is off. Replaceable so a
+  /// test can swap clients that never open a connection.
+  var makeLiveClient: (EngineConfiguration) -> GeminiLiveClient? = DictationEngine.liveClient(for:)
+  // Main-thread-only. A live settings change that arrived during a turn, applied when it ends.
+  private var pendingLiveConfiguration: EngineConfiguration?
+  // Main-thread-only: the capture pipeline is running, so a replacement client should connect.
+  var pipelineStarted = false
   // Fixed at init, so every queue reads it without synchronization.
   let delivery: Delivery
   private var isHeadless: Bool {
@@ -48,15 +67,29 @@ public final class DictationEngine {
     return hotSettings
   }
   let audioCapture: AudioCaptureEngine
-  var liveClient: GeminiLiveClient?
   private var hotkeyManager: HotkeyManager?
-  let history: HistoryStore?
+  /// Replaceable so a test can say which app is in front.
+  var frontmostApps = FrontmostAppCache()
   private var correctionWatcher: CorrectionWatcher?
 
-  // Cross-thread "is a turn active" flag - read synchronously from the event-tap thread in
-  // handleKeyDown (must stay fast/non-blocking), written only from sessionQueue-executed code.
+  // Cross-thread "is a turn active" flag: set on main at key-up, cleared on sessionQueue when
+  // the turn ends, read by handleKeyDown on main, which must never wait for sessionQueue.
   var isProcessing: Bool = false
   let processingLock = NSLock()
+  private var isBusy: Bool {
+    processingLock.lock()
+    defer { processingLock.unlock() }
+    return isProcessing
+  }
+  // Guarded by processingLock.
+  private var refusedPresses = 0
+  /// Any thread. Shortcut presses this engine refused because the previous turn was still
+  /// finishing, which is the evidence for or against letting turns overlap.
+  public var busyPressCount: Int {
+    processingLock.lock()
+    defer { processingLock.unlock() }
+    return refusedPresses
+  }
 
   // Main-thread-only: true iff the LAST key-down actually started a capture. A key-down
   // refused by a gate (isProcessing, secure input, offline) still delivers its matching
@@ -65,10 +98,9 @@ public final class DictationEngine {
   private var captureActive: Bool = false
   private var capturePending = false
   private var captureGeneration: UInt64 = 0
-  // captureGeneration snapshotted on main in handleKeyUp and read on sessionQueue when the
-  // turn's feedback is emitted, the same way turnFinishMode is. Reading captureGeneration
-  // itself from sessionQueue would break its main-thread-only rule (audit F33).
-  private var turnFeedbackGeneration: UInt64 = 0
+  // Main-thread-only: the turn being started or held. Each stage of the gesture replaces it,
+  // and key-up hands the finished value to sessionQueue.
+  private var pendingTurn: TurnContext
   // Main-thread-only: true once the missing-microphone-permission refusal has been logged,
   // so holding the shortcut does not repeat the same error line (audit F16).
   private var loggedMicrophoneDenied = false
@@ -90,14 +122,15 @@ public final class DictationEngine {
   // deliberate cancel press (audit F11).
   private var startingNoticeWorkItem: DispatchWorkItem?
   private var lastKeyUpTime: TimeInterval = 0
-  // How the current turn's hold ended (finish_mode in history): written on main in
-  // handleKeyUp before the pipeline is dispatched, read on sessionQueue like the
-  // turnFrontmost* fields.
-  private var turnFinishMode: String?
-  /// The live client's handle for the current turn, which is how usage that arrives after the
-  /// turn settled finds its record. Written on main when a capture begins, before the pipeline
-  /// is dispatched, and read on sessionQueue like turnFinishMode.
-  private(set) var currentTurnToken = UUID()
+
+  // sessionQueue-only: the turn being finished, and what it measured about itself. Both are
+  // assigned whole when a capture is handed over, so nothing carries over between turns.
+  var turn: TurnContext
+  var evidence = TurnEvidence()
+  // sessionQueue-only: the capture is still draining on finalizeQueue, and whether the user
+  // cancelled the turn in the meantime.
+  private var finalizing = false
+  private var cancelledWhileFinalizing = false
 
   // sessionQueue-only: consecutive turns that ended with no speech detected. Three in a row
   // is the signature of a dead input (mic permission revoked, wrong device) - worth a hint.
@@ -120,106 +153,19 @@ public final class DictationEngine {
   // able to drop a real dictation.
   private let wsNoSpeechTrustFrames = 5
 
-  // Frontmost app snapshotted at key-down (main thread); compared again right before paste
-  // so a focus change mid-turn downgrades to clipboard-only instead of pasting into the wrong app.
-  private var turnFrontmostPID: pid_t?
-  private var turnFrontmostName: String?
-  private var turnFrontmostBundleId: String?
-  // Capture device at key-down (main-thread read of the engine's current input), stamped on
-  // the row so a bad transcript can be traced to the display mic vs the built-in one.
-  private var turnInputDevice: String?
-  private var turnInputTransport: String?
-
-  // sessionQueue-only, set once per turn: the clip's silence-gate evidence (from
-  // stopRecording's accumulators) and, for WS turns, which settlement rule fired -
-  // stamped onto this turn's history rows so the A/B knobs can be tuned from real data.
-  private var turnPeakDb: Double?
-  private var turnSpeechFrames: Int?
-  private var turnSettlePath: String?
-  // First-word evidence (audit F13). turnKeyDownTime and turnCaptureStartMs are written on
-  // main (key-down, then beginCapture) and read on sessionQueue like turnFinishMode;
-  // turnFirstInterimMs is sessionQueue-only, read from the live client at settle.
-  private var turnKeyDownTime: TimeInterval = 0
-  private var turnCaptureStartMs: Double?
-  private var turnFirstInterimMs: Double?
-  // sessionQueue-only: the clip length of the turn now in flight, so a cancel can stamp
-  // the audio it already paid for on the history row (audit F11).
-  private var turnAudioSeconds: Double?
-
-  // Connection state, hedge, and round-trip split. Unlike the fields below,
-  // these are not read through recordTurn's central fallback-fill: a reviewer flagged that
-  // pattern as racy for main-thread state (handleKeyDown can reset a turn* var before the
-  // previous turn's row is fully built off-thread), so these are sessionQueue-only and
-  // stamped directly into the TurnRecord at each settle-time construction site, exactly
-  // where turnSettlePath already is. Reset in runTurnPipeline alongside turnSettlePath;
-  // turnHedgeFired/turnHedgeWinner are also touched from executeRestFallback and settle(),
-  // both sessionQueue-only.
-  private var turnReconnectedDuringTurn: Bool?
-  // Not private: the audit F21 hedge-race fixture (Tests/EngineTests/Fixtures) sets this
-  // directly, the same way it already reaches wsCommitInFlight/restTerminal below.
-  var turnHedgeFired = false
-  private var turnHedgeWinner: String?
-  private var turnCommitToLastSendMs: Double?
-  private var turnCommitToFirstMsgMs: Double?
-  private var turnCommitToFinalMs: Double?
-  private var turnCommitToTurnCompleteMs: Double?
-
-  // Self-describing rows and key-down readiness. Same cross-thread discipline as
-  // the first-word evidence above - written on main, read on sessionQueue via recordTurn's
-  // central fallback-fill, except turnOnsetDb (sessionQueue-only, like turnPeakDb) and
-  // lastCaptureEndUptime (written on sessionQueue right after stopRecording, read on main at
-  // the next key-down; captureTimingLock is the same snapshot-then-release idiom
-  // processingLock already uses for isProcessing across this exact thread boundary).
-  private var turnKeyDownEpoch: Double?
-  private var turnKeyUpEpoch: Double?
-  private var turnMicStateAtKeydown: String?
-  private var turnStartingNoticeShown: Bool = false
-  private var turnPrerollMsUsed: Double?
-  private var turnMsSincePrevCapture: Double?
-  private var turnOnsetDb: Double?
-  // The Live socket's readiness and session age at this same key-down instant,
-  // read through GeminiLiveClient's lock-guarded accessor. Same cross-thread discipline
-  // (and the same accepted race window) as turnMicStateAtKeydown above.
-  private var turnSocketStateAtKeydown: String?
-  private var turnSocketAgeMs: Double?
+  // Written on sessionQueue when a capture ends, read on main at the next key-down.
   private let captureTimingLock = NSLock()
   private var lastCaptureEndUptime: TimeInterval?
 
-  // sessionQueue-only. Snapshots the instant a capture finished (any outcome) and this
-  // turn's onset_db, right after stopRecording returns. Call once per stopRecording call.
-  private func noteCaptureFinished() {
+  // sessionQueue-only. Notes that a capture finished, whatever its outcome, and what it
+  // measured. Call once per stopRecording call, before anything can build this turn's row.
+  private func noteCaptureFinished(_ capture: CapturedAudio) {
     captureTimingLock.lock()
     lastCaptureEndUptime = ProcessInfo.processInfo.systemUptime
     captureTimingLock.unlock()
-    turnOnsetDb = audioCapture.onsetDbInTurn
-  }
-
-  // Capture finalization diagnostics. sessionQueue-only, like turnPeakDb/turnOnsetDb:
-  // stopRecording now returns a CaptureFinalizeStats alongside its tuple, and both call sites
-  // (discardCapture's cancel path and runTurnPipeline) stamp it here right after the call
-  // returns, before either can produce a TurnRecord. Reset again at key-down (handleKeyDown)
-  // as a second line of defense, matching the fix already shipped for turnKeyUpEpoch's
-  // reset above: a turn that reaches neither stopRecording call between two key-downs
-  // must not have the previous turn's finalize stats show up on its row.
-  private var turnFinalizeExit: String?
-  private var turnFinalizeDrainMs: Double?
-  private var turnTrailWaitMs: Double?
-  private var turnBankedQuietMs: Double?
-  private var turnQuietResets: Int?
-  private var turnTrailPeakDb: Double?
-  private var turnNoiseFloorDb: Double?
-  private var turnQuietThresholdDb: Double?
-
-  // sessionQueue-only. Call once per stopRecording call, right after it returns.
-  private func stampFinalizeStats(_ finalize: CaptureFinalizeStats) {
-    turnFinalizeExit = finalize.exit
-    turnFinalizeDrainMs = finalize.drainMs
-    turnTrailWaitMs = finalize.trailWaitMs
-    turnBankedQuietMs = finalize.bankedQuietMs
-    turnQuietResets = finalize.quietResets
-    turnTrailPeakDb = finalize.trailPeakDb
-    turnNoiseFloorDb = finalize.noiseFloorDb
-    turnQuietThresholdDb = finalize.quietThresholdDb
+    evidence = TurnEvidence()
+    evidence.onsetDb = audioCapture.onsetDbInTurn
+    evidence.finalize = capture.finalize
   }
 
   // Serial queue that owns all turn lifecycle state below. Both the WS commit completion and
@@ -229,6 +175,11 @@ public final class DictationEngine {
   // this serial queue makes turn settlement a single-writer state machine.
   let sessionQueue = DispatchQueue(
     label: "com.adhishthite.tok.session", qos: .userInteractive)
+  // Runs the trailing capture, which can wait up to POST_ROLL_MAX_MS for the speaker to stop.
+  // Holding sessionQueue for that long would leave a cancel, a timer or a route callback
+  // waiting behind it.
+  private let finalizeQueue = DispatchQueue(
+    label: "com.adhishthite.tok.finalize", qos: .userInteractive)
   private var currentTurnId: UInt64 = 0
   var turnSettled: Bool = false
   private var pendingFallbackTimer: DispatchWorkItem?
@@ -264,8 +215,9 @@ public final class DictationEngine {
   /// sessionQueue-only. The REST call itself, replaceable so a test can answer for the service.
   lazy var restTranscribe:
     (_ audio: (data: Data, mimeType: String), _ completion: @escaping (RestResult) -> Void) ->
-      CancellableRequest = { [config] audio, completion in
-        GeminiRestClient.transcribe(
+      CancellableRequest = { [unowned self] audio, completion in
+        let config = turn.configuration
+        return GeminiRestClient.transcribe(
           audio: audio, apiKey: config.geminiApiKey, model: config.geminiModel,
           languageCodes: config.languageCodes, customVocabulary: config.recognitionVocabulary,
           smartTranscription: config.smartTranscription, completion: completion)
@@ -273,9 +225,6 @@ public final class DictationEngine {
   var playReleaseSound: (_ volumeScale: Float) -> Void = {
     SoundManager.playReleaseSound(volumeScale: $0)
   }
-  private var turnEventQueueMs: Double = 0
-  private var turnReleaseTime: TimeInterval = 0
-  private var turnCaptureFinalizeMs: Double = 0
 
   // Main-thread-only: pending mic release for MIC_IDLE_TIMEOUT, or for MIC_WARM_HOLD_SECONDS
   // when the mic opens on demand. Cancelled on every key-down. The idle timeout is re-armed
@@ -294,14 +243,13 @@ public final class DictationEngine {
   /// Main-thread-only. Schedules the mic to be released after the configured idle window so
   /// the macOS mic indicator turns off between dictation sessions; 0 disables the timeout.
   private func scheduleMicIdleRelease() {
-    guard !captureActive, !capturePending else { return }
-    processingLock.lock()
-    let busy = isProcessing
-    processingLock.unlock()
-    guard !busy else { return }
-    // Every turn ends here on main - the spot to apply a lid flip that arrived mid-turn.
+    updateShortcutTurnState()
+    guard !captureActive, !capturePending, !isBusy else { return }
+    // Every turn ends here on main - the spot to apply a lid flip or a live settings change
+    // that arrived mid-turn.
     TextInjector.discardPreparedClipboard()
     audioCapture.applyPendingReselect()
+    applyPendingLiveConfiguration()
     if !config.keepMicrophoneWarm {
       // A warm hold armed by this turn's speech outlives the turn and releases the mic itself.
       if micIdleWorkItem == nil { audioCapture.suspendEngine() }
@@ -349,34 +297,69 @@ public final class DictationEngine {
   }
 
   public init(config: EngineConfiguration, delivery: Delivery = .paste) {
-    self.config = config
     self.delivery = delivery
     self.hotSettings = HotSettings(config)
     self.audioCapture = AudioCaptureEngine(
       preRollMs: config.preRollMs, chunkMs: config.chunkMs, silenceFlushMs: config.silenceFlushMs,
       inputDevice: config.inputDevice)
-    if config.enableLiveWebSocket && !config.geminiApiKey.isEmpty {
-      self.liveClient = GeminiLiveClient(
-        apiKey: config.geminiApiKey,
-        model: config.geminiLiveModel,
-        smartTranscription: config.smartTranscription,
-        languageCodes: config.languageCodes,
-        customVocabulary: config.recognitionVocabulary,
-        vadMode: config.vadMode,
-        vadSilenceMs: config.vadSilenceMs,
-        endpointAligned: config.wsEndpointAligned
+    let route = LiveRoute(
+      configuration: config, client: Self.liveClient(for: config),
+      history: config.historyEnabled ? HistoryStore(config: config) : nil)
+    self.liveRoute = route
+    self.turn = Self.idleTurn(route)
+    self.pendingTurn = self.turn
+    if let history = route.history { wire(history) }
+    if let client = route.client { wireUsage(client, history: route.history) }
+    if config.learnCorrections, !config.historyEnabled {
+      // Without history there is nowhere to store a correction, so the watcher would
+      // read the destination window over Accessibility for nothing (audit F33).
+      Log.warn(
+        "LEARN",
+        "Learn from typed corrections is on, but Save dictation history is off, so corrections are not saved. Turn on Save dictation history in Settings to keep them."
       )
     }
-    self.history = config.historyEnabled ? HistoryStore(config: config) : nil
+    self.correctionWatcher = Self.correctionWatcher(for: route)
+  }
+
+  static func liveClient(for config: EngineConfiguration) -> GeminiLiveClient? {
+    guard config.enableLiveWebSocket, !config.geminiApiKey.isEmpty else { return nil }
+    return GeminiLiveClient(
+      apiKey: config.geminiApiKey,
+      model: config.geminiLiveModel,
+      smartTranscription: config.smartTranscription,
+      languageCodes: config.languageCodes,
+      customVocabulary: config.recognitionVocabulary,
+      vadMode: config.vadMode,
+      vadSilenceMs: config.vadSilenceMs,
+      endpointAligned: config.wsEndpointAligned)
+  }
+
+  private static func correctionWatcher(for route: LiveRoute) -> CorrectionWatcher? {
+    guard route.configuration.learnCorrections, let history = route.history else { return nil }
+    return CorrectionWatcher(config: route.configuration, history: history)
+  }
+
+  /// The placeholder between turns: aimed at nothing, on the current route.
+  private static func idleTurn(_ route: LiveRoute) -> TurnContext {
+    TurnContext(
+      turnID: 0, target: nil, configuration: route.configuration,
+      settings: HotSettings(route.configuration), liveClient: route.client, keyDownUptime: 0)
+  }
+
+  private func wire(_ history: HistoryStore) {
     // A failed history write is otherwise only a log line; Settings shows this (audit F29).
     // onError arrives on the history queue, so the hop to main is this wiring's job.
-    history?.onError = { [weak self] message in
+    history.onError = { [weak self] message in
       DispatchQueue.main.async { self?.delegate?.engineDidEmit(.historyError(message)) }
     }
-    // Usage the service reports after the turn settled. The store applies it only to a row the
-    // live route settled, so the live prices are the right ones. Both counts are needed for a
-    // price; without them the row keeps the estimate it was recorded with.
-    liveClient?.onTrailingUsageUpdate = { [weak self] token, inputTokens, outputTokens in
+  }
+
+  /// Usage the service reports after the turn settled. The store applies it only to a row the
+  /// live route settled, so the live prices are the right ones. Both counts are needed for a
+  /// price; without them the row keeps the estimate it was recorded with. The client is paired
+  /// with the store that holds its rows, which a later settings change may replace.
+  private func wireUsage(_ client: GeminiLiveClient, history: HistoryStore?) {
+    client.onTrailingUsageUpdate = { [weak self, weak history] token, inputTokens, outputTokens in
       guard let self else { return }
       var cost: Double?
       if let inputTokens, let outputTokens {
@@ -384,27 +367,93 @@ public final class DictationEngine {
           inputTokens: inputTokens, outputTokens: outputTokens, isLiveRoute: true,
           prices: self.hot)
       }
-      self.history?.updateTurnUsage(
+      history?.updateTurnUsage(
         token: token,
         usage: TurnUsage(
           inputTokens: inputTokens, outputTokens: outputTokens, transcriptionCostUSD: cost))
     }
-    if config.learnCorrections {
-      if config.historyEnabled {
-        self.correctionWatcher = CorrectionWatcher(config: config, history: self.history)
-      } else {
-        // Without history there is nowhere to store a correction, so the watcher would
-        // read the destination window over Accessibility for nothing (audit F33).
-        Log.warn(
-          "LEARN",
-          "Learn from typed corrections is on, but Save dictation history is off, so corrections are not saved. Turn on Save dictation history in Settings to keep them."
-        )
+  }
+
+  /// Streaming text, rejections and connection telemetry for a client that is about to connect.
+  private func wireEvents(_ client: GeminiLiveClient) {
+    let textDelivery = MainQueueDelivery<String> { [weak self] text in
+      self?.feedback.updateLiveText(text)
+    }
+    client.onLiveTextUpdate = { text in textDelivery.submit(text) }
+    // A key the service keeps refusing stops the live route; say so once instead of
+    // leaving every turn to the backup route in silence.
+    client.onAuthRejected = { [weak self] in
+      DispatchQueue.main.async {
+        self?.feedback.showError(message: "API key rejected. Check the key in Settings.")
       }
+    }
+    client.onSetupRejected = { [weak self] in
+      DispatchQueue.main.async {
+        self?.feedback.showError(
+          message: "Live setup rejected. Check the live model and vocabulary in Settings.")
+      }
+    }
+    // Connection lifecycle telemetry: async on the history queue, never shown in
+    // UI. May fire from main, sendQueue, or settleQueue; recordConnectionEvent only ever
+    // does queue.async, so this never blocks whichever thread the event happened on.
+    client.onConnectionEvent = { [weak self] kind, turnOpen, socketAgeS in
+      self?.history?.recordConnectionEvent(kind: kind, turnOpen: turnOpen, socketAgeS: socketAgeS)
     }
   }
 
-  public func start() {
-    SoundManager.prepare()
+  /// Main thread. Applies settings the live session and the streaming frames read, without
+  /// touching the microphone, the shortcut or the overlay. A turn in progress finishes on the
+  /// client and the settings it started with, and the change follows it.
+  public func applyLiveConfiguration(_ configuration: EngineConfiguration) {
+    guard !isStopping else { return }
+    pendingLiveConfiguration = configuration
+    applyPendingLiveConfiguration()
+  }
+
+  /// Main thread.
+  private func applyPendingLiveConfiguration() {
+    guard let configuration = pendingLiveConfiguration, !isStopping, !capturePending,
+      !captureActive, !isBusy
+    else { return }
+    pendingLiveConfiguration = nil
+    let previous = currentRoute
+    let client = makeLiveClient(configuration)
+    // The store stamps the streaming settings on every row, so a change to one needs a new store.
+    let old = previous.configuration
+    let keepsHistory =
+      old.chunkMs == configuration.chunkMs && old.silenceFlushMs == configuration.silenceFlushMs
+      && old.wsEndpointAligned == configuration.wsEndpointAligned
+    let history =
+      keepsHistory || previous.history == nil
+      ? previous.history : HistoryStore(config: configuration)
+    if !keepsHistory, let history { wire(history) }
+    if let client {
+      wireUsage(client, history: history)
+      if pipelineStarted { wireEvents(client) }
+    }
+    let next = LiveRoute(configuration: configuration, client: client, history: history)
+    liveClientLock.lock()
+    liveRoute = next
+    liveClientLock.unlock()
+
+    pendingTurn = Self.idleTurn(next)
+    audioCapture.applyStreaming(
+      chunkMs: configuration.chunkMs, silenceFlushMs: configuration.silenceFlushMs)
+    correctionWatcher?.cancelPending()
+    correctionWatcher = Self.correctionWatcher(for: next)
+    logVocabularySize(configuration)
+    if pipelineStarted { client?.connect() }
+    Log.info("SETTINGS", "Live settings applied without restarting the engine.")
+    // Behind everything the previous turn queued and ahead of everything the next one will.
+    // Closing a store waits for its queue, so it must not happen on main.
+    sessionQueue.async { [self] in
+      turn = Self.idleTurn(next)
+      previous.client?.shutdown()
+      if !keepsHistory { previous.history?.close() }
+    }
+  }
+
+  private func logVocabularySize(_ config: EngineConfiguration) {
     if config.customVocabularyDropped > 0 {
       Log.warn(
         "VOCAB",
@@ -416,6 +465,11 @@ public final class DictationEngine {
         "\(config.recognitionVocabulary.count) vocabulary terms sent. Recognition works best near \(EngineConfiguration.vocabularyRecommended) terms."
       )
     }
+  }
+
+  public func start() {
+    SoundManager.prepare()
+    logVocabularySize(config)
     // Connectivity truth for the key-down offline gate.
     NetworkMonitor.shared.start()
 
@@ -440,12 +494,10 @@ public final class DictationEngine {
       self?.handleKeyDown()
     }
 
-    hotkey.onKeyUp = { [weak self, weak hotkey] in
-      self?.handleKeyUp(eventTime: hotkey?.lastEventUptime)
+    hotkey.onKeyUp = { [weak self] eventTime in
+      self?.handleKeyUp(eventTime: eventTime)
     }
 
-    // The tap's run loop source is added on the main run loop, so these arrive on main
-    // like onKeyDown and onKeyUp do.
     hotkey.onChord = { [weak self] in
       self?.handleChord()
     }
@@ -502,6 +554,7 @@ public final class DictationEngine {
   /// Main thread. Capture, Live socket, REST pre-warm, and sleep/wake wiring shared by
   /// `start()` and `startHeadless()`.
   private func startPipeline() {
+    pipelineStarted = true
     // 3. Initialize Audio Capture Engine
     audioCapture.onCaptureInterrupted = { [weak self] _ in
       guard let self = self, self.captureActive else { return }
@@ -532,31 +585,9 @@ public final class DictationEngine {
     audioCapture.onAudioLevel = { db in levelDelivery.submit(db) }
 
     // 4. Pre-warm Gemini Live WebSocket & wire streaming text to HUD
-    if config.enableLiveWebSocket {
-      let textDelivery = MainQueueDelivery<String> { [weak self] text in
-        self?.feedback.updateLiveText(text)
-      }
-      liveClient?.onLiveTextUpdate = { text in textDelivery.submit(text) }
-      // A key the service keeps refusing stops the live route; say so once instead of
-      // leaving every turn to the backup route in silence.
-      liveClient?.onAuthRejected = { [weak self] in
-        DispatchQueue.main.async {
-          self?.feedback.showError(message: "API key rejected. Check the key in Settings.")
-        }
-      }
-      liveClient?.onSetupRejected = { [weak self] in
-        DispatchQueue.main.async {
-          self?.feedback.showError(
-            message: "Live setup rejected. Check the live model and vocabulary in Settings.")
-        }
-      }
-      // Connection lifecycle telemetry: async on the history queue, never shown in
-      // UI. May fire from main, sendQueue, or settleQueue; recordConnectionEvent only ever
-      // does queue.async, so this never blocks whichever thread the event happened on.
-      liveClient?.onConnectionEvent = { [weak self] kind, turnOpen, socketAgeS in
-        self?.history?.recordConnectionEvent(kind: kind, turnOpen: turnOpen, socketAgeS: socketAgeS)
-      }
-      liveClient?.connect(reason: "startup")
+    if let liveClient {
+      wireEvents(liveClient)
+      liveClient.connect(reason: "startup")
     }
 
     // Pre-warm the REST fallback route's connection (DNS + TCP + TLS handshake) so that if
@@ -617,8 +648,8 @@ public final class DictationEngine {
   }
 
   /// Replaces the hot-applied settings from a fresh configuration. Main thread. Keys whose
-  /// consumers read `hot` (or the HUD, which the store updates itself) are marked
-  /// `restartsEngine: false` in SettingCatalog; every other key still rebuilds the engine.
+  /// consumers read `hot` (or the HUD, which the store updates itself) have the `.hot` scope
+  /// in SettingCatalog.
   public func applyHotSettings(from configuration: EngineConfiguration) {
     hotLock.lock()
     hotSettings = HotSettings(configuration)
@@ -633,34 +664,36 @@ public final class DictationEngine {
   }
 
   private func recordTurn(_ record: TurnRecord) {
-    // Every row gets the turn's first-word evidence, whatever path built it.
+    // Every row gets the turn's evidence, whatever path built it.
     var stamped = record
-    if stamped.captureStartMs == nil { stamped.captureStartMs = turnCaptureStartMs }
-    if stamped.firstInterimMs == nil { stamped.firstInterimMs = turnFirstInterimMs }
+    if stamped.captureStartMs == nil { stamped.captureStartMs = turn.captureStartMs }
+    if stamped.firstInterimMs == nil { stamped.firstInterimMs = evidence.firstInterimMs }
     // Key timing, capture settings, and key-down readiness, filled the same way.
-    if stamped.keyDownEpoch == nil { stamped.keyDownEpoch = turnKeyDownEpoch }
-    if stamped.keyUpEpoch == nil { stamped.keyUpEpoch = turnKeyUpEpoch }
-    if stamped.experimentTag == nil { stamped.experimentTag = hot.experimentTag }
-    if stamped.micStateAtKeydown == nil { stamped.micStateAtKeydown = turnMicStateAtKeydown }
-    if stamped.msSincePrevCapture == nil { stamped.msSincePrevCapture = turnMsSincePrevCapture }
-    if stamped.prerollMsUsed == nil { stamped.prerollMsUsed = turnPrerollMsUsed }
-    if stamped.startingNoticeShown == nil { stamped.startingNoticeShown = turnStartingNoticeShown }
-    if stamped.onsetDb == nil { stamped.onsetDb = turnOnsetDb }
+    if stamped.keyDownEpoch == nil { stamped.keyDownEpoch = turn.keyDownEpoch }
+    if stamped.keyUpEpoch == nil { stamped.keyUpEpoch = turn.keyUpEpoch }
+    if stamped.experimentTag == nil { stamped.experimentTag = turn.settings.experimentTag }
+    if stamped.micStateAtKeydown == nil { stamped.micStateAtKeydown = turn.micStateAtKeydown }
+    if stamped.msSincePrevCapture == nil { stamped.msSincePrevCapture = turn.msSincePrevCapture }
+    if stamped.prerollMsUsed == nil { stamped.prerollMsUsed = turn.prerollMsUsed }
+    if stamped.startingNoticeShown == nil { stamped.startingNoticeShown = turn.startingNoticeShown }
+    if stamped.onsetDb == nil { stamped.onsetDb = evidence.onsetDb }
     // How the capture finished, filled the same way.
-    if stamped.finalizeExit == nil { stamped.finalizeExit = turnFinalizeExit }
-    if stamped.finalizeDrainMs == nil { stamped.finalizeDrainMs = turnFinalizeDrainMs }
-    if stamped.trailWaitMs == nil { stamped.trailWaitMs = turnTrailWaitMs }
-    if stamped.bankedQuietMs == nil { stamped.bankedQuietMs = turnBankedQuietMs }
-    if stamped.quietResets == nil { stamped.quietResets = turnQuietResets }
-    if stamped.trailPeakDb == nil { stamped.trailPeakDb = turnTrailPeakDb }
-    if stamped.noiseFloorDb == nil { stamped.noiseFloorDb = turnNoiseFloorDb }
-    if stamped.quietThresholdDb == nil { stamped.quietThresholdDb = turnQuietThresholdDb }
+    if let finalize = evidence.finalize {
+      if stamped.finalizeExit == nil { stamped.finalizeExit = finalize.exit }
+      if stamped.finalizeDrainMs == nil { stamped.finalizeDrainMs = finalize.drainMs }
+      if stamped.trailWaitMs == nil { stamped.trailWaitMs = finalize.trailWaitMs }
+      if stamped.bankedQuietMs == nil { stamped.bankedQuietMs = finalize.bankedQuietMs }
+      if stamped.quietResets == nil { stamped.quietResets = finalize.quietResets }
+      if stamped.trailPeakDb == nil { stamped.trailPeakDb = finalize.trailPeakDb }
+      if stamped.noiseFloorDb == nil { stamped.noiseFloorDb = finalize.noiseFloorDb }
+      if stamped.quietThresholdDb == nil { stamped.quietThresholdDb = finalize.quietThresholdDb }
+    }
     // Connection readiness at key-down, filled the same way.
     if stamped.socketStateAtKeydown == nil {
-      stamped.socketStateAtKeydown = turnSocketStateAtKeydown
+      stamped.socketStateAtKeydown = turn.socketStateAtKeydown
     }
-    if stamped.socketAgeMs == nil { stamped.socketAgeMs = turnSocketAgeMs }
-    history?.record(stamped, token: currentTurnToken)
+    if stamped.socketAgeMs == nil { stamped.socketAgeMs = turn.socketAgeMs }
+    history?.record(stamped, token: turn.turnToken)
     delegate?.engineDidEmit(.turnSettled(stamped))
   }
 
@@ -668,6 +701,7 @@ public final class DictationEngine {
     processingLock.lock()
     stopping = true
     processingLock.unlock()
+    pendingLiveConfiguration = nil
     capturePending = false
     captureGeneration &+= 1
     captureActive = false
@@ -707,10 +741,16 @@ public final class DictationEngine {
     return config.holdToLockSec
   }
 
+  /// Main thread. Tells the shortcut listener whether Escape has a turn to cancel.
+  private func updateShortcutTurnState() {
+    hotkeyManager?.setTurnActive(capturePending || captureActive || turnLocked || isBusy)
+  }
+
   private func handleKeyDown() {
     guard !isStopping else { return }
     defer {
       if !captureActive && !capturePending { hotkeyManager?.resetToggle() }
+      updateShortcutTurnState()
     }
     // A press while locked is the finish gesture, standing in for the release that was
     // ignored. The physical key-up that follows finds captureActive false and is dropped.
@@ -723,12 +763,20 @@ public final class DictationEngine {
     processingLock.lock()
     // Protect re-entrancy / double-tap race
     let busy = isProcessing
+    if busy { refusedPresses += 1 }
+    let refused = refusedPresses
     processingLock.unlock()
     if busy {
       // A press inside the bounce window is the tail of the gesture that just ended: the
       // post-roll drain is still running and the turn deserves to finish. A later press is
       // the user asking to stop a turn that is waiting on the network (audit F11).
-      if ProcessInfo.processInfo.systemUptime - lastKeyUpTime < Self.cancelPressGraceSec {
+      let sinceKeyUp = ProcessInfo.processInfo.systemUptime - lastKeyUpTime
+      let isBounce = sinceKeyUp < Self.cancelPressGraceSec
+      Log.info(
+        "HOTKEY",
+        "busy_press count=\(refused) action=\(isBounce ? "wait" : "cancel") since_key_up_ms=\(Int(sinceKeyUp * 1000))"
+      )
+      if isBounce {
         feedback.showBusy()
       } else {
         handleCancel(source: "press")
@@ -783,36 +831,10 @@ public final class DictationEngine {
       return
     }
 
-    // Frontmost app at key-down, compared again right before paste in handleTranscribedText.
-    let front = NSWorkspace.shared.frontmostApplication
-    turnFrontmostPID = front?.processIdentifier
-    turnFrontmostName = front?.localizedName
-    turnFrontmostBundleId = front?.bundleIdentifier
-    turnInputDevice = audioCapture.currentInput?.name
-    turnInputTransport = audioCapture.currentInput?.transport
-    turnKeyDownTime = ProcessInfo.processInfo.systemUptime
-    turnKeyDownEpoch = Date().timeIntervalSince1970
-    turnCaptureStartMs = nil
-    // A turn cancelled by chord or Escape while capturing (discardCapture) never reaches
-    // handleKeyUp, so without this reset it would inherit the previous turn's key_up_epoch.
-    turnKeyUpEpoch = nil
-    turnStartingNoticeShown = false
-    // Same reasoning as turnKeyUpEpoch above. Neither stopRecording call site is
-    // guaranteed to run before the next key-down decides to bail out early (offline gate,
-    // capturePending never reaching audio); without this reset such a turn's row (if any)
-    // would otherwise read a previous turn's finalize stats.
-    turnFinalizeExit = nil
-    turnFinalizeDrainMs = nil
-    turnTrailWaitMs = nil
-    turnBankedQuietMs = nil
-    turnQuietResets = nil
-    turnTrailPeakDb = nil
-    turnNoiseFloorDb = nil
-    turnQuietThresholdDb = nil
+    let keyDownUptime = ProcessInfo.processInfo.systemUptime
     captureTimingLock.lock()
     let previousCaptureEnd = lastCaptureEndUptime
     captureTimingLock.unlock()
-    turnMsSincePrevCapture = previousCaptureEnd.map { (turnKeyDownTime - $0) * 1000 }
 
     micIdleWorkItem?.cancel()
     micIdleWorkItem = nil
@@ -823,15 +845,19 @@ public final class DictationEngine {
     // "warm" when the mic was already running when this key-down was decided -
     // the same instant that decides whether the "Getting ready" pill is even scheduled.
     let micWasWarm = audioCapture.isEngineRunning
-    turnMicStateAtKeydown = micWasWarm ? "warm" : "cold"
-    // Connection readiness at the same key-down instant, through a brief lock scope
-    // on the live client (never sessionQueue.sync from main).
-    let socketSnapshot = liveClient?.socketStateAtKeydown
-    turnSocketStateAtKeydown = socketSnapshot?.state ?? "closed"
-    turnSocketAgeMs = socketSnapshot?.ageMs
+    // The app in front now is where the text is meant to go; it is compared again right
+    // before the paste.
+    pendingTurn = TurnContext(
+      turnID: generation,
+      target: NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
+      configuration: config, settings: hot, liveClient: liveClient, keyDownUptime: keyDownUptime,
+      keyDownEpoch: Date().timeIntervalSince1970,
+      micStateAtKeydown: micWasWarm ? "warm" : "cold",
+      msSincePrevCapture: previousCaptureEnd.map { (keyDownUptime - $0) * 1000 },
+      input: audioCapture.currentInput)
     // A parked client reconnects alongside the microphone start, so the handshake is paid for
     // while the user starts to speak.
-    liveClient?.wakeIfParked()
+    pendingTurn.liveClient?.wakeIfParked()
     if !micWasWarm { scheduleStartingNotice(generation: generation) }
     audioCapture.ensureReady { [weak self] ready in
       guard let self = self, self.capturePending, self.captureGeneration == generation else {
@@ -872,7 +898,7 @@ public final class DictationEngine {
         self.capturePending || self.captureActive
       else { return }
       self.startingNoticeWorkItem = nil
-      self.turnStartingNoticeShown = true
+      self.pendingTurn = self.pendingTurn.showingStartingNotice()
       self.feedback.showStarting()
     }
     startingNoticeWorkItem = item
@@ -938,10 +964,10 @@ public final class DictationEngine {
     let busy = isProcessing
     processingLock.unlock()
     guard busy else { return }
-    // The arbiter work belongs to sessionQueue, which is serial: a cancel queued behind a
-    // post-roll drain or an abandoned capture runs after it, and the busy re-check inside
-    // cancelTurn is what stops it acting on a turn that ended in the meantime. The pill is
-    // shown from there too, because a late cancel may keep the transcript instead.
+    // The arbiter work belongs to sessionQueue, which is serial: a cancel queued behind an
+    // abandoned capture runs after it, and the busy re-check inside cancelTurn is what stops
+    // it acting on a turn that ended in the meantime. The pill is shown from there too,
+    // because a late cancel may keep the transcript instead.
     Log.info("TURN", "Cancel requested while finishing (\(source)).")
     sessionQueue.async { [weak self] in self?.cancelTurn(source: source) }
   }
@@ -957,7 +983,7 @@ public final class DictationEngine {
     // The gesture ended here, so a press right behind it is a bounce, not a cancel.
     lastKeyUpTime = ProcessInfo.processInfo.systemUptime
     turnLocked = false
-    turnFinishMode = "cancel"
+    let context = pendingTurn.finishing("cancel")
     lockWorkItem?.cancel()
     lockWorkItem = nil
     lockLimitWorkItem?.cancel()
@@ -978,17 +1004,14 @@ public final class DictationEngine {
       guard let self = self else { return }
       // Zero grace and zero trail: there is nothing in this clip worth waiting for. The
       // buffers still have to be drained, or the next turn would inherit them.
-      let (_, duration, _, _, _, _, _, finalize) = self.audioCapture.stopRecording(
+      let capture = self.audioCapture.stopRecording(
         gracePeriodMs: 0, minTrailMs: 0, maxTrailMs: 0,
-        silenceThresholdDb: self.config.trailSilenceDb)
-      self.noteCaptureFinished()
-      self.stampFinalizeStats(finalize)
-      self.liveClient?.abandonTurn()
+        silenceThresholdDb: context.configuration.trailSilenceDb)
+      self.turn = context
+      self.noteCaptureFinished(capture)
+      context.liveClient?.abandonTurn()
       DispatchQueue.main.async { [weak self] in self?.releaseOnDemandMicrophone() }
-      // No pipeline ran for this turn, so the previous turn's first-interim value is still
-      // in the field; a cancelled capture has none.
-      self.turnFirstInterimMs = nil
-      if record { self.recordCancelledTurn(audioSeconds: duration) }
+      if record { self.recordCancelledTurn(audioSeconds: capture.duration) }
       self.releaseTurnAudio()
       self.processingLock.lock()
       self.isProcessing = false
@@ -1022,6 +1045,16 @@ public final class DictationEngine {
       }
       return
     }
+    // The capture is still draining on finalizeQueue and owns the recording, so the turn stays
+    // busy until it hands back; finishTurn writes the row. The user sees the cancel now.
+    if finalizing {
+      guard !cancelledWhileFinalizing else { return }
+      cancelledWhileFinalizing = true
+      audioCapture.cancelTrailingCapture()
+      turn.liveClient?.abandonTurn()
+      DispatchQueue.main.async { [weak self] in self?.feedback.showCancelled() }
+      return
+    }
     currentTurnId &+= 1
     turnSettled = true
     pendingRestRequest?.cancel()
@@ -1036,8 +1069,8 @@ public final class DictationEngine {
     wsCommitInFlight = false
     wsTerminal = true
     restTerminal = true
-    liveClient?.abandonTurn()
-    recordCancelledTurn(audioSeconds: turnAudioSeconds)
+    turn.liveClient?.abandonTurn()
+    recordCancelledTurn(audioSeconds: evidence.audioSeconds)
     releaseTurnAudio()
     processingLock.lock()
     isProcessing = false
@@ -1061,6 +1094,7 @@ public final class DictationEngine {
   /// The history row for a cancelled turn: no text and no delivery, so the stats query
   /// (which counts outcome='success') and the menu's last-delivery label ignore it.
   private func recordCancelledTurn(audioSeconds: Double?) {
+    let config = turn.configuration
     recordTurn(
       TurnRecord(
         outcome: "cancelled",
@@ -1086,10 +1120,10 @@ public final class DictationEngine {
         smartMode: config.smartTranscription,
         vadMode: config.vadMode,
         error: nil,
-        appBundleId: turnFrontmostBundleId,
-        appName: turnFrontmostName,
-        inputDevice: turnInputDevice,
-        inputTransport: turnInputTransport,
+        appBundleId: turn.target?.bundleIdentifier,
+        appName: turn.target?.name,
+        inputDevice: turn.inputDevice,
+        inputTransport: turn.inputTransport,
         finishMode: "cancel"
       ))
   }
@@ -1103,29 +1137,30 @@ public final class DictationEngine {
     }
     // A startup wait must not silently change the intended destination. A sink has none.
     guard
-      isHeadless || NSWorkspace.shared.frontmostApplication?.processIdentifier == turnFrontmostPID
+      isHeadless
+        || NSWorkspace.shared.frontmostApplication?.processIdentifier
+          == pendingTurn.target?.processIdentifier
     else {
       feedback.showError(message: "Focus changed. Press again to dictate.")
       scheduleMicIdleRelease()
       return
     }
     correctionWatcher?.cancelPending()
-    currentTurnToken = UUID()
-    liveClient?.startNewTurn(token: currentTurnToken)
+    pendingTurn.liveClient?.startNewTurn(token: pendingTurn.turnToken)
     guard audioCapture.startRecording() else {
-      liveClient?.abandonTurn()
+      pendingTurn.liveClient?.abandonTurn()
       feedback.showError(message: "Microphone unavailable. Try again.")
       scheduleMicIdleRelease()
       return
     }
     captureActive = true
-    turnInputDevice = audioCapture.currentInput?.name
-    turnInputTransport = audioCapture.currentInput?.transport
-    turnCaptureStartMs = (ProcessInfo.processInfo.systemUptime - turnKeyDownTime) * 1000
-    turnPrerollMsUsed = audioCapture.preRollMsUsedInTurn
+    pendingTurn = pendingTurn.capturing(
+      at: ProcessInfo.processInfo.systemUptime, input: audioCapture.currentInput,
+      prerollMsUsed: audioCapture.preRollMsUsedInTurn)
     if hot.soundFeedback { SoundManager.playStartSound() }
     feedback.showListening(lockAfter: holdToLockInterval)
-    feedback.captureStarted(pid: turnFrontmostPID, followFocus: hot.hudFollowFocus)
+    feedback.captureStarted(
+      pid: pendingTurn.target?.processIdentifier, followFocus: hot.hudFollowFocus)
     if config.restoreClipboard, !isHeadless { TextInjector.prepareClipboard() }
     armHoldToLock()
     armSessionLimit()
@@ -1167,16 +1202,11 @@ public final class DictationEngine {
     // Locked: letting go is the whole point. Nothing happens until the next press.
     if turnLocked { return }
     captureActive = false
-    turnFinishMode = finish
-    // Wall-clock equivalent of keyUpTime. When keyUpTime came from an event
-    // timestamp (uptime-based, in the past), shift now's epoch back by the same queueing
-    // delay instead of stamping the moment this handler happened to run. Stamped only
-    // here: a refused press's release must not overwrite a settling turn's key-up.
-    turnKeyUpEpoch = Date().timeIntervalSince1970 - (handlerTime - keyUpTime)
-    // Stamped on main with the other per-turn fields; sessionQueue compares against this
-    // instead of reading captureGeneration off its own thread (audit F33).
-    turnFeedbackGeneration = captureGeneration
-    turnEventQueueMs = (handlerTime - keyUpTime) * 1000
+    let context = pendingTurn.finishing(
+      finish, releaseUptime: keyUpTime,
+      // The wall clock at the release itself: shift now back by the time the event waited.
+      keyUpEpoch: Date().timeIntervalSince1970 - (handlerTime - keyUpTime),
+      eventQueueMs: (handlerTime - keyUpTime) * 1000)
     lockWorkItem?.cancel()
     lockWorkItem = nil
     lockLimitWorkItem?.cancel()
@@ -1188,22 +1218,21 @@ public final class DictationEngine {
     lastKeyUpTime = handlerTime
 
     // The turn is busy from this instant, not from when the pipeline finishes draining:
-    // stopRecording blocks sessionQueue for up to POST_ROLL_MAX_MS, and a re-press inside
-    // that window must be refused by handleKeyDown's isProcessing guard, or it would
-    // clear/reuse the very buffers being finalized. Every pipeline exit path clears this.
+    // stopRecording runs for up to POST_ROLL_MAX_MS, and a re-press inside that window must
+    // be refused by handleKeyDown's isProcessing guard, or it would clear/reuse the very
+    // buffers being finalized. Every pipeline exit path clears this.
     processingLock.lock()
     isProcessing = true
     processingLock.unlock()
 
-    // Flip the HUD to "processing" immediately on the main queue. The tap thread must not
-    // block on stopRecording's post-roll sleep + queue drain, so the rest of the turn is
-    // handed off to sessionQueue right away.
+    // Flip the HUD to "processing" on the next main queue pass and hand the rest of the turn
+    // to sessionQueue right away.
     DispatchQueue.main.async { [weak self] in
       self?.feedback.showProcessing()
     }
 
     sessionQueue.async { [weak self] in
-      self?.runTurnPipeline(keyUpTime: keyUpTime)
+      self?.finalizeTurn(context)
     }
   }
 
@@ -1302,31 +1331,66 @@ public final class DictationEngine {
     }
   }
 
-  /// Runs entirely on sessionQueue: finalizes the capture, arbitrates the WS-vs-REST turn
-  /// lifecycle, and is the only place that mutates currentTurnId / turnSettled / pendingFallbackTimer.
-
-  func runTurnPipeline(keyUpTime: CFAbsoluteTime) {
+  /// sessionQueue-only. Publishes the turn, then lets the capture finish on its own queue. The
+  /// turn is published first so that a cancel, which is queued behind this, always finds it.
+  func finalizeTurn(_ context: TurnContext) {
     guard !isStopping else { return }
-    let pipelineStartTime = ProcessInfo.processInfo.systemUptime
-    turnReleaseTime = keyUpTime
-    let (pcmData, duration, chunks, capturedBytes, peakDb, speechFrames, interrupted, finalize) =
-      audioCapture.stopRecording(
-        gracePeriodMs: config.postRollMs, minTrailMs: config.postRollMinMs,
-        maxTrailMs: config.postRollMaxMs, silenceThresholdDb: config.trailSilenceDb,
-        quietMarginDb: config.quietMarginDb)
-    noteCaptureFinished()
-    stampFinalizeStats(finalize)
+    let startTime = ProcessInfo.processInfo.systemUptime
+    turn = context
+    evidence = TurnEvidence()
+    finalizing = true
+    cancelledWhileFinalizing = false
+    // A cancel can arrive before finishTurn, and must not mistake the last turn's result for
+    // this one's.
+    turnHasResult = false
+    turnCopyOnlyRequested = false
+    finalizeQueue.async { [weak self] in
+      guard let self else { return }
+      let capture = self.stopCapture(for: context)
+      self.sessionQueue.async { self.finishTurn(capture, startTime: startTime) }
+    }
+  }
+
+  /// Blocks until the trailing capture ends. Never on main, and only on finalizeQueue outside
+  /// tests.
+  func stopCapture(for context: TurnContext) -> CapturedAudio {
+    let config = context.configuration
+    return audioCapture.stopRecording(
+      gracePeriodMs: config.postRollMs, minTrailMs: config.postRollMinMs,
+      maxTrailMs: config.postRollMaxMs, silenceThresholdDb: config.trailSilenceDb,
+      quietMarginDb: config.quietMarginDb)
+  }
+
+  /// sessionQueue-only. Takes the finished capture of `turn` and arbitrates the WS-vs-REST turn
+  /// lifecycle. With settle() and cancelTurn() it is the only place that mutates currentTurnId,
+  /// turnSettled and pendingFallbackTimer. `startTime` is when finalization began.
+  func finishTurn(_ capture: CapturedAudio, startTime: TimeInterval) {
+    let cancelled = cancelledWhileFinalizing
+    finalizing = false
+    cancelledWhileFinalizing = false
+    guard !isStopping else {
+      releaseTurnAudio()
+      return
+    }
+    let config = turn.configuration
+    let liveClient = turn.liveClient
+    let keyUpTime = turn.releaseUptime
+    let pcmData = capture.pcmData
+    let duration = capture.duration
+    let peakDb = capture.peakDb
+    let speechFrames = capture.speechFrames
+    noteCaptureFinished(capture)
     // Release acknowledged, before the settle race: on a slow REST fallback there are otherwise
     // seconds of silence between letting go and the commit earcon. It waits for the recording
     // to end, or the post-roll would capture the cue. While the output is ducked the cue's own
     // volume is boosted to compensate.
-    if hot.soundFeedback && hot.releaseSound {
+    if !cancelled && hot.soundFeedback && hot.releaseSound {
       playReleaseSound(
         AudioDucker.shared.isDucked ? Float(1.0 / max(0.15, config.duckFraction)) : 1.0)
     }
     // Discard accidental micro-clicks (< 150ms or < 2KB of real captured audio, ignoring
     // the fixed pre-roll/silence-flush padding that stopRecording always appends).
-    let isMicroClick = duration < 0.15 || capturedBytes <= 2000
+    let isMicroClick = duration < 0.15 || capture.capturedBytes <= 2000
     // Silent-clip gate: judge the captured audio before spending an API call on it, so
     // room tone never leaves the machine. peakDb/speechFrames were accumulated inline
     // during capture (peak = dead-room test; speech-frame count = room tone whose peak is
@@ -1334,7 +1398,7 @@ public final class DictationEngine {
     // nil peak = no real audio = "not silent".
     let isSilentClip =
       peakDb.map { $0 < silentClipPeakDb || speechFrames <= silentClipMaxSpeechFrames } ?? false
-    let hasSpeech = !interrupted && !isMicroClick && !isSilentClip
+    let hasSpeech = !cancelled && !capture.interrupted && !isMicroClick && !isSilentClip
     DispatchQueue.main.async { [weak self] in
       self?.releaseOnDemandMicrophone(holdAfterSpeech: hasSpeech)
     }
@@ -1349,20 +1413,21 @@ public final class DictationEngine {
       }
       AudioDucker.shared.restore()
     }
-    turnPeakDb = peakDb
-    turnSpeechFrames = speechFrames
-    turnSettlePath = nil
-    turnFirstInterimMs = nil
-    turnReconnectedDuringTurn = nil
-    turnHedgeFired = false
-    turnHedgeWinner = nil
-    turnCommitToLastSendMs = nil
-    turnCommitToFirstMsgMs = nil
-    turnCommitToFinalMs = nil
-    turnCommitToTurnCompleteMs = nil
-    turnAudioSeconds = duration
-    turnCaptureFinalizeMs = (ProcessInfo.processInfo.systemUptime - pipelineStartTime) * 1000
-    if interrupted {
+    evidence.peakDb = peakDb
+    evidence.speechFrames = speechFrames
+    evidence.audioSeconds = duration
+    evidence.captureFinalizeMs = (ProcessInfo.processInfo.systemUptime - startTime) * 1000
+    if cancelled {
+      // cancelTurn already told the user and abandoned the live turn. The buffers are free now.
+      recordCancelledTurn(audioSeconds: duration)
+      releaseTurnAudio()
+      processingLock.lock()
+      isProcessing = false
+      processingLock.unlock()
+      DispatchQueue.main.async { [weak self] in self?.scheduleMicIdleRelease() }
+      return
+    }
+    if capture.interrupted {
       currentTurnId &+= 1
       turnSettled = false
       settle(
@@ -1428,14 +1493,14 @@ public final class DictationEngine {
           smartMode: config.smartTranscription,
           vadMode: config.vadMode,
           error: nil,
-          appBundleId: turnFrontmostBundleId,
-          appName: turnFrontmostName,
-          inputDevice: turnInputDevice,
-          inputTransport: turnInputTransport,
+          appBundleId: turn.target?.bundleIdentifier,
+          appName: turn.target?.name,
+          inputDevice: turn.inputDevice,
+          inputTransport: turn.inputTransport,
           peakDb: peakDb,
           speechFrames: speechFrames,
-          finishMode: turnFinishMode,
-          eventQueueMs: turnEventQueueMs
+          finishMode: turn.finishMode,
+          eventQueueMs: turn.eventQueueMs
         ))
       releaseTurnAudio()
       processingLock.lock()
@@ -1490,14 +1555,14 @@ public final class DictationEngine {
 
     Log.info(
       "AUDIO",
-      "Captured \(String(format: "%.2fs", duration)) audio (\(chunks) chunks, \(String(format: "%.1f", Double(pcmData.count)/1024.0)) KB). Committing turn..."
+      "Captured \(String(format: "%.2fs", duration)) audio (\(capture.chunkCount) chunks, \(String(format: "%.1f", Double(pcmData.count)/1024.0)) KB). Committing turn..."
     )
 
     let commitDispatchTime = ProcessInfo.processInfo.systemUptime
-    let captureFinalizeMs = (commitDispatchTime - pipelineStartTime) * 1000.0
+    let captureFinalizeMs = (commitDispatchTime - startTime) * 1000.0
 
     // Strategy: Try Live WebSocket first; if not ready or on error, fallback seamlessly to REST
-    if config.enableLiveWebSocket, let liveClient = self.liveClient, liveClient.canCommitTurn {
+    if config.enableLiveWebSocket, let liveClient, liveClient.canCommitTurn {
       let commitStartTime = commitDispatchTime
       let dynamicTimeout = max(0.1, config.restFallbackTimeout)
 
@@ -1524,14 +1589,14 @@ public final class DictationEngine {
           switch result {
           case .success(let payload):
             let roundtripMs = (ProcessInfo.processInfo.systemUptime - commitStartTime) * 1000.0
-            let usage = self.liveClient?.lastTurnUsage
-            self.turnSettlePath = self.liveClient?.lastSettlePath
-            self.turnFirstInterimMs = self.liveClient?.lastTurnFirstInterimMs
+            let usage = liveClient.lastTurnUsage
+            self.evidence.settlePath = liveClient.lastSettlePath
+            self.evidence.firstInterimMs = liveClient.lastTurnFirstInterimMs
             self.settle(
               turnId: turnId, route: "WS",
               outcome: .success(
                 text: payload.text,
-                transport: "Live WebSocket (\(self.config.geminiLiveModel))",
+                transport: "Live WebSocket (\(config.geminiLiveModel))",
                 firstTokenMs: payload.firstTokenMs,
                 roundtripMs: roundtripMs,
                 audioDuration: duration,
@@ -1552,7 +1617,7 @@ public final class DictationEngine {
             if self.restTerminal {
               // settle() abandons the live turn only for non-WS routes, so do it here:
               // abandonTurn is idempotent and leaves no half-open turn on the client.
-              self.liveClient?.abandonTurn()
+              liveClient.abandonTurn()
               guard self.restReturnedEmpty else {
                 self.settle(turnId: turnId, route: "WS", outcome: .failure(error))
                 return
@@ -1588,8 +1653,8 @@ public final class DictationEngine {
                 "WS",
                 "No speech recognized (\(speechFrames) speech frames in clip); settling empty - REST fallback suppressed."
               )
-              self.turnSettlePath = self.liveClient?.lastSettlePath
-              self.turnFirstInterimMs = self.liveClient?.lastTurnFirstInterimMs
+              self.evidence.settlePath = liveClient.lastSettlePath
+              self.evidence.firstInterimMs = liveClient.lastTurnFirstInterimMs
               self.settle(turnId: turnId, route: "WS", outcome: .empty(audioDuration: duration))
               return
             }
@@ -1677,7 +1742,7 @@ public final class DictationEngine {
     guard currentTurnId == turnId, !turnSettled else { return }
     // A hedge or fallback REST call was started for this live turn; which route's
     // result actually settles it is decided in settle().
-    if backupRoute { turnHedgeFired = true }
+    if backupRoute { evidence.hedgeFired = true }
     if backupRoute, !isRetry {
       DispatchQueue.main.async { [weak self] in
         self?.feedback.showProcessingStatus("Using backup route")
@@ -1734,7 +1799,7 @@ public final class DictationEngine {
             turnId: turnId, route: "REST",
             outcome: .success(
               text: payload.text,
-              transport: "REST API (\(self.config.geminiModel))",
+              transport: "REST API (\(self.turn.configuration.geminiModel))",
               firstTokenMs: 0,
               roundtripMs: roundtripMs,
               audioDuration: duration,
@@ -1757,7 +1822,8 @@ public final class DictationEngine {
   /// model sometimes returns nothing for real speech; a dedicated transcription model that
   /// returns nothing heard nothing.
   private func shouldResendEmptyRest(duration: Double) -> Bool {
-    duration >= 0.6 && !restResent && !ModelCapabilities.isDedicatedSTT(config.geminiModel)
+    duration >= 0.6 && !restResent
+      && !ModelCapabilities.isDedicatedSTT(turn.configuration.geminiModel)
   }
 
   /// sessionQueue-only. The turn's budget ran out. An empty REST transcript with no error is
@@ -1793,7 +1859,8 @@ public final class DictationEngine {
   /// sessionQueue-only. True while the live route can still answer the current turn: the
   /// commit was issued and has not failed.
   var wsRouteViable: Bool {
-    config.enableLiveWebSocket && liveClient != nil && wsCommitInFlight && !wsTerminal
+    turn.configuration.enableLiveWebSocket && turn.liveClient != nil && wsCommitInFlight
+      && !wsTerminal
   }
 
   /// The whole of the F21 decision, kept pure so the regression test does not need a
@@ -1857,20 +1924,22 @@ public final class DictationEngine {
       return
     }
     turnSettled = true
+    let config = turn.configuration
+    let liveClient = turn.liveClient
     // Connection state, hedge, and round-trip split: read here, before any of this
     // function's own cleanup (abandonTurn, below) can itself rotate the socket and taint
     // reconnected_during_turn with a reconnect that settle() caused rather than one the
     // turn actually raced against.
-    turnReconnectedDuringTurn = liveClient?.lastConnectionChangedDuringTurn
+    evidence.reconnectedDuringTurn = liveClient?.lastConnectionChangedDuringTurn
     let roundTrip = liveClient?.lastRoundTrip
-    turnCommitToLastSendMs = roundTrip?.lastSendMs
-    turnCommitToFirstMsgMs = roundTrip?.firstMsgMs
-    turnCommitToFinalMs = roundTrip?.finalMs
-    turnCommitToTurnCompleteMs = roundTrip?.turnCompleteMs
+    evidence.commitToLastSendMs = roundTrip?.lastSendMs
+    evidence.commitToFirstMsgMs = roundTrip?.firstMsgMs
+    evidence.commitToFinalMs = roundTrip?.finalMs
+    evidence.commitToTurnCompleteMs = roundTrip?.turnCompleteMs
     // hedge_winner names whichever route's result actually reaches settle(); it is NULL
     // whenever no hedge or fallback REST call was ever started for this turn.
-    turnHedgeWinner =
-      turnHedgeFired ? (route == "WS" ? "ws" : (route == "REST" ? "rest" : nil)) : nil
+    evidence.hedgeWinner =
+      evidence.hedgeFired ? (route == "WS" ? "ws" : (route == "REST" ? "rest" : nil)) : nil
     pendingTurnDeadline?.cancel()
     pendingTurnDeadline = nil
     pendingRestRequest?.cancel()
@@ -1889,8 +1958,8 @@ public final class DictationEngine {
       consecutiveNoSpeechTurns = 0
       turnHasResult = true
       postProcessingStage.process(
-        text: text, configuration: config, appName: turnFrontmostName,
-        appBundleId: turnFrontmostBundleId
+        text: text, configuration: config, appName: turn.target?.name,
+        appBundleId: turn.target?.bundleIdentifier
       ) { [weak self] processed in
         guard let self, !self.isStopping, turnId == self.currentTurnId else { return }
         self.handleTranscribedText(
@@ -1920,9 +1989,9 @@ public final class DictationEngine {
           audioSeconds: audioDuration,
           firstTokenMs: nil,
           roundtripMs: nil,
-          captureFinalizeMs: turnCaptureFinalizeMs,
+          captureFinalizeMs: evidence.captureFinalizeMs,
           injectMs: nil,
-          totalMs: (ProcessInfo.processInfo.systemUptime - turnReleaseTime) * 1000,
+          totalMs: (ProcessInfo.processInfo.systemUptime - turn.releaseUptime) * 1000,
           injected: nil,
           inputTokens: nil,
           outputTokens: nil,
@@ -1932,22 +2001,22 @@ public final class DictationEngine {
           smartMode: config.smartTranscription,
           vadMode: config.vadMode,
           error: nil,
-          appBundleId: turnFrontmostBundleId,
-          appName: turnFrontmostName,
-          inputDevice: turnInputDevice,
-          inputTransport: turnInputTransport,
-          peakDb: turnPeakDb,
-          speechFrames: turnSpeechFrames,
-          settlePath: turnSettlePath,
-          finishMode: turnFinishMode,
-          eventQueueMs: turnEventQueueMs,
-          reconnectedDuringTurn: turnReconnectedDuringTurn,
-          hedgeFired: turnHedgeFired,
-          hedgeWinner: turnHedgeWinner,
-          commitToLastSendMs: turnCommitToLastSendMs,
-          commitToFirstMsgMs: turnCommitToFirstMsgMs,
-          commitToFinalMs: turnCommitToFinalMs,
-          commitToTurnCompleteMs: turnCommitToTurnCompleteMs
+          appBundleId: turn.target?.bundleIdentifier,
+          appName: turn.target?.name,
+          inputDevice: turn.inputDevice,
+          inputTransport: turn.inputTransport,
+          peakDb: evidence.peakDb,
+          speechFrames: evidence.speechFrames,
+          settlePath: evidence.settlePath,
+          finishMode: turn.finishMode,
+          eventQueueMs: turn.eventQueueMs,
+          reconnectedDuringTurn: evidence.reconnectedDuringTurn,
+          hedgeFired: evidence.hedgeFired,
+          hedgeWinner: evidence.hedgeWinner,
+          commitToLastSendMs: evidence.commitToLastSendMs,
+          commitToFirstMsgMs: evidence.commitToFirstMsgMs,
+          commitToFinalMs: evidence.commitToFinalMs,
+          commitToTurnCompleteMs: evidence.commitToTurnCompleteMs
         ))
       processingLock.lock()
       isProcessing = false
@@ -1977,9 +2046,9 @@ public final class DictationEngine {
           audioSeconds: nil,
           firstTokenMs: nil,
           roundtripMs: nil,
-          captureFinalizeMs: turnCaptureFinalizeMs,
+          captureFinalizeMs: evidence.captureFinalizeMs,
           injectMs: nil,
-          totalMs: (ProcessInfo.processInfo.systemUptime - turnReleaseTime) * 1000,
+          totalMs: (ProcessInfo.processInfo.systemUptime - turn.releaseUptime) * 1000,
           injected: nil,
           inputTokens: nil,
           outputTokens: nil,
@@ -1989,22 +2058,22 @@ public final class DictationEngine {
           smartMode: config.smartTranscription,
           vadMode: config.vadMode,
           error: error.localizedDescription,
-          appBundleId: turnFrontmostBundleId,
-          appName: turnFrontmostName,
-          inputDevice: turnInputDevice,
-          inputTransport: turnInputTransport,
-          peakDb: turnPeakDb,
-          speechFrames: turnSpeechFrames,
-          settlePath: turnSettlePath,
-          finishMode: turnFinishMode,
-          eventQueueMs: turnEventQueueMs,
-          reconnectedDuringTurn: turnReconnectedDuringTurn,
-          hedgeFired: turnHedgeFired,
-          hedgeWinner: turnHedgeWinner,
-          commitToLastSendMs: turnCommitToLastSendMs,
-          commitToFirstMsgMs: turnCommitToFirstMsgMs,
-          commitToFinalMs: turnCommitToFinalMs,
-          commitToTurnCompleteMs: turnCommitToTurnCompleteMs
+          appBundleId: turn.target?.bundleIdentifier,
+          appName: turn.target?.name,
+          inputDevice: turn.inputDevice,
+          inputTransport: turn.inputTransport,
+          peakDb: evidence.peakDb,
+          speechFrames: evidence.speechFrames,
+          settlePath: evidence.settlePath,
+          finishMode: turn.finishMode,
+          eventQueueMs: turn.eventQueueMs,
+          reconnectedDuringTurn: evidence.reconnectedDuringTurn,
+          hedgeFired: evidence.hedgeFired,
+          hedgeWinner: evidence.hedgeWinner,
+          commitToLastSendMs: evidence.commitToLastSendMs,
+          commitToFirstMsgMs: evidence.commitToFirstMsgMs,
+          commitToFinalMs: evidence.commitToFinalMs,
+          commitToTurnCompleteMs: evidence.commitToTurnCompleteMs
         ))
       processingLock.lock()
       isProcessing = false
@@ -2051,16 +2120,12 @@ public final class DictationEngine {
     // that window retires the turn id, and the re-entry must see it: otherwise the cancel
     // row is written and the text is pasted anyway (audit F11).
     let turnId = currentTurnId
-    var canPrepareClipboard = false
+    let config = turn.configuration
+    let targetPID = turn.target?.processIdentifier
+    // The cached answer is enough to prepare: the paste itself asks again before it commits.
     if config.restoreClipboard, !isHeadless, !clipboardPrepared, !SecureInputMonitor.isActive,
-      AXIsProcessTrusted()
+      AXIsProcessTrusted(), frontmostApps.current?.processIdentifier == targetPID
     {
-      DispatchQueue.main.sync {
-        canPrepareClipboard =
-          NSWorkspace.shared.frontmostApplication?.processIdentifier == turnFrontmostPID
-      }
-    }
-    if canPrepareClipboard {
       TextInjector.awaitPreparedClipboard { [weak self] ready in
         guard let self = self else { return }
         self.sessionQueue.async {
@@ -2111,22 +2176,22 @@ public final class DictationEngine {
           smartMode: config.smartTranscription,
           vadMode: config.vadMode,
           error: nil,
-          appBundleId: turnFrontmostBundleId,
-          appName: turnFrontmostName,
-          inputDevice: turnInputDevice,
-          inputTransport: turnInputTransport,
-          peakDb: turnPeakDb,
-          speechFrames: turnSpeechFrames,
-          settlePath: turnSettlePath,
-          finishMode: turnFinishMode,
-          eventQueueMs: turnEventQueueMs,
-          reconnectedDuringTurn: turnReconnectedDuringTurn,
-          hedgeFired: turnHedgeFired,
-          hedgeWinner: turnHedgeWinner,
-          commitToLastSendMs: turnCommitToLastSendMs,
-          commitToFirstMsgMs: turnCommitToFirstMsgMs,
-          commitToFinalMs: turnCommitToFinalMs,
-          commitToTurnCompleteMs: turnCommitToTurnCompleteMs
+          appBundleId: turn.target?.bundleIdentifier,
+          appName: turn.target?.name,
+          inputDevice: turn.inputDevice,
+          inputTransport: turn.inputTransport,
+          peakDb: evidence.peakDb,
+          speechFrames: evidence.speechFrames,
+          settlePath: evidence.settlePath,
+          finishMode: turn.finishMode,
+          eventQueueMs: turn.eventQueueMs,
+          reconnectedDuringTurn: evidence.reconnectedDuringTurn,
+          hedgeFired: evidence.hedgeFired,
+          hedgeWinner: evidence.hedgeWinner,
+          commitToLastSendMs: evidence.commitToLastSendMs,
+          commitToFirstMsgMs: evidence.commitToFirstMsgMs,
+          commitToFinalMs: evidence.commitToFinalMs,
+          commitToTurnCompleteMs: evidence.commitToTurnCompleteMs
         ))
       processingLock.lock()
       isProcessing = false
@@ -2205,12 +2270,9 @@ public final class DictationEngine {
       )
       copyOnlyReason = "accessibility revoked"
     } else {
-      var frontNow: NSRunningApplication?
-      DispatchQueue.main.sync { frontNow = NSWorkspace.shared.frontmostApplication }
+      let frontPID = frontmostApps.verifiedProcessIdentifier()
 
-      if let priorPid = turnFrontmostPID, let nowPid = frontNow?.processIdentifier,
-        priorPid != nowPid
-      {
+      if let targetPID, let frontPID, targetPID != frontPID {
         let copyStart = ProcessInfo.processInfo.systemUptime
         if !TextInjector.copyOnly(text: text, appendSpace: config.trailingSpace) {
           deliveryError = "Clipboard write failed. Text not copied."
@@ -2219,7 +2281,7 @@ public final class DictationEngine {
         injected = false
         Log.warn(
           "INJECT",
-          "Focus moved from \(turnFrontmostName ?? "?") to \(frontNow?.localizedName ?? "?") mid-turn - text copied, not pasted."
+          "Focus moved from \(turn.target?.name ?? "?") to \(NSRunningApplication(processIdentifier: frontPID)?.localizedName ?? "?") mid-turn - text copied, not pasted."
         )
         copyOnlyReason = "focus changed"
       } else {
@@ -2239,12 +2301,7 @@ public final class DictationEngine {
             guard !self.isStopping, !SecureInputMonitor.isActive, AXIsProcessTrusted() else {
               return false
             }
-            var sameTarget = false
-            DispatchQueue.main.sync {
-              sameTarget =
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == self.turnFrontmostPID
-            }
-            return sameTarget
+            return self.frontmostApps.verifiedProcessIdentifier() == targetPID
           })
         injected = result.outcome == .dispatched
         injectMs = result.latencyMs
@@ -2259,10 +2316,9 @@ public final class DictationEngine {
         }
         // Arm the typed-correction read-back only on a real paste into a verified
         // frontmost app; copy-only downgrades never observe anything.
-        if injected, config.learnCorrections,
-          let pid = frontNow?.processIdentifier ?? turnFrontmostPID
-        {
-          let appName = frontNow?.localizedName ?? turnFrontmostName ?? ""
+        if injected, config.learnCorrections, let pid = frontPID ?? targetPID {
+          let appName =
+            turn.target?.name ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""
           DispatchQueue.main.async { [weak self] in
             self?.correctionWatcher?.arm(pastedText: text, targetPid: pid, appName: appName)
           }
@@ -2277,7 +2333,7 @@ public final class DictationEngine {
 
     let totalElapsedMs = (ProcessInfo.processInfo.systemUptime - totalStartTime) * 1000.0
 
-    let feedbackGeneration = turnFeedbackGeneration
+    let feedbackGeneration = turn.turnID
     DispatchQueue.main.async { [weak self] in
       guard let self = self, self.captureGeneration == feedbackGeneration else { return }
       if let message = deliveryError {
@@ -2307,7 +2363,7 @@ public final class DictationEngine {
     let effectiveOutputTokens = outputTokens ?? max(1, text.count / 4)
     let turnCostUSD = Self.transcriptionCostUSD(
       inputTokens: effectiveInputTokens, outputTokens: effectiveOutputTokens,
-      isLiveRoute: isLiveRoute, prices: hot)
+      isLiveRoute: isLiveRoute, prices: turn.settings)
     statsLock.lock()
     sessionTurns += 1
     sessionInputTokens += (inputTokens ?? 0) + (postProcessing.inputTokens ?? 0)
@@ -2351,23 +2407,23 @@ public final class DictationEngine {
       smartMode: config.smartTranscription,
       vadMode: config.vadMode,
       error: deliveryError,
-      appBundleId: turnFrontmostBundleId,
-      appName: turnFrontmostName,
-      inputDevice: turnInputDevice,
-      inputTransport: turnInputTransport,
-      peakDb: turnPeakDb,
-      speechFrames: turnSpeechFrames,
-      settlePath: turnSettlePath,
-      finishMode: turnFinishMode,
-      eventQueueMs: turnEventQueueMs,
+      appBundleId: turn.target?.bundleIdentifier,
+      appName: turn.target?.name,
+      inputDevice: turn.inputDevice,
+      inputTransport: turn.inputTransport,
+      peakDb: evidence.peakDb,
+      speechFrames: evidence.speechFrames,
+      settlePath: evidence.settlePath,
+      finishMode: turn.finishMode,
+      eventQueueMs: turn.eventQueueMs,
       deliveryOutcome: injected ? "dispatched" : (deliveryError == nil ? "copied" : "failed"),
-      reconnectedDuringTurn: turnReconnectedDuringTurn,
-      hedgeFired: turnHedgeFired,
-      hedgeWinner: turnHedgeWinner,
-      commitToLastSendMs: turnCommitToLastSendMs,
-      commitToFirstMsgMs: turnCommitToFirstMsgMs,
-      commitToFinalMs: turnCommitToFinalMs,
-      commitToTurnCompleteMs: turnCommitToTurnCompleteMs
+      reconnectedDuringTurn: evidence.reconnectedDuringTurn,
+      hedgeFired: evidence.hedgeFired,
+      hedgeWinner: evidence.hedgeWinner,
+      commitToLastSendMs: evidence.commitToLastSendMs,
+      commitToFirstMsgMs: evidence.commitToFirstMsgMs,
+      commitToFinalMs: evidence.commitToFinalMs,
+      commitToTurnCompleteMs: evidence.commitToTurnCompleteMs
     )
 
     record.postProcessing = postProcessing
@@ -2383,11 +2439,6 @@ public final class DictationEngine {
     }
     let readyMs = (ProcessInfo.processInfo.systemUptime - totalStartTime) * 1000
     record.readyMs = readyMs
-    // recordTurn reads the turn* fallback-fill fields (key_up_epoch, the finalize-stats
-    // fields, etc.) while they still belong to this turn. isProcessing must stay true until
-    // that read finishes, or handleKeyDown could see it false, start turn N+1, and reset
-    // those same fields on main while this line is still reading them - every other call
-    // site already clears isProcessing after recordTurn/recordCancelledTurn for this reason.
     recordTurn(record)
     processingLock.lock()
     isProcessing = false

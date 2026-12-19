@@ -90,7 +90,7 @@ struct SettingsReference {
       "# Keychain. Delete any line to leave that setting untouched. Import skips these keys:",
       "# LEARN_CORRECTIONS, POST_PROCESS_ENABLED, POST_PROCESS_APP_CONTEXT, KEEP_MICROPHONE_WARM,",
       "# MIC_WARM_HOLD_SECONDS, PRIVACY_MODE, SHARE_USAGE_METRICS, HISTORY, STATS, STATS_WORDS,",
-      "# HISTORY_DB, HISTORY_RETENTION_DAYS, and the reserved AX_INJECTION_ENABLED.",
+      "# HISTORY_DB, HISTORY_RETENTION_DAYS, and AX_INJECTION_ENABLED.",
       "# Change supported settings in Tok. Values below are built-in defaults.",
       "# See README.md for the full reference.",
       "",

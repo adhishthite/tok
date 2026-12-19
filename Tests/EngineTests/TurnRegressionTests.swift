@@ -17,11 +17,11 @@ import XCTest
 final class TurnRegressionTests: XCTestCase {
   func testReferenceFixtures() throws {
 
-    let toggleFixture = HotkeyManager(binding: .fKey(0x69), mode: "toggle")
+    let toggleFixture = HotkeyManager.fixture(.fKey(0x69), mode: "toggle")
     var starts = 0
     var stops = 0
     toggleFixture.onKeyDown = { starts += 1 }
-    toggleFixture.onKeyUp = { stops += 1 }
+    toggleFixture.onKeyUp = { _ in stops += 1 }
     toggleFixture.fixturePress(true)
     toggleFixture.fixturePress(true)
     check(starts == 1 && stops == 0, "toggle ignores held-key repeats")

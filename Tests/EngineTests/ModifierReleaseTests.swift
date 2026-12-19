@@ -18,11 +18,11 @@ final class ModifierReleaseTests: XCTestCase {
       (.leftCmd, 55, .maskCommand, NX_DEVICELCMDKEYMASK, NX_DEVICERCMDKEYMASK),
     ]
     for (binding, code, family, own, other) in cases {
-      let manager = HotkeyManager(binding: binding, mode: "push_to_talk")
+      let manager = HotkeyManager.fixture(binding)
       var starts = 0
       var releases = 0
       manager.onKeyDown = { starts += 1 }
-      manager.onKeyUp = { releases += 1 }
+      manager.onKeyUp = { _ in releases += 1 }
       manager.readKeyState = { _ in
         XCTFail("Complete device flags should be sufficient")
         return false
@@ -39,12 +39,12 @@ final class ModifierReleaseTests: XCTestCase {
 
   // audit F10: Fn plus another key is a system chord, not a dictation.
   func testChordDuringHoldFiresOnceAndSuppressesTheRelease() throws {
-    let manager = HotkeyManager(binding: .fn, mode: "push_to_talk")
+    let manager = HotkeyManager.fixture(.fn)
     var starts = 0
     var releases = 0
     var chords = 0
     manager.onKeyDown = { starts += 1 }
-    manager.onKeyUp = { releases += 1 }
+    manager.onKeyUp = { _ in releases += 1 }
     manager.onChord = { chords += 1 }
 
     try hold(manager, pressed: true)
@@ -66,7 +66,7 @@ final class ModifierReleaseTests: XCTestCase {
 
   // A toggle turn is dictated hands-free, so typing after the press must not abandon it.
   func testToggleChordOnlyCountsWhileTheKeyIsPhysicallyDown() throws {
-    let manager = HotkeyManager(binding: .fn, mode: "toggle")
+    let manager = HotkeyManager.fixture(.fn, mode: "toggle")
     var chords = 0
     manager.onChord = { chords += 1 }
 
@@ -80,11 +80,11 @@ final class ModifierReleaseTests: XCTestCase {
 
   // audit F11: Escape is observed at any time, and the hold it interrupts ends silently.
   func testEscapeReportsCancelAndEndsTheHold() throws {
-    let manager = HotkeyManager(binding: .fn, mode: "push_to_talk")
+    let manager = HotkeyManager.fixture(.fn)
     var releases = 0
     var cancels = 0
     var chords = 0
-    manager.onKeyUp = { releases += 1 }
+    manager.onKeyUp = { _ in releases += 1 }
     manager.onCancelKey = { cancels += 1 }
     manager.onChord = { chords += 1 }
 
@@ -100,12 +100,12 @@ final class ModifierReleaseTests: XCTestCase {
 
   // An F-key binding keeps its own key-down and key-up semantics.
   func testKeyBindingIsUnchangedByChordDetection() throws {
-    let manager = HotkeyManager(binding: .fKey(0x69), mode: "push_to_talk")
+    let manager = HotkeyManager.fixture(.fKey(0x69))
     var starts = 0
     var releases = 0
     var chords = 0
     manager.onKeyDown = { starts += 1 }
-    manager.onKeyUp = { releases += 1 }
+    manager.onKeyUp = { _ in releases += 1 }
     manager.onChord = { chords += 1 }
     XCTAssertFalse(manager.detectsChords, "a key binding does not widen its own mask")
 
@@ -134,14 +134,14 @@ final class ModifierReleaseTests: XCTestCase {
   }
 
   func testEventsWithoutDeviceBitsUsePerKeyState() throws {
-    let manager = HotkeyManager(binding: .rightOption, mode: "push_to_talk")
+    let manager = HotkeyManager.fixture(.rightOption)
     var pressed = true
     var releases = 0
     manager.readKeyState = { key in
       XCTAssertEqual(key, 61)
       return pressed
     }
-    manager.onKeyUp = { releases += 1 }
+    manager.onKeyUp = { _ in releases += 1 }
     let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: true))
     event.flags = .maskAlternate
     manager.handleCGEvent(type: .flagsChanged, event: event)

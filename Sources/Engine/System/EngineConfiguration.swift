@@ -136,6 +136,8 @@ public struct EngineConfiguration: Sendable {
   // Append one trailing space to the injected/copied payload so back-to-back dictations
   // don't fuse ("...are you?Are you..."). Logs, HUD, and history keep the unpadded text.
   public var trailingSpace: Bool = true
+  /// Insert through Accessibility where the focused field supports it; paste everywhere else.
+  public var axInjectionEnabled: Bool = false
   public var logLevel: String = "verbose"
   // Local dictation history (SQLite). Every turn - success, empty, or error - becomes one row
   // so usage/latency/cost can be analyzed later. Plaintext on disk; disable with HISTORY=false.
