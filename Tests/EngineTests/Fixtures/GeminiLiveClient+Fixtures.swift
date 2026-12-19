@@ -99,8 +99,7 @@ extension GeminiLiveClient {
   }
   func fixtureMeteredUsage() {
     lock.lock()
-    lastSeenPromptTokens = 20
-    lastSeenResponseTokens = 3
+    usageMeter.record(["promptTokenCount": 20, "responseTokenCount": 3])
     lock.unlock()
   }
   func fixtureSetupComplete() {
@@ -135,10 +134,38 @@ extension GeminiLiveClient {
     let bytes = try! JSONSerialization.data(withJSONObject: ["usageMetadata": usage])
     handleIncomingMessage(.data(bytes), epoch: connectionID)
   }
-  /// Whether an idle keepalive ping is armed for the current connection.
-  var fixtureKeepaliveArmed: Bool {
+  /// Whether the check that parks an idle session is armed for the current connection.
+  var fixtureIdleParkArmed: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return keepaliveWorkItem != nil
+    return idleParkWorkItem != nil
+  }
+}
+
+extension GeminiLiveClient {
+  /// Keeps every connect off the network and answers writes at once.
+  func fixtureOffline() {
+    connectTransport = { _, _ in }
+    writeTransport = { _, _, completion in completion(nil) }
+  }
+  var fixtureConnectionID: UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    return connectionID
+  }
+  /// The service closes the current socket with a close frame, then the receive call fails.
+  func fixtureServerClose(code: URLSessionWebSocketTask.CloseCode, reason: String) {
+    guard let task = webSocketTask else { return XCTFail("no socket to close") }
+    urlSession(urlSession, webSocketTask: task, didCloseWith: code, reason: Data(reason.utf8))
+    connectionFailed(epoch: fixtureConnectionID, error: NSError(domain: "fixture", code: 57))
+  }
+  /// A raw top-level server message on a given connection.
+  func fixtureServerMessage(_ message: [String: Any], epoch: UInt64? = nil) {
+    let bytes = try! JSONSerialization.data(withJSONObject: message)
+    handleIncomingMessage(.data(bytes), epoch: epoch ?? fixtureConnectionID)
+  }
+  /// Runs the write queue until chained writes and the commit behind them have settled.
+  func fixtureDrainWrites() {
+    for _ in 0..<40 { sendQueue.sync {} }
   }
 }

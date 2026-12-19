@@ -52,3 +52,19 @@ extension AudioCaptureEngine {
     }
   }
 }
+extension AudioCaptureEngine {
+  /// A finished hold with enough speech energy to pass the silent-clip gate.
+  func fixtureSpokenCapture(seconds: Double) {
+    audioProcessingQueue.sync {
+      lock.lock()
+      isRecording = true
+      turnInterrupted = false
+      recordingStartTime = ProcessInfo.processInfo.systemUptime - seconds
+      recordedPCMData = Data(count: Int(seconds * 32000))
+      statSampleCount = Int(seconds * 16000)
+      turnMaxAbsSample = 16000
+      frameDbValues = Array(repeating: -20, count: Int(seconds * 50))
+      lock.unlock()
+    }
+  }
+}
