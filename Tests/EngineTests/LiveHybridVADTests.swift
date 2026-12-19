@@ -282,6 +282,52 @@ final class LiveHybridVADTests: XCTestCase {
     client.shutdown()
   }
 
+  /// Interim text that continues past an early final clears that final's position, so nothing but
+  /// the interim itself says that words are still owed.
+  private func turnWithOpenInterim(_ client: GeminiLiveClient) -> (
+    done: XCTestExpectation, outcome: () -> Outcome?
+  ) {
+    client.startNewTurn()
+    say(client)
+    pause(client)
+    client.fixtureMessage(["inputTranscription": ["text": "Hello there."], "turnComplete": true])
+    say(client)
+    client.fixtureMessage(["interimInputTranscription": ["text": "send"]])
+    let commit = commit(client)
+    // Past the 0.90 s wait for a first answer, short of the 2.20 s ceiling.
+    client.lock.lock()
+    client.commitWritesCompletedAt = ProcessInfo.processInfo.systemUptime - 1.2
+    let turn = client.turnID
+    client.lock.unlock()
+    client.attemptSettle(turn: turn)
+    XCTAssertNil(commit.outcome(), "a partial interim must not be pasted as the whole turn")
+    return commit
+  }
+
+  func testAnInterimAfterAnEarlyFinalWaitsForTheWholeTranscript() {
+    for smart in [true, false] {
+      let client = readyClient(LiveWriteProbe(), vadMode: "hybrid", smart: smart)
+      let commit = turnWithOpenInterim(client)
+      let final = smart ? "Hello there. Send it today." : "Send it today."
+      client.fixtureMessage(["inputTranscription": ["text": final], "turnComplete": true])
+      wait(for: [commit.done], timeout: 2)
+      XCTAssertEqual(text(commit.outcome()), "Hello there. Send it today.")
+      client.shutdown()
+    }
+  }
+
+  func testAnInterimAfterAnEarlyFinalThatIsNeverFinalizedFailsTheLiveTurn() {
+    let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
+    let commit = turnWithOpenInterim(client)
+    client.recoveryForceSettleAge()
+    wait(for: [commit.done], timeout: 2)
+    guard case .failure(let error)? = commit.outcome() else {
+      return XCTFail("a partial transcript must go to the backup route")
+    }
+    XCTAssertEqual((error as NSError).code, -4)
+    client.shutdown()
+  }
+
   func testASmartEditAfterAPauseReplacesTheEarlierText() {
     let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
     client.startNewTurn()

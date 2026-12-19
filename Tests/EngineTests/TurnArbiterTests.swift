@@ -219,6 +219,40 @@ final class TurnArbiterTests: XCTestCase {
     engine.stop()
   }
 
+  func testAClipThatWasNeverMeasuredStaysOnTheMac() throws {
+    var config = EngineConfiguration()
+    config.enableLiveWebSocket = false
+    config.historyEnabled = false
+    config.soundFeedback = false
+    config.duckAudio = false
+    config.keepMicrophoneWarm = true
+    config.micIdleTimeoutSec = 0
+    // Refused before any request, so even a wrong answer here sends nothing.
+    config.geminiModel = "a..b"
+    let engine = DictationEngine(config: config, delivery: .sink { _ in })
+    let recorder = EngineEventRecorder()
+    engine.delegate = recorder
+    let capture = CapturedAudio(
+      pcmData: Data(count: 64_000), duration: 2, chunkCount: 20, capturedBytes: 64_000,
+      peakDb: nil, speechFrames: 100, interrupted: false,
+      finalize: CaptureFinalizeStats(
+        exit: "none", drainMs: 0, trailWaitMs: 0, bankedQuietMs: 0, quietResets: 0,
+        trailPeakDb: nil, noiseFloorDb: nil, quietThresholdDb: nil))
+    engine.sessionQueue.sync {
+      engine.isProcessing = true
+      engine.finishTurn(capture, startTime: ProcessInfo.processInfo.systemUptime)
+      XCTAssertNil(engine.restAttemptStart, "no transcription was attempted")
+    }
+    XCTAssertFalse(engine.isProcessing)
+    let records = recorder.events.compactMap { event -> TurnRecord? in
+      if case .turnSettled(let record) = event { return record }
+      return nil
+    }
+    XCTAssertEqual(records.map(\.outcome), ["empty"])
+    XCTAssertNil(try XCTUnwrap(records.first).peakDb)
+    engine.stop()
+  }
+
   func testWakeAndScreenLockParkUntilStopRemovesTheObservers() {
     let (engine, _) = makeEngine()
     let client = engine.liveClient!

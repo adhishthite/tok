@@ -162,16 +162,29 @@ def validator_model(override: str | None = None) -> str:
 
 def validation_body(model: str, wav: bytes) -> dict:
     body = {
+        "store": False,
         "contents": [{"parts": [
             {"text": "Transcribe this audio verbatim, in its original language and "
              "script. Output only the transcript."},
             {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode()}},
         ]}],
     }
-    # The engine leaves temperature out for the Gemini 4 family (ModelCapabilities.swift).
-    if not (model == "gemini-helium" or model.startswith("gemini-4-")):
+    # Same rules as the engine (ModelCapabilities.swift): the Gemini 4 family takes
+    # cacheControl and no temperature.
+    if model == "gemini-helium" or model.startswith("gemini-4-"):
+        body["cacheControl"] = {"mode": "OFF"}
+    else:
         body["generationConfig"] = {"temperature": 0}
+    if model == "gemini-helium":
+        # A transcript check needs no reasoning, and the default level is HIGH.
+        body["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "MINIMAL"}}
     return body
+
+
+def validation_text(response: dict) -> str:
+    """The transcript in a validator response, without any thought summaries."""
+    parts = response["candidates"][0]["content"].get("parts", [])
+    return "".join(p.get("text", "") for p in parts if p.get("thought") is not True).strip()
 
 
 def post(model: str, body: dict, key: str, timeout: float = 120) -> dict:
@@ -359,10 +372,7 @@ def render(clip: dict, key: str, validate_model: str) -> dict:
         audio.writeframes(pcm.tobytes())
     wav = buffer.getvalue()
 
-    validation = post(validate_model, validation_body(validate_model, wav), key)
-    heard = "".join(
-        p.get("text", "") for p in validation["candidates"][0]["content"].get("parts", [])
-    ).strip()
+    heard = validation_text(post(validate_model, validation_body(validate_model, wav), key))
     speech_s = (offset - onset) / rate
     return {
         **clip,

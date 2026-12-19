@@ -21,6 +21,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var connectedState = false
   var readyState = false
   var connectionID: UInt64 = 0
+  /// The connection epoch whose failure was already handled. One dead socket reports itself
+  /// through its error message, its send and receive callbacks, and its own cancellation, and
+  /// only the first of them counts. Under `lock`.
+  private var failedConnectionID: UInt64?
   var turnID: UInt64 = 0
   var turnOpen = false
   var turnHasAudioGap = false
@@ -263,7 +267,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var serverSegmentEnded = false
   /// Decided once at commit: the text finalized during the hold already covers everything said.
   private var holdFinalIsComplete = false
-  /// Decided once at commit: speech followed that final, so its text alone must not be pasted.
+  /// Decided once at commit: speech followed the latest final, or only interim text covers it, so
+  /// the text so far must not be pasted on its own.
   private var speechAwaitsFinal = false
   var isCommitting: Bool = false
   var hasFiredTurnCompletion: Bool = false
@@ -680,18 +685,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
   /// Ends the current connection after a loss and decides what follows: an idle client parks, a
   /// refused key or setup is retried a bounded number of times and then stops, and an open turn
-  /// reconnects with backoff. `reason` only picks the connection_events kind this reports: the
-  /// deliberate retirement of a SMART session that mixed earlier turns into its text
-  /// ("context_mismatch") is kept apart from every other cause, so a planned retirement does
-  /// not read as a lost connection.
+  /// reconnects with backoff. Every path retires the socket and its timers, and only the first
+  /// report of an epoch's loss is acted on.
+  ///
+  /// `reason` only picks the connection_events kind this reports: the deliberate retirement of a
+  /// SMART session that mixed earlier turns into its text ("context_mismatch") is kept apart
+  /// from every other cause, so a planned retirement does not read as a lost connection.
   func connectionFailed(epoch: UInt64, error: Error, reason: String = "error") {
     lock.lock()
-    // A parked connection is already over. Its send and receive callbacks can both report it.
-    guard epoch == connectionID, !(parked && webSocketTask == nil) else {
+    // A parked or failed connection is already over, whichever callback reports it next.
+    guard epoch == connectionID, epoch != failedConnectionID, !(parked && webSocketTask == nil)
+    else {
       retiredSessions[epoch] = nil
       lock.unlock()
       return
     }
+    failedConnectionID = epoch
     let turnOpenAtFailure = turnOpen
     let socketAgeS =
       sessionEstablishedAt > 0 ? ProcessInfo.processInfo.systemUptime - sessionEstablishedAt : nil
@@ -739,16 +748,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       hasFiredTurnCompletion = true
       isCommitting = false
     }
-    idleParkWorkItem?.cancel()
-    idleParkWorkItem = nil
+    webSocketTask = nil
+    cancelConnectionTimersLocked()
     if !retrySetup { wakingFromPark = false }
     let park =
       !turnOpen && !isCommitting && reconnectEnabled && !authRejected && !setupRejected
     if park { enterParkedLocked() }
-    if stopForSetup { webSocketTask = nil }
     lock.unlock()
 
-    if park || stopForSetup { task?.cancel(with: .goingAway, reason: nil) }
+    task?.cancel(with: .goingAway, reason: nil)
     let kind = Self.lossEventKind(forFailureReason: reason)
     Log.info(
       "WS",
@@ -898,7 +906,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.handleIncomingMessage(message, epoch: epoch)
         self.lock.lock()
         let listening =
-          (self.connectionID == epoch && !self.parked) || self.retiredSessions[epoch] != nil
+          self.webSocketTask === task || self.retiredSessions[epoch] != nil
         self.lock.unlock()
         if listening { self.listenForMessages(task: task, epoch: epoch) }
       case .failure(let error): self.connectionFailed(epoch: epoch, error: error)
@@ -946,7 +954,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     lock.lock()
 
-    guard epoch == connectionID, !parked else {
+    // A message still in flight from a failed socket must not bring its session back.
+    guard epoch == connectionID, epoch != failedConnectionID, !parked else {
       trailingUsage = recordRetiredUsageLocked(json, epoch: epoch)
       lock.unlock()
       if let trailing = trailingUsage { reportTrailingUsage(trailing) }
@@ -1918,6 +1927,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     if let position = holdFinalPosition {
       speechAwaitsFinal = speechTracker.hasSpeech(after: position)
       holdFinalIsComplete = !speechAwaitsFinal
+    } else if usesHybridVad {
+      // Interim text still open at the release is a partial hypothesis of words no final has
+      // covered yet, so it must not settle the turn without an answer to the commit.
+      speechAwaitsFinal = !interimTranscript.isEmpty
     }
     let admitted = admitWritesLocked(frames)
     let terminalWrites = turnWrites
@@ -2174,8 +2187,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     expectedConnection: UInt64? = nil
   ) {
     lock.lock()
-    let busyOrClosed =
-      turnOpen || isCommitting || !reconnectEnabled || webSocketTask == nil
+    // A client waiting out a reconnect backoff has no socket, but it still has to go to sleep.
+    let closed = !reconnectEnabled || (webSocketTask == nil && reconnectWorkItem == nil)
+    let busyOrClosed = turnOpen || isCommitting || closed
     guard !(parking && isShutDown), !(onlyWhenIdle && busyOrClosed),
       expectedConnection == nil || expectedConnection == connectionID
     else {

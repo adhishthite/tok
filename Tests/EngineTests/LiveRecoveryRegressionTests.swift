@@ -19,8 +19,9 @@ final class LiveRecoveryRegressionTests: XCTestCase {
     // Transport callbacks are controlled without opening a network connection.
 
     let startupProbe = LiveWriteProbe()
-    let startupClient = GeminiLiveClient(apiKey: "")
+    let startupClient = GeminiLiveClient(apiKey: "fixture-key")
     startupClient.recoveryFixture(startupProbe)
+    startupClient.connectTransport = { _, _ in }
     startupClient.startNewTurn()
     startupClient.sendAudioChunk(Data([1, 2]))
     startupClient.sendAudioChunk(Data([3, 4]))
@@ -33,6 +34,7 @@ final class LiveRecoveryRegressionTests: XCTestCase {
     check(
       !startupClient.recoveryGap && startupClient.recoveryPending == 3,
       "unsent prefix survives setup failure")
+    startupClient.connect(expectedConnection: startupClient.fixtureConnectionID)
     startupClient.recoveryReady()
     check(
       startupProbe.sent.count == 1 && startupProbe.sent[0].contains("activityStart"),

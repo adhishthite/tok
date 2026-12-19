@@ -116,16 +116,18 @@ final class ConnectionStateClientTests: XCTestCase {
   }
 
   func testConnectionFailureReasonMapsToItsLostKind() {
-    let probe = LiveWriteProbe()
-    let client = GeminiLiveClient(apiKey: "")
-    client.recoveryFixture(probe)
+    let client = GeminiLiveClient(apiKey: "fixture-key")
+    client.fixtureOffline()
     var kinds: [String] = []
     client.onConnectionEvent = { kind, _, _ in kinds.append(kind) }
-    client.connectionFailed(epoch: 0, error: NSError(domain: "fixture", code: 1))
-    check(kinds.last == "lost_error", "the default reason reports lost_error")
-    client.recoveryFixture(probe)
+    client.connect()
     client.connectionFailed(
-      epoch: 0, error: NSError(domain: "fixture", code: 3), reason: "context_mismatch")
+      epoch: client.fixtureConnectionID, error: NSError(domain: "fixture", code: 1))
+    check(kinds.last == "lost_error", "the default reason reports lost_error")
+    client.connect()
+    client.connectionFailed(
+      epoch: client.fixtureConnectionID, error: NSError(domain: "fixture", code: 3),
+      reason: "context_mismatch")
     check(
       kinds.last == "lost_context_mismatch",
       "a retired SMART session reports lost_context_mismatch, not lost_error")
