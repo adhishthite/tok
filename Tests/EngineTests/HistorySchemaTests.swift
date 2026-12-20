@@ -35,9 +35,223 @@ final class HistorySchemaTests: XCTestCase {
 
       XCTAssertEqual(scalarInt(db, "PRAGMA busy_timeout;"), 2000)
       XCTAssertEqual(scalarText(db, "PRAGMA journal_mode;"), "wal")
-      // 2 == SQLITE_PRAGMA synchronous=FULL.
-      XCTAssertEqual(scalarInt(db, "PRAGMA synchronous;"), 2)
+      // 1 == SQLITE_PRAGMA synchronous=NORMAL.
+      XCTAssertEqual(scalarInt(db, "PRAGMA synchronous;"), 1)
     }
+  }
+
+  func testEveryTurnRecordFieldRoundTripsByColumnName() throws {
+    let dir = try makeTempDirectory()
+    var config = EngineConfiguration()
+    config.historyDbPath = dir.appendingPathComponent("history.db").path
+    config.wsEndpointAligned = false
+    config.chunkMs = 123
+    config.silenceFlushMs = 234
+    config.buildId = "build-abc"
+    config.keepMicrophoneWarm = true
+    config.micIdleTimeoutSec = 345
+    config.preRollMs = 456
+    config.postRollMs = 567
+    config.postRollMaxMs = 678
+    config.trailSilenceDb = -42.5
+    let store = HistoryStore(config: config)
+    defer { store.close() }
+
+    let full = TurnRecord(
+      outcome: "success",
+      text: "hello distinct",
+      charCount: 14,
+      wordCount: 2,
+      transport: "Live",
+      model: "model-x",
+      isLiveRoute: true,
+      fallbackReason: "fb-reason",
+      audioSeconds: 1.25,
+      firstTokenMs: 11.5,
+      roundtripMs: 12.5,
+      captureFinalizeMs: 13.5,
+      injectMs: 14.5,
+      totalMs: 15.5,
+      injected: true,
+      inputTokens: 101,
+      outputTokens: 102,
+      tokensMetered: true,
+      costUSD: 0.1234,
+      languageCodes: "en-IN,hi-IN",
+      smartMode: true,
+      vadMode: "tuned",
+      error: "err-note",
+      appBundleId: "com.example.app",
+      appName: "ExampleApp",
+      inputDevice: "Studio Mic",
+      inputTransport: "usb",
+      peakDb: -16.5,
+      speechFrames: 17,
+      settlePath: "ws_final",
+      finishMode: "lock_press",
+      eventQueueMs: 18.5,
+      readyMs: 19.5,
+      deliveryOutcome: "copied",
+      postProcessing: PostProcessingMetrics(
+        status: "completed", model: "pp-model", latencyMs: 20.5, inputTokens: 201,
+        outputTokens: 202, thinkingTokens: 203, costUSD: 0.0567, errorCode: "pp-err",
+        appContextUsed: true),
+      transcriptionCostUSD: 0.0667,
+      captureStartMs: 21.5,
+      firstInterimMs: 22.5,
+      keyDownEpoch: 1000.25,
+      keyUpEpoch: 1002.75,
+      experimentTag: "exp-1",
+      micStateAtKeydown: "warm",
+      msSincePrevCapture: 23.5,
+      prerollMsUsed: 24.5,
+      startingNoticeShown: true,
+      onsetDb: -25.5,
+      finalizeExit: "quiet",
+      finalizeDrainMs: 26.5,
+      trailWaitMs: 27.5,
+      bankedQuietMs: 28.5,
+      quietResets: 29,
+      trailPeakDb: -30.5,
+      noiseFloorDb: -51.5,
+      quietThresholdDb: -39.5,
+      socketStateAtKeydown: "open",
+      socketAgeMs: 31.5,
+      reconnectedDuringTurn: true,
+      hedgeFired: true,
+      hedgeWinner: "rest",
+      commitToLastSendMs: 32.5,
+      commitToFirstMsgMs: 33.5,
+      commitToFinalMs: 34.5,
+      commitToTurnCompleteMs: 35.5)
+
+    // Also verify minimal defaulted initializer works.
+    let minimal = TurnRecord(outcome: "empty")
+    store.record(full)
+    store.record(minimal)
+    store.queue.sync {}
+
+    let boundColumns = Set(HistoryStore.transcriptionBindings.map(\.column))
+    XCTAssertEqual(boundColumns.count, HistoryStore.transcriptionBindings.count)
+    XCTAssertEqual(boundColumns, HistorySchema.requiredTranscriptionColumnNames.subtracting(["id"]))
+
+    let db = try openSQLite(config.historyDbPath)
+    defer { sqlite3_close(db) }
+    var stmt: OpaquePointer?
+    XCTAssertEqual(
+      sqlite3_prepare_v2(db, "SELECT * FROM transcriptions ORDER BY id LIMIT 1;", -1, &stmt, nil),
+      SQLITE_OK)
+    defer { sqlite3_finalize(stmt) }
+    XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+
+    var byName: [String: Int32] = [:]
+    for i in 0..<sqlite3_column_count(stmt) {
+      byName[String(cString: sqlite3_column_name(stmt, i))] = i
+    }
+    XCTAssertEqual(Set(byName.keys), HistorySchema.requiredTranscriptionColumnNames)
+
+    func text(_ col: String) -> String? {
+      let i = byName[col]!
+      return sqlite3_column_type(stmt, i) == SQLITE_NULL
+        ? nil : String(cString: sqlite3_column_text(stmt, i))
+    }
+    func dbl(_ col: String) -> Double? {
+      let i = byName[col]!
+      return sqlite3_column_type(stmt, i) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, i)
+    }
+    func int(_ col: String) -> Int? {
+      let i = byName[col]!
+      return sqlite3_column_type(stmt, i) == SQLITE_NULL
+        ? nil : Int(sqlite3_column_int64(stmt, i))
+    }
+
+    XCTAssertEqual(int("id"), 1)
+    XCTAssertNotNil(text("ts_utc"))
+    XCTAssertNotNil(dbl("ts_epoch"))
+    XCTAssertNotNil(text("session_id"))
+    XCTAssertEqual(text("outcome"), "success")
+    XCTAssertEqual(text("text"), "hello distinct")
+    XCTAssertEqual(int("char_count"), 14)
+    XCTAssertEqual(int("word_count"), 2)
+    XCTAssertEqual(text("transport"), "Live")
+    XCTAssertEqual(text("model"), "model-x")
+    XCTAssertEqual(int("is_live_route"), 1)
+    XCTAssertEqual(text("fallback_reason"), "fb-reason")
+    XCTAssertEqual(dbl("audio_seconds"), 1.25)
+    XCTAssertEqual(dbl("first_token_ms"), 11.5)
+    XCTAssertEqual(dbl("roundtrip_ms"), 12.5)
+    XCTAssertEqual(dbl("capture_finalize_ms"), 13.5)
+    XCTAssertEqual(dbl("inject_ms"), 14.5)
+    XCTAssertEqual(dbl("total_ms"), 15.5)
+    XCTAssertEqual(int("injected"), 1)
+    XCTAssertEqual(int("input_tokens"), 101)
+    XCTAssertEqual(int("output_tokens"), 102)
+    XCTAssertEqual(int("tokens_metered"), 1)
+    XCTAssertEqual(dbl("cost_usd"), 0.1234)
+    XCTAssertEqual(text("language_codes"), "en-IN,hi-IN")
+    XCTAssertEqual(int("smart_mode"), 1)
+    XCTAssertEqual(text("vad_mode"), "tuned")
+    XCTAssertEqual(text("error"), "err-note")
+    XCTAssertEqual(text("app_bundle_id"), "com.example.app")
+    XCTAssertEqual(text("app_name"), "ExampleApp")
+    XCTAssertEqual(dbl("peak_db"), -16.5)
+    XCTAssertEqual(int("speech_frames"), 17)
+    XCTAssertEqual(text("settle_path"), "ws_final")
+    XCTAssertEqual(int("endpoint_aligned"), 0)
+    XCTAssertEqual(int("chunk_ms"), 123)
+    XCTAssertEqual(int("silence_flush_ms"), 234)
+    XCTAssertEqual(text("build_id"), "build-abc")
+    XCTAssertEqual(text("input_device"), "Studio Mic")
+    XCTAssertEqual(text("input_transport"), "usb")
+    XCTAssertEqual(text("finish_mode"), "lock_press")
+    XCTAssertEqual(dbl("event_queue_ms"), 18.5)
+    XCTAssertEqual(dbl("ready_ms"), 19.5)
+    XCTAssertEqual(text("delivery_outcome"), "copied")
+    XCTAssertEqual(dbl("capture_start_ms"), 21.5)
+    XCTAssertEqual(dbl("first_interim_ms"), 22.5)
+    XCTAssertEqual(dbl("key_down_epoch"), 1000.25)
+    XCTAssertEqual(dbl("key_up_epoch"), 1002.75)
+    XCTAssertEqual(int("keep_mic_warm"), 1)
+    XCTAssertEqual(int("mic_idle_timeout_s"), 345)
+    XCTAssertEqual(int("pre_roll_ms"), 456)
+    XCTAssertEqual(int("post_roll_ms"), 567)
+    XCTAssertEqual(int("post_roll_max_ms"), 678)
+    XCTAssertEqual(dbl("trail_silence_db"), -42.5)
+    XCTAssertEqual(text("experiment_tag"), "exp-1")
+    XCTAssertEqual(text("mic_state_at_keydown"), "warm")
+    XCTAssertEqual(dbl("ms_since_prev_capture"), 23.5)
+    XCTAssertEqual(dbl("preroll_ms_used"), 24.5)
+    XCTAssertEqual(int("starting_notice_shown"), 1)
+    XCTAssertEqual(dbl("onset_db"), -25.5)
+    XCTAssertEqual(text("finalize_exit"), "quiet")
+    XCTAssertEqual(dbl("finalize_drain_ms"), 26.5)
+    XCTAssertEqual(dbl("trail_wait_ms"), 27.5)
+    XCTAssertEqual(dbl("banked_quiet_ms"), 28.5)
+    XCTAssertEqual(int("quiet_resets"), 29)
+    XCTAssertEqual(dbl("trail_peak_db"), -30.5)
+    XCTAssertEqual(dbl("noise_floor_db"), -51.5)
+    XCTAssertEqual(text("socket_state_at_keydown"), "open")
+    XCTAssertEqual(dbl("socket_age_ms"), 31.5)
+    XCTAssertEqual(int("reconnected_during_turn"), 1)
+    XCTAssertEqual(int("hedge_fired"), 1)
+    XCTAssertEqual(text("hedge_winner"), "rest")
+    XCTAssertEqual(dbl("commit_to_last_send_ms"), 32.5)
+    XCTAssertEqual(dbl("commit_to_first_msg_ms"), 33.5)
+    XCTAssertEqual(dbl("commit_to_final_ms"), 34.5)
+    XCTAssertEqual(dbl("commit_to_turn_complete_ms"), 35.5)
+    XCTAssertEqual(dbl("quiet_threshold_db"), -39.5)
+    XCTAssertEqual(text("post_process_status"), "completed")
+    XCTAssertEqual(text("post_process_model"), "pp-model")
+    XCTAssertEqual(dbl("post_process_ms"), 20.5)
+    XCTAssertEqual(int("post_process_input_tokens"), 201)
+    XCTAssertEqual(int("post_process_output_tokens"), 202)
+    XCTAssertEqual(int("post_process_thinking_tokens"), 203)
+    XCTAssertEqual(dbl("post_process_cost_usd"), 0.0567)
+    XCTAssertEqual(text("post_process_error"), "pp-err")
+    XCTAssertEqual(int("post_process_app_context"), 1)
+    XCTAssertEqual(dbl("transcription_cost_usd"), 0.0667)
+
+    XCTAssertEqual(scalarText(db, "SELECT outcome FROM transcriptions WHERE id = 2;"), "empty")
   }
 
   func testPartialLegacyDatabaseMigratesWithoutLosingRows() async throws {
@@ -275,6 +489,46 @@ final class HistorySchemaTests: XCTestCase {
     try sidecars.removeIfUnchanged()
     XCTAssertEqual(try Data(contentsOf: wal), new)
     XCTAssertFalse(FileManager.default.fileExists(atPath: shm.path))
+  }
+
+  func testAWriteCapturesSidecarsThatWereMissingAtOpen() throws {
+    let path = try makeTempDirectory().appendingPathComponent("history.db").path
+    let replacement = path + ".replacement"
+    let connection = SQLiteConnection(path: path)
+    let db = try XCTUnwrap(try connection.open(create: true, readOnlyAllowed: false))
+    XCTAssertEqual(connection.run(db, "CREATE TABLE items (id INTEGER)"), SQLITE_DONE)
+    // Forget the journal, which leaves the state of an open that found no sidecars.
+    connection.clearSidecarsIfUnchanged()
+    XCTAssertEqual(connection.run(db, "INSERT INTO items VALUES (1)"), SQLITE_DONE)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: path + "-wal"))
+
+    execute(replacement, ["CREATE TABLE items (id INTEGER)"])
+    XCTAssertEqual(rename(replacement, path), 0)
+    XCTAssertTrue(connection.validateIdentity().invalidated)
+    for suffix in ["-wal", "-shm"] {
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: path + suffix),
+        "\(suffix) of the old database must not be replayed into its replacement")
+    }
+  }
+
+  func testAWriteNeverAdoptsTheSidecarsOfAReplacement() throws {
+    let path = try makeTempDirectory().appendingPathComponent("history.db").path
+    let replacement = path + ".replacement"
+    let connection = SQLiteConnection(path: path)
+    let db = try XCTUnwrap(try connection.open(create: true, readOnlyAllowed: false))
+    XCTAssertEqual(connection.run(db, "CREATE TABLE items (id INTEGER)"), SQLITE_DONE)
+    connection.clearSidecarsIfUnchanged()
+    execute(replacement, ["CREATE TABLE items (id INTEGER)"])
+    XCTAssertEqual(rename(replacement, path), 0)
+    let wal = URL(fileURLWithPath: path + "-wal")
+    try FileManager.default.removeItem(at: wal)
+    let theirs = Data("replacement journal".utf8)
+    try theirs.write(to: wal)
+
+    connection.captureSidecars()
+    XCTAssertTrue(connection.validateIdentity().invalidated)
+    XCTAssertEqual(try Data(contentsOf: wal), theirs)
   }
 
   func testRepositoryReopensWhenDatabaseFileIsReplacedOrDeleted() async throws {

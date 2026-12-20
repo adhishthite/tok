@@ -11,7 +11,7 @@ import XCTest
 extension FloatingHUD {
   func fixtureCheck() {
     showError(message: "Microphone interrupted. Try again.")
-    XCTAssertTrue(shownTarget && notchPanel.isVisible, "error opens previously hidden HUD")
+    XCTAssertTrue(shownTarget && hostPanel.isVisible, "error opens previously hidden HUD")
     showStarting()
     XCTAssertTrue(hideWorkItem?.isCancelled == true, "startup cancels old error hide timer")
     XCTAssertTrue(currentTranscriptText == "Getting ready…", "startup shows readiness message")
@@ -40,15 +40,8 @@ extension FloatingHUD {
     applyFrame()
     showSuccess(text: "Deployment ready for review.")
     hostView.displayIfNeeded()
-    if let bitmap = hostView.bitmapImageRepForCachingDisplay(in: hostView.bounds) {
-      hostView.cacheDisplay(in: hostView.bounds, to: bitmap)
-      if let png = bitmap.representation(using: .png, properties: [:]) {
-        try? png.write(to: URL(fileURLWithPath: "/tmp/tok-hud-check.png"))
-      }
-    }
     hideWorkItem?.cancel()
     hostPanel.orderOut(nil)
-    notchPanel.orderOut(nil)
     stopTick()
   }
 }

@@ -4,15 +4,44 @@
 import Foundation
 import SQLite3
 
+public struct VocabularySuggestion: Identifiable, Sendable {
+  public let line: String
+  public let reason: String
+  public var id: String { line.lowercased() }
+}
+
+public enum VocabularyAnalysisError: LocalizedError {
+  case noAPIKey
+  case historyUnavailable
+  case insufficientHistory
+  case invalidModel
+  case invalidResponse
+  case http(Int)
+  public var errorDescription: String? {
+    switch self {
+    case .noAPIKey: "Add an API key in Settings before requesting suggestions."
+    case .historyUnavailable: "Could not read history. Check the history location in Settings."
+    case .insufficientHistory: "Save at least five dictations before requesting suggestions."
+    case .invalidModel: "Choose a text model for vocabulary analysis in Settings."
+    case .invalidResponse: "Gemini did not return usable suggestions. Try again later."
+    case .http(let status):
+      "Gemini returned HTTP \(status). Check your connection and API settings."
+    }
+  }
+}
+
 public enum VocabularyAnalyzer {
+  struct Row: Sendable {
+    let (ts, app, text): (Double, String, String)
+  }
+  struct ObservedCorrection: Sendable {
+    let (ts, wrong, right, app): (Double, String, String, String)
+  }
   @concurrent public static func analyze(configuration config: EngineConfiguration, days: Int = 30)
     async throws -> [VocabularySuggestion]
   {
     guard !config.geminiApiKey.isEmpty else { throw VocabularyAnalysisError.noAPIKey }
-    let path = NSString(
-      string: config.historyDbPath.isEmpty
-        ? "~/Library/Application Support/Tok/history.db" : config.historyDbPath
-    ).expandingTildeInPath
+    let path = HistoryStore.resolvedPath(config)
     let model = analysisModel(config)
     guard GeminiEndpoint.isValidModelID(model), ModelCapabilities.allowsCleanupAndAnalysis(model)
     else { throw VocabularyAnalysisError.invalidModel }
@@ -23,12 +52,8 @@ public enum VocabularyAnalyzer {
       rows: rows, pairs: findRetryPairs(rows), observed: observed, config: config)
     let raw = try await requestAnalysis(prompt: prompt, model: model, config: config)
     try Task.checkCancellation()
-    var known = Set(config.customVocabulary.map { $0.lowercased() })
-    for rule in config.replacementRules {
-      known.insert(rule.wrong.lowercased())
-      known.insert(rule.right.lowercased())
-    }
-    return parseSuggestions(raw: raw, known: known)
+    let terms = config.customVocabulary + config.replacementRules.flatMap { [$0.wrong, $0.right] }
+    return parseSuggestions(raw: raw, known: Set(terms.map { $0.lowercased() }))
   }
   private static func validComponent(_ value: String) -> Bool {
     !value.isEmpty && !value.hasPrefix("#") && !value.contains("=>") && !value.contains(",")
@@ -37,19 +62,12 @@ public enum VocabularyAnalyzer {
   static func analysisModel(_ config: EngineConfiguration) -> String {
     config.analyzeModel.isEmpty ? ModelCatalog.defaultAnalyzeModel : config.analyzeModel
   }
-
   static func makeRequest(prompt: String, model: String, config: EngineConfiguration) throws
     -> URLRequest
   {
     guard let url = GeminiEndpoint.generateContentURL(for: model),
       ModelCapabilities.allowsCleanupAndAnalysis(model)
     else { throw VocabularyAnalysisError.invalidModel }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue(config.geminiApiKey, forHTTPHeaderField: "x-goog-api-key")
-    request.timeoutInterval = 30
-
     func arraySchema(fields: [String], limit: Int) -> [String: Any] {
       [
         "type": "array", "maxItems": limit,
@@ -59,21 +77,16 @@ public enum VocabularyAnalyzer {
         ] as [String: Any],
       ]
     }
-
+    let schema: [String: Any] = [
+      "type": "object", "required": ["vocabulary", "replacements"],
+      "properties": [
+        "vocabulary": arraySchema(fields: ["term", "reason"], limit: 15),
+        "replacements": arraySchema(fields: ["wrong", "right", "reason"], limit: 10),
+      ],
+    ]
     var generation: [String: Any] = [
       "maxOutputTokens": ModelCapabilities.recommendedMaxOutputTokens(model),
-      "responseFormat": [
-        "text": [
-          "mimeType": "APPLICATION_JSON",
-          "schema": [
-            "type": "object", "required": ["vocabulary", "replacements"],
-            "properties": [
-              "vocabulary": arraySchema(fields: ["term", "reason"], limit: 15),
-              "replacements": arraySchema(fields: ["wrong", "right", "reason"], limit: 10),
-            ],
-          ] as [String: Any],
-        ]
-      ],
+      "responseFormat": ["text": ["mimeType": "APPLICATION_JSON", "schema": schema]],
     ]
     if !ModelCapabilities.isGemini4Family(model) { generation["temperature"] = 0.2 }
     if let level = ModelCapabilities.defaultAnalyzeThinkingLevel(model) {
@@ -85,12 +98,12 @@ public enum VocabularyAnalyzer {
       "generationConfig": generation,
     ]
     if ModelCapabilities.supportsCacheControl(model) { body["cacheControl"] = ["mode": "OFF"] }
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-    return request
+    return try GeminiHTTPClient.makeRequest(
+      url: url, method: "POST", apiKey: config.geminiApiKey,
+      timeout: 30, contentType: "application/json",
+      httpBody: JSONSerialization.data(withJSONObject: body))
   }
-
   private static let session = PostProcessingRedirectPolicy.makeSession(resourceTimeout: 45)
-
   private static func requestAnalysis(prompt: String, model: String, config: EngineConfiguration)
     async throws -> [String: Any]
   {
@@ -104,7 +117,6 @@ public enum VocabularyAnalyzer {
     }
     return try decodeResponse(data)
   }
-
   static func decodeResponse(_ data: Data) throws -> [String: Any] {
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { throw VocabularyAnalysisError.invalidResponse }
@@ -119,190 +131,97 @@ public enum VocabularyAnalyzer {
     else { throw VocabularyAnalysisError.invalidResponse }
     return result
   }
-
   static func openHistory(dbPath: String) throws -> OpaquePointer {
-    if let db = openHistory(dbPath: dbPath, flags: SQLITE_OPEN_READONLY) { return db }
-
-    // Read-only WAL access can fail on the first read when either sidecar is missing.
-    // Allow SQLite to create the sidecars, with statement-level writes disabled.
-    let files = FileManager.default
-    if !files.fileExists(atPath: dbPath + "-wal") || !files.fileExists(atPath: dbPath + "-shm"),
-      let db = openHistory(dbPath: dbPath, flags: SQLITE_OPEN_READWRITE)
-    {
-      return db
-    }
-    throw VocabularyAnalysisError.historyUnavailable
-  }
-
-  private static func openHistory(dbPath: String, flags: Int32) -> OpaquePointer? {
-    var handle: OpaquePointer?
-    guard sqlite3_open_v2(dbPath, &handle, flags, nil) == SQLITE_OK, let db = handle else {
-      if let handle { sqlite3_close(handle) }
-      return nil
-    }
-    guard
-      sqlite3_exec(
-        db, "PRAGMA busy_timeout=2000; PRAGMA query_only=ON; SELECT count(*) FROM sqlite_schema;",
-        nil, nil, nil) == SQLITE_OK
-    else {
-      sqlite3_close(db)
-      return nil
+    guard let db = SQLiteConnection.openReadOnlyQuery(path: dbPath) else {
+      throw VocabularyAnalysisError.historyUnavailable
     }
     return db
   }
-
   static func loadHistory(dbPath: String, days: Int) throws -> ([Row], [ObservedCorrection]) {
     let db = try openHistory(dbPath: dbPath)
     defer { sqlite3_close(db) }
-    return (try loadRows(db: db, days: days), loadCorrections(db: db, days: days))
-  }
-
-  private static func loadRows(db: OpaquePointer, days: Int) throws -> [Row] {
-    let sql = """
+    let since = SQLiteValue.double(Date().timeIntervalSince1970 - Double(days) * 86400)
+    func prepare(_ sql: String) -> OpaquePointer? {
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+      since.bind(to: stmt, index: 1)
+      return stmt
+    }
+    let query = """
       SELECT ts_epoch, app_name, text FROM transcriptions
-      WHERE outcome = 'success' AND text IS NOT NULL AND length(trim(text)) > 0 AND ts_epoch >= ?
+      WHERE outcome='success' AND length(trim(text)) > 0 AND ts_epoch >= ?
       ORDER BY ts_epoch DESC LIMIT 500
       """
-    var stmt: OpaquePointer?
-    if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
-      // Legacy DB predating the app_name column: its ALTER runs on the app's write
-      // path, which may not have happened since upgrading. Analyze without app context
-      // rather than failing (NULL keeps the column indices aligned).
-      sqlite3_finalize(stmt)
-      stmt = nil
-      let legacySql = """
-        SELECT ts_epoch, NULL, text FROM transcriptions
-        WHERE outcome = 'success' AND text IS NOT NULL AND length(trim(text)) > 0 AND ts_epoch >= ?
-        ORDER BY ts_epoch DESC LIMIT 500
-        """
-      guard sqlite3_prepare_v2(db, legacySql, -1, &stmt, nil) == SQLITE_OK else {
-        Log.error("ANALYZE", "Failed to query history: \(String(cString: sqlite3_errmsg(db)))")
-        sqlite3_finalize(stmt)
-        throw VocabularyAnalysisError.historyUnavailable
-      }
+    // Older databases predate app_name and the corrections table.
+    guard
+      let stmt = prepare(query) ?? prepare(query.replacingOccurrences(of: "app_name", with: "NULL"))
+    else {
+      Log.error("ANALYZE", "Failed to query history: \(SQLiteConnection.lastError(db))")
+      throw VocabularyAnalysisError.historyUnavailable
     }
     defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - Double(days) * 86400.0)
-
-    // Cap the payload so a heavy month of dictation cannot balloon one analysis call;
-    // rows are newest-first, so what gets dropped is the oldest history.
-    var results: [Row] = []
+    var rows: [Row] = []
     var budget = 300_000
     while sqlite3_step(stmt) == SQLITE_ROW {
-      guard let cText = sqlite3_column_text(stmt, 2) else { continue }
-      let text = String(cString: cText)
-      if text.count > budget {
+      guard let bytes = sqlite3_column_text(stmt, 2) else { continue }
+      let text = String(cString: bytes)
+      budget -= text.count
+      if budget < 0 {
         Log.warn(
           "ANALYZE",
-          "Payload cap reached - older transcripts beyond \(results.count) rows were dropped.")
+          "Payload cap reached - older transcripts beyond \(rows.count) rows were dropped.")
         break
       }
-      budget -= text.count
-      let ts = sqlite3_column_double(stmt, 0)
-      let app = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-      results.append(Row(ts: ts, app: app, text: text))
+      rows.append(
+        .init(ts: sqlite3_column_double(stmt, 0), app: SQLiteConnection.text(stmt, 1), text: text))
     }
-    return results
-  }
-
-  // Lenient companion to loadRows: the corrections table only exists once
-  // LEARN_CORRECTIONS has run, so a failed prepare on an older DB is expected silence,
-  // not an error.
-  private static func loadCorrections(db: OpaquePointer, days: Int) -> [ObservedCorrection] {
-    let sql = """
-      SELECT ts_epoch, wrong_text, right_text, app_name FROM corrections
-      WHERE ts_epoch >= ? ORDER BY ts_epoch DESC LIMIT 200
-      """
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-      sqlite3_finalize(stmt)
-      return []
-    }
-    defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970 - Double(days) * 86400.0)
-
-    var results: [ObservedCorrection] = []
-    while sqlite3_step(stmt) == SQLITE_ROW {
-      guard let cWrong = sqlite3_column_text(stmt, 1), let cRight = sqlite3_column_text(stmt, 2)
-      else { continue }
-      let app = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
-      results.append(
-        ObservedCorrection(
-          ts: sqlite3_column_double(stmt, 0),
-          wrong: String(cString: cWrong),
-          right: String(cString: cRight),
-          app: app
-        ))
-    }
-    return results
-  }
-
-  // A near-identical dictation seconds after another usually means the user re-said a
-  // mangled turn: the differing words are direct correction evidence. This pass is pure
-  // recall over adjacent rows (rows arrive newest-first); the model judges whether each
-  // pair is a correction or merely similar content.
-  static func findRetryPairs(_ rows: [Row]) -> [(older: Row, newer: Row)] {
-    var pairs: [(older: Row, newer: Row)] = []
-    for i in 0..<rows.count where i + 1 < rows.count {
-      let newer = rows[i]
-      let older = rows[i + 1]
-      guard newer.ts - older.ts <= 120.0 else { continue }
-      let a = tokenSet(older.text)
-      let b = tokenSet(newer.text)
-      guard !a.isEmpty, !b.isEmpty, a != b else { continue }
-      let jaccard = Double(a.intersection(b).count) / Double(a.union(b).count)
-      if jaccard >= 0.5 {
-        pairs.append((older, newer))
+    var pairs: [ObservedCorrection] = []
+    let sql =
+      "SELECT ts_epoch, wrong_text, right_text, app_name FROM corrections WHERE ts_epoch >= ? ORDER BY ts_epoch DESC LIMIT 200"
+    if let pair = prepare(sql) {
+      defer { sqlite3_finalize(pair) }
+      while sqlite3_step(pair) == SQLITE_ROW {
+        guard let wrong = SQLiteConnection.optionalText(pair, 1),
+          let right = SQLiteConnection.optionalText(pair, 2)
+        else { continue }
+        pairs.append(
+          .init(
+            ts: sqlite3_column_double(pair, 0), wrong: wrong, right: right,
+            app: SQLiteConnection.text(pair, 3)))
       }
     }
-    return pairs
+    return (rows, pairs)
   }
-
+  static func findRetryPairs(_ rows: [Row]) -> [(older: Row, newer: Row)] {
+    zip(rows.dropFirst(), rows).filter { older, newer in
+      guard newer.ts - older.ts <= 120 else { return false }
+      let (a, b) = (tokenSet(older.text), tokenSet(newer.text))
+      return a != b && 2 * a.intersection(b).count >= a.union(b).count
+    }
+  }
   private static func tokenSet(_ text: String) -> Set<String> {
     Set(text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
   }
-
-  // Internal, not private: VocabularySuggestionTests asserts the built prompt
-  // carries no timestamp pattern (audit F32).
+  // Internal for tests verifying no timestamps leave the device.
   static func buildPrompt(
     rows: [Row], pairs: [(older: Row, newer: Row)], observed: [ObservedCorrection],
     config: EngineConfiguration
   ) -> String {
-    var existing: [String] = config.customVocabulary
-    existing.append(contentsOf: config.replacementRules.map { "\($0.wrong) => \($0.right)" })
-    let existingBlock = existing.isEmpty ? "(none)" : existing.joined(separator: "\n")
-
-    // Audit F32: timestamps add no value to term suggestions (re-dictation pairs
-    // are already found locally by findRetryPairs, above) and were sent to Gemini
-    // without disclosure. Only the app name goes out, and PRIVACY.md and the
-    // VocabularyView confirmation both now say so.
-    let transcriptBlock = rows.map { row in
-      let app = row.app.isEmpty ? "?" : row.app
-      return "[\(app)] \(row.text)"
-    }.joined(separator: "\n")
-
-    // Cap the pair block: pairs duplicate transcript text, and 20 is already far more
-    // correction evidence than one session needs.
-    let pairBlock =
-      pairs.isEmpty
-      ? "(none)"
-      : pairs.prefix(20).map { p in
-        "A: \(p.older.text)\nB: \(p.newer.text)"
-      }.joined(separator: "\n---\n")
-
+    func block(_ items: [String], _ separator: String = "\n") -> String {
+      items.isEmpty ? "(none)" : items.joined(separator: separator)
+    }
+    func app(_ name: String) -> String { name.isEmpty ? "?" : name }
+    let existingBlock = block(
+      config.customVocabulary + config.replacementRules.map { "\($0.wrong) => \($0.right)" })
+    let transcriptBlock = rows.map { "[\(app($0.app))] \($0.text)" }.joined(separator: "\n")
+    let pairBlock = block(
+      pairs.prefix(20).map { "A: \($0.older.text)\nB: \($0.newer.text)" }, "\n---\n")
     let contextBlock =
       config.analyzeContext.isEmpty
       ? ""
       : "\nABOUT THE USER (use this to judge what a garbled phrase plausibly meant):\n\(config.analyzeContext)\n"
-
-    let observedBlock =
-      observed.isEmpty
-      ? "(none)"
-      : observed.map { c in
-        let app = c.app.isEmpty ? "?" : c.app
-        return "\"\(c.wrong)\" -> \"\(c.right)\" (\(app))"
-      }.joined(separator: "\n")
-
+    let observedBlock = block(
+      observed.map { "\"\($0.wrong)\" -> \"\($0.right)\" (\(app($0.app)))" })
     return """
       You are analyzing a user's voice-dictation history to improve their speech-to-text setup.
       Below are their recent transcriptions (newest first, each prefixed with the app dictated into), their EXISTING custom vocabulary, and detected re-dictation pairs.
@@ -341,42 +260,27 @@ public enum VocabularyAnalyzer {
   }
 
   static func parseSuggestions(raw: [String: Any], known: Set<String>) -> [VocabularySuggestion] {
-    var suggestions: [VocabularySuggestion] = []
-    var seen = Set<String>()
-
-    if let vocab = raw["vocabulary"] as? [[String: Any]] {
-      for entry in vocab.prefix(15) {
-        guard
-          let term = (entry["term"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          validComponent(term), term.count <= 60
-        else { continue }
-        let key = term.lowercased()
-        if known.contains(key) || seen.contains(key) { continue }
-        seen.insert(key)
-        let reason = (entry["reason"] as? String) ?? ""
-        suggestions.append(VocabularySuggestion(line: term, reason: reason))
+    var seen = known
+    func entries(_ key: String, limit: Int, fields: [String]) -> [VocabularySuggestion] {
+      let rows = raw[key] as? [[String: Any]] ?? []
+      return rows.prefix(limit).compactMap { row in
+        let parts = fields.compactMap {
+          (row[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard parts.count == fields.count, parts.allSatisfy(validComponent), let first = parts.first
+        else { return nil }
+        if fields.count == 1 {
+          guard first.count <= 60 else { return nil }
+        } else {
+          guard first.lowercased() != parts[1].lowercased(),
+            parts.allSatisfy({ $0.count <= 80 && $0.split(separator: " ").count <= 4 })
+          else { return nil }
+        }
+        guard seen.insert(first.lowercased()).inserted else { return nil }
+        return .init(line: parts.joined(separator: " => "), reason: row["reason"] as? String ?? "")
       }
     }
-    if let rules = raw["replacements"] as? [[String: Any]] {
-      for entry in rules.prefix(10) {
-        guard
-          let wrong = (entry["wrong"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          let right = (entry["right"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          validComponent(wrong), validComponent(right), wrong.lowercased() != right.lowercased(),
-          wrong.count <= 80, right.count <= 80,
-          // Wispr Flow-style phrase cap: long rules are almost never a true
-          // misrecognition and fire too broadly to be safe.
-          wrong.split(separator: " ").count <= 4, right.split(separator: " ").count <= 4,
-          !wrong.contains("=>"), !right.contains("=>")
-        else { continue }
-        let key = wrong.lowercased()
-        if known.contains(key) || seen.contains(key) { continue }
-        seen.insert(key)
-        let reason = (entry["reason"] as? String) ?? ""
-        suggestions.append(VocabularySuggestion(line: "\(wrong) => \(right)", reason: reason))
-      }
-    }
-    return suggestions
+    return entries("vocabulary", limit: 15, fields: ["term"])
+      + entries("replacements", limit: 10, fields: ["wrong", "right"])
   }
-
 }

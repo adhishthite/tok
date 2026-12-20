@@ -317,6 +317,7 @@ final class LiveSessionResetTests: XCTestCase {
     // that follows a heuristic finish is dropped because reconnects are stopped.
     client.recoveryForceSettleAge()
     XCTAssertEqual(delivered, "late words")
+    client.settleQueue.sync {}
     XCTAssertEqual(kinds(), eventsAtStop, "no connect after the stop")
     XCTAssertEqual(connectionID(client), epoch)
     client.shutdown()
@@ -788,6 +789,585 @@ final class LiveSessionResetTests: XCTestCase {
       "inputTranscription": ["text": "Hello world. Send it, then file it."], "turnComplete": true,
     ])
     XCTAssertEqual(second, "Send it, then file it.")
+    client.shutdown()
+  }
+
+  // MARK: attemptSettle ordering
+
+  func testAttemptSettleDeliversCompletionBeforeReconnecting() {
+    let (client, kinds) = offlineClient(smart: false)
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    let before = connectionID(client)
+    var epochAtCallback: UInt64?
+    var eventsAtCallback: [String] = []
+    client.fixtureOpen()
+    client.fixtureCompletion { _ in
+      epochAtCallback = self.connectionID(client)
+      eventsAtCallback = kinds()
+    }
+    client.fixtureMessage(["inputTranscription": ["text": "Heuristic words."]])
+    client.recoveryForceSettleAge()
+    XCTAssertEqual(epochAtCallback, before, "completion runs before reconnect")
+    XCTAssertEqual(eventsAtCallback, ["connect_startup"])
+    client.settleQueue.sync {}
+    XCTAssertEqual(connectionID(client), before &+ 1)
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+    client.shutdown()
+  }
+
+  func testImmediateKeyDownAfterAttemptSettleRotatesBeforeOpening() {
+    let (client, kinds) = offlineClient(smart: false)
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    let before = connectionID(client)
+    let release = holdSettleQueue(client)
+    client.fixtureOpen()
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Heuristic words."]])
+    client.recoveryForceSettleAge()
+    XCTAssertEqual(connectionID(client), before)
+    // Immediate re-press before queued async reset runs must still get a clean socket.
+    client.startNewTurn()
+    XCTAssertEqual(connectionID(client), before &+ 1)
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+    release()
+    client.settleQueue.sync {}
+    XCTAssertEqual(connectionID(client), before &+ 1, "stale queued reset is dropped")
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+    client.shutdown()
+  }
+
+  // MARK: Lenient Decodable message unpacking
+
+  func testLenientDecodingToleratesMissingNullWrongTypedAndUnknownFields() {
+    let (client, _) = offlineClient(smart: false)
+    client.connect(reason: "startup")
+    // Unknown fields and wrong-typed usageMetadata do not stop setup.
+    client.fixtureServerMessage([
+      "setupComplete": [:],
+      "unknownTopLevel": [1, 2, 3],
+      "usageMetadata": [
+        "promptTokenCount": "not-an-int",
+        "responseTokenCount": 7,
+        "candidatesTokenCount": true,
+        "extraKey": ["nested": 1],
+      ],
+    ])
+    XCTAssertTrue(client.isReady)
+
+    // Non-object error is ignored; non-object serverContent is ignored.
+    client.fixtureServerMessage(["error": "wrong-type", "serverContent": 123])
+    XCTAssertTrue(client.isReady)
+
+    // modelTurn.parts skips malformed elements while keeping valid text parts.
+    client.fixtureOpen()
+    client.fixtureServerMessage([
+      "serverContent": [
+        "modelTurn": [
+          "parts": ["bad", 42, NSNull(), ["text": 99], ["text": "Hello "], ["text": "world"]]
+        ],
+        "turnComplete": false,
+      ]
+    ])
+    XCTAssertEqual(client.fixtureText(), "Hello world")
+
+    var completed: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { completed = value.text } }
+    client.fixtureServerMessage([
+      "serverContent": [
+        "outputTranscription": ["text": "!", "extra": true],
+        "generationComplete": true,
+      ]
+    ])
+    XCTAssertEqual(completed, "Hello world!")
+
+    // Non-object inputTranscription does not trigger authoritative empty final.
+    client.fixtureOpen()
+    client.fixtureMessage(["inputTranscription": ["text": "Keep me."]])
+    client.fixtureMessage(["inputTranscription": NSNull()])
+    XCTAssertEqual(client.fixtureText(), "Keep me.")
+
+    client.shutdown()
+  }
+
+  func testExplicitNullNeverSetsAProtocolMarker() {
+    let (client, _) = offlineClient(smart: false)
+    client.connect(reason: "startup")
+    client.fixtureServerMessage(["setupComplete": NSNull()])
+    XCTAssertFalse(client.isReady, "null setupComplete is an unset field")
+    client.fixtureServerMessage(["setupComplete": [:]])
+    XCTAssertTrue(client.isReady)
+
+    client.fixtureServerMessage(["goAway": NSNull()])
+    XCTAssertTrue(client.isReady, "null goAway does not park an idle session")
+    XCTAssertFalse(deferredRotation(client))
+
+    client.fixtureOpen()
+    var results = 0
+    client.fixtureCompletion { _ in results += 1 }
+    client.fixtureMessage([
+      "inputTranscription": ["text": "Still talking."],
+      "turnComplete": NSNull(), "generationComplete": NSNull(),
+    ])
+    XCTAssertEqual(results, 0, "null markers must not end the turn early")
+    XCTAssertEqual(client.fixtureText(), "Still talking.")
+    client.fixtureMessage(["turnComplete": true])
+    XCTAssertEqual(results, 1)
+    client.shutdown()
+  }
+
+  func testAnAudioOnlyModelTurnStillDeliversItsOutputTranscription() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    let audio = ["inlineData": ["mimeType": "audio/pcm", "data": "AAAA"]]
+    client.fixtureMessage([
+      "modelTurn": ["parts": [audio, audio]], "outputTranscription": ["text": "Spoken words"],
+    ])
+    XCTAssertEqual(client.fixtureText(), "Spoken words")
+    client.fixtureMessage([
+      "modelTurn": ["parts": [audio, ["text": " typed"]]],
+      "outputTranscription": ["text": "duplicate"],
+    ])
+    XCTAssertEqual(client.fixtureText(), "Spoken words typed", "model text still takes priority")
+    client.shutdown()
+  }
+
+  func testConversationalInputThenOutputTranscriptionDoesNotConcatenate() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage(["inputTranscription": ["text": "send it"]])
+    let audio = ["inlineData": ["mimeType": "audio/pcm", "data": "AAAA"]]
+    client.fixtureMessage([
+      "modelTurn": ["parts": [audio]],
+      "outputTranscription": ["text": "Send it."],
+      "turnComplete": true,
+    ])
+    XCTAssertEqual(delivered, "Send it.")
+    client.shutdown()
+  }
+
+  func testConversationalLateInputTranscriptionDoesNotOverwriteOutputTranscription() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var updates: [String] = []
+    client.onLiveTextUpdate = { updates.append($0) }
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage(["outputTranscription": ["text": "Send it."]])
+    client.fixtureMessage(["inputTranscription": ["text": "send it"], "turnComplete": true])
+    XCTAssertEqual(delivered, "Send it.")
+    XCTAssertEqual(updates, ["Send it."])
+    client.shutdown()
+  }
+
+  func testConversationalSameFrameInputAndOutputTranscriptionUsesOutput() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage([
+      "inputTranscription": ["text": "send it"],
+      "outputTranscription": ["text": "Send it."],
+      "turnComplete": true,
+    ])
+    XCTAssertEqual(delivered, "Send it.")
+    client.shutdown()
+  }
+
+  // MARK: Standby prewarmed SMART socket
+
+  private func standbyClient() -> (
+    client: GeminiLiveClient,
+    connects: () -> [(task: URLSessionWebSocketTask, epoch: UInt64)],
+    kinds: () -> [String],
+    writes: LiveWriteProbe
+  ) {
+    let client = GeminiLiveClient(apiKey: "fixture-key", smartTranscription: true)
+    let lock = NSLock()
+    var recordedConnects: [(URLSessionWebSocketTask, UInt64)] = []
+    var recordedKinds: [String] = []
+    let probe = LiveWriteProbe()
+    client.connectTransport = { task, epoch in
+      lock.lock()
+      recordedConnects.append((task, epoch))
+      lock.unlock()
+    }
+    client.writeTransport = { _, text, completion in
+      probe.accept(text, completion)
+      completion(nil)
+    }
+    client.onConnectionEvent = { kind, _, _ in
+      lock.lock()
+      recordedKinds.append(kind)
+      lock.unlock()
+    }
+    return (
+      client,
+      {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedConnects
+      },
+      {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedKinds
+      },
+      probe
+    )
+  }
+
+  func testStandbyPreconnectsSwapsCleanlyAndUsesItsOwnAge() {
+    let (client, connects, kinds, writes) = standbyClient()
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    let primaryEpoch = client.fixtureConnectionID
+    XCTAssertEqual(connects().count, 1)
+
+    // Starting a SMART turn pre-connects exactly one standby with a distinct epoch.
+    client.startNewTurn()
+    let standbyEntry = connects()[1]
+    XCTAssertNotEqual(standbyEntry.epoch, primaryEpoch)
+    XCTAssertEqual(connects().count, 2)
+    client.sendAudioChunk(Data([1, 2, 3]))
+    client.fixtureDrainWrites()
+
+    // Mark standby ready and verify it never received any audio of turn 1.
+    client.fixtureServerMessage(["setupComplete": [:]], epoch: standbyEntry.epoch)
+    XCTAssertEqual(client.standby?.ready, true)
+    XCTAssertEqual(client.fixtureConnectionID, primaryEpoch)
+    XCTAssertEqual(kinds(), ["connect_startup"], "standby setup emits no primary event")
+
+    // Complete turn 1; background turn_reset swaps directly to the ready standby.
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Turn one."], "turnComplete": true])
+    client.settleQueue.sync {}
+    XCTAssertEqual(client.fixtureConnectionID, primaryEpoch &+ 1)
+    XCTAssertTrue(client.isReady, "swapped standby is already ready")
+    XCTAssertTrue(client.webSocketTask === standbyEntry.task)
+    XCTAssertNil(client.standby, "standby slot is empty after swap")
+    XCTAssertFalse(sessionUsed(client), "swapped standby carries no context")
+    XCTAssertEqual(committedSessionText(client), "")
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+    let remaining = client.sessionRemainingSeconds
+    XCTAssertNotNil(remaining)
+    XCTAssertLessThanOrEqual(remaining ?? 999, GeminiLiveClient.sessionLimitSeconds)
+    XCTAssertEqual(connects().count, 2, "no third socket opened on swap")
+    XCTAssertTrue(writes.sent.contains { $0.contains("AQID") })
+    client.shutdown()
+  }
+
+  func testStandbyFailureIsSilentAndFallsBackToNormalConnect() {
+    let (client, connects, kinds, _) = standbyClient()
+    var authRejections = 0
+    var setupRejections = 0
+    client.onAuthRejected = { authRejections += 1 }
+    client.onSetupRejected = { setupRejections += 1 }
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    client.startNewTurn()
+    let standbyEntry = connects()[1]
+
+    // Standby fails with an error message and connectionFailed; neither affects primary.
+    client.fixtureServerMessage(
+      ["error": ["message": "API key not valid."]], epoch: standbyEntry.epoch)
+    client.connectionFailed(epoch: standbyEntry.epoch, error: NSError(domain: "fixture", code: 57))
+    XCTAssertNil(client.standby)
+    XCTAssertTrue(client.isReady, "primary stays ready")
+    XCTAssertEqual(authRejections, 0)
+    XCTAssertEqual(setupRejections, 0)
+    XCTAssertEqual(kinds(), ["connect_startup"], "standby failure logs no primary loss")
+
+    // turn_reset falls back cleanly to normal connect.
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Done."], "turnComplete": true])
+    client.settleQueue.sync {}
+    XCTAssertEqual(connects().count, 3)
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+    XCTAssertEqual(client.socketStateAtKeydown.state, "connecting")
+    client.shutdown()
+  }
+
+  func testStandbyCancelledOnParkSystemWakeDisconnectShutdownAndNeverCreatesSecond() {
+    for action in ["park", "wake", "disconnect", "shutdown"] {
+      let (client, connects, _, _) = standbyClient()
+      client.connect(reason: "startup")
+      client.recoveryReady()
+      client.startNewTurn()
+      client.fixtureBeginCommit { _ in }
+      XCTAssertEqual(connects().count, 2, "\(action): never opens a second standby")
+      let task = connects()[1].task
+      XCTAssertNotNil(client.standby)
+      switch action {
+      case "park":
+        // End the open turn without triggering turn_reset so park() runs while standby exists.
+        client.lock.lock()
+        client.turnOpen = false
+        client.isCommitting = false
+        client.lock.unlock()
+        client.park()
+      case "wake": client.parkAfterSystemWake()
+      case "disconnect": client.disconnect()
+      default: client.shutdown()
+      }
+      XCTAssertNil(client.standby, "\(action): standby cleared")
+      XCTAssertNotEqual(task.state, .running, "\(action): standby task cancelled")
+      client.shutdown()
+    }
+  }
+
+  func testStandbyCancelledOnPrimaryAuthRejectionStop() {
+    let (client, connects, _, _) = standbyClient()
+    var authRejections = 0
+    client.onAuthRejected = { authRejections += 1 }
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    client.startNewTurn()
+    XCTAssertEqual(connects().count, 2)
+    XCTAssertNotNil(client.standby)
+    let standbyTask = connects()[1].task
+    client.fixtureServerMessage(["error": ["message": "API key not valid."]])
+    XCTAssertNil(client.standby, "primary loss discards standby")
+    XCTAssertNotEqual(standbyTask.state, .running)
+    // Two more primary rejections trigger the auth stop with no standby created.
+    for _ in 0..<2 {
+      client.connect(expectedConnection: client.fixtureConnectionID)
+      client.fixtureServerMessage(["error": ["message": "API key not valid."]])
+    }
+    XCTAssertEqual(authRejections, 1)
+    XCTAssertNil(client.standby)
+    client.shutdown()
+  }
+
+  /// A client with turn one open on a ready primary and its standby dialed.
+  private func openTurnWithStandby() -> (
+    client: GeminiLiveClient, standby: (task: URLSessionWebSocketTask, epoch: UInt64),
+    connects: () -> [(task: URLSessionWebSocketTask, epoch: UInt64)], kinds: () -> [String],
+    writes: LiveWriteProbe
+  ) {
+    let (client, connects, kinds, writes) = standbyClient()
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    client.startNewTurn()
+    client.fixtureDrainWrites()
+    return (client, connects()[1], connects, kinds, writes)
+  }
+
+  private func message(_ fields: [String: Any]) -> URLSessionWebSocketTask.Message {
+    .data(try! JSONSerialization.data(withJSONObject: fields))
+  }
+
+  /// Cancellation lands asynchronously. A task that was dropped without it stays suspended.
+  private func assertCloses(
+    _ tasks: [URLSessionWebSocketTask], file: StaticString = #filePath, line: UInt = #line
+  ) {
+    let deadline = Date(timeIntervalSinceNow: 5)
+    while tasks.contains(where: { $0.state != .completed }), Date() < deadline { usleep(500) }
+    XCTAssertEqual(tasks.filter { $0.state != .completed }.count, 0, file: file, line: line)
+  }
+
+  private func finishTurnOne(_ client: GeminiLiveClient) {
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Turn one."], "turnComplete": true])
+    client.settleQueue.sync {}
+  }
+
+  func testAFrameReadBeforePromotionActsOnThePromotedPrimary() {
+    // Each frame carries the standby epoch its receive loop captured before the promotion.
+    for fields in [["goAway": [:]], ["error": ["message": "internal"]]] as [[String: Any]] {
+      let (client, standby, _, kinds, _) = openTurnWithStandby()
+      client.fixtureServerMessage(["setupComplete": [:]], epoch: standby.epoch)
+      finishTurnOne(client)
+      XCTAssertTrue(client.webSocketTask === standby.task)
+      XCTAssertTrue(client.isReady)
+      client.handleIncomingMessage(message(fields), epoch: standby.epoch, task: standby.task)
+      XCTAssertEqual(client.socketStateAtKeydown.state, "parked", "\(fields.keys)")
+      XCTAssertFalse(client.isReady)
+      XCTAssertEqual(kinds().count, 3, "the loss is reported once: \(kinds())")
+      client.shutdown()
+    }
+  }
+
+  func testASendFailureCapturedBeforePromotionFailsThePromotedPrimary() {
+    let (client, standby, _, kinds, _) = openTurnWithStandby()
+    finishTurnOne(client)
+    XCTAssertTrue(client.webSocketTask === standby.task)
+    client.connectionFailed(
+      epoch: standby.epoch, error: NSError(domain: "fixture", code: 57), task: standby.task)
+    XCTAssertNil(client.webSocketTask)
+    XCTAssertEqual(kinds().last, "lost_error")
+    client.shutdown()
+  }
+
+  func testGoAwayRacingPromotionIsNeverDropped() {
+    for _ in 0..<200 {
+      let (client, standby, _, _, _) = openTurnWithStandby()
+      client.fixtureServerMessage(["setupComplete": [:]], epoch: standby.epoch)
+      let epoch = connectionID(client)
+      client.lock.withLock { client.turnOpen = false }
+      let goAway = message(["goAway": [:]])
+      DispatchQueue.concurrentPerform(iterations: 2) { index in
+        if index == 0 {
+          client.connect(expectedConnection: epoch, reason: "turn_reset")
+        } else {
+          client.handleIncomingMessage(goAway, epoch: standby.epoch, task: standby.task)
+        }
+      }
+      // Either order is legal, but a socket the service is closing must never stay primary.
+      XCTAssertFalse(client.webSocketTask === standby.task)
+      XCTAssertNil(client.standby)
+      client.shutdown()
+    }
+  }
+
+  func testAStandbyHandshakeInFlightIsAdoptedInsteadOfDialingAThirdSocket() {
+    let (client, standby, connects, kinds, writes) = openTurnWithStandby()
+    finishTurnOne(client)
+    XCTAssertTrue(client.webSocketTask === standby.task)
+    XCTAssertFalse(client.isReady, "its setup has not been answered yet")
+    XCTAssertNil(client.standby)
+    XCTAssertEqual(connects().count, 2, "no third socket")
+    XCTAssertEqual(kinds(), ["connect_startup", "connect_turn_reset"])
+
+    // The next turn queues and commits behind the handshake, as it does when waking from park.
+    client.startNewTurn()
+    client.sendAudioChunk(Data([4, 5, 6]))
+    XCTAssertTrue(client.canCommitTurn)
+    var delivered: String?
+    client.commitTurn { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureDrainWrites()
+    XCTAssertFalse(writes.sent.contains { $0.contains("BAUG") }, "audio waits for the handshake")
+    client.handleIncomingMessage(
+      message(["setupComplete": [:]]), epoch: standby.epoch, task: standby.task)
+    client.fixtureDrainWrites()
+    XCTAssertTrue(client.isReady)
+    XCTAssertTrue(writes.sent.contains { $0.contains("BAUG") })
+    client.fixtureMessage(["inputTranscription": ["text": "Turn two."], "turnComplete": true])
+    XCTAssertEqual(delivered, "Turn two.")
+    client.shutdown()
+  }
+
+  func testAStandbyWaitsForTheRetiredSocketToClose() {
+    let (client, standby, connects, _, _) = openTurnWithStandby()
+    client.fixtureServerMessage(["setupComplete": [:]], epoch: standby.epoch)
+    let retired = connectionID(client)
+    finishTurnOne(client)
+    client.startNewTurn()
+    XCTAssertEqual(connects().count, 2, "the retired socket still holds the second slot")
+    client.expireRetiredSession(epoch: retired)
+    XCTAssertEqual(connects().count, 3)
+    XCTAssertNotNil(client.standby)
+    client.shutdown()
+  }
+
+  func testAbandoningATurnThatSentNothingClosesTheStandby() {
+    let (client, connects, kinds, _) = standbyClient()
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    // Hold the write queue so activityStart never reaches the socket, as in a micro-click.
+    client.sendQueue.suspend()
+    client.startNewTurn()
+    let standbyTask = connects()[1].task
+    client.abandonTurn()
+    client.sendQueue.resume()
+    XCTAssertNil(client.standby)
+    assertCloses([standbyTask])
+    XCTAssertTrue(client.isReady, "the unused primary is kept")
+    XCTAssertEqual(kinds(), ["connect_startup"])
+    client.shutdown()
+  }
+
+  func testParkingClosesAStandbyThatOutlivedItsPrimary() {
+    let (client, standby, _, _, _) = openTurnWithStandby()
+    client.lock.withLock {
+      client.turnOpen = false
+      client.webSocketTask = nil
+    }
+    XCTAssertFalse(client.hasPendingReconnect)
+    client.park()
+    XCTAssertNil(client.standby)
+    assertCloses([standby.task])
+    client.shutdown()
+  }
+
+  func testShutdownDuringStandbyConnectCancelsTheTask() {
+    let (client, _, _, _) = standbyClient()
+    var opened: [URLSessionWebSocketTask] = []
+    client.connectTransport = { [weak client] task, _ in
+      opened.append(task)
+      if opened.count == 2 { client?.shutdown() }
+    }
+    client.connect(reason: "startup")
+    client.recoveryReady()
+    client.startNewTurn()
+    XCTAssertEqual(opened.count, 2)
+    XCTAssertNil(client.standby)
+    assertCloses(opened)
+    client.abandonTurn()
+    client.startNewTurn()
+    XCTAssertEqual(opened.count, 2, "nothing dials after shutdown")
+  }
+
+  func testShutdownRacingStandbyConnectLeavesNoSocketOpen() {
+    var tasks: [URLSessionWebSocketTask] = []
+    for _ in 0..<100 {
+      let (client, connects, _, _) = standbyClient()
+      client.connect(reason: "startup")
+      client.recoveryReady()
+      DispatchQueue.concurrentPerform(iterations: 2) { index in
+        if index == 0 { client.startNewTurn() } else { client.shutdown() }
+      }
+      XCTAssertNil(client.standby)
+      XCTAssertNil(client.webSocketTask)
+      tasks += connects().map(\.task)
+    }
+    assertCloses(tasks)
+  }
+
+  func testRapidConsecutiveSmartCompletionsEvictOldRetiredSocketAndCapAtTwo() {
+    let (client, standbyB, connects, _, _) = openTurnWithStandby()
+    let socketA = connects()[0].task
+    let epochA = connectionID(client)
+    client.fixtureServerMessage(["setupComplete": [:]], epoch: standbyB.epoch)
+
+    func liveSocketCount() -> Int {
+      client.lock.withLock {
+        (client.webSocketTask != nil ? 1 : 0) + client.retiredSessions.count
+          + (client.standby != nil ? 1 : 0)
+      }
+    }
+
+    // Complete turn 1: A is retired, standby B is promoted to primary.
+    finishTurnOne(client)
+    XCTAssertTrue(client.webSocketTask === standbyB.task)
+    XCTAssertEqual(client.retiredSessions.count, 1)
+    XCTAssertNotNil(client.retiredSessions[epochA])
+    XCTAssertEqual(liveSocketCount(), 2)
+
+    // Before A's 750 ms grace expires, start and complete turn 2: B is retired, C is dialed.
+    let epochB = connectionID(client)
+    client.startNewTurn()
+    XCTAssertEqual(connects().count, 2, "no standby while A is retired")
+    client.fixtureDrainWrites()
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Turn two."], "turnComplete": true])
+    client.settleQueue.sync {}
+
+    XCTAssertEqual(connects().count, 3)
+    XCTAssertTrue(client.webSocketTask === connects()[2].task)
+    XCTAssertEqual(client.retiredSessions.count, 1, "at most one retired socket stays open")
+    XCTAssertNil(client.retiredSessions[epochA], "socket A must be evicted")
+    XCTAssertNotNil(client.retiredSessions[epochB], "only socket B stays retired")
+    XCTAssertLessThanOrEqual(liveSocketCount(), 2)
+    assertCloses([socketA])
+
+    // A stale expiry callback for A must not touch B.
+    client.expireRetiredSession(epoch: epochA)
+    XCTAssertEqual(client.retiredSessions.count, 1)
+    XCTAssertNotNil(client.retiredSessions[epochB])
     client.shutdown()
   }
 }

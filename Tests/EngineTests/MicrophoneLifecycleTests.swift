@@ -175,4 +175,56 @@ final class MicrophoneLifecycleTests: XCTestCase {
     await fulfillment(of: [callback], timeout: 1)
     lifecycle.suspend()
   }
+
+  func testWarmEnsureReadyReturnsSynchronouslyOnMain() {
+    var running = false
+    let lifecycle = MicrophoneLifecycle(
+      rebuild: {
+        running = true
+        return true
+      }, stop: { running = false }, running: { running }, interrupted: { _ in })
+    lifecycle.start()
+    lifecycle.queue.sync {
+      lifecycle.receivedBufferOnQueue(
+        generation: lifecycle.generation, at: ProcessInfo.processInfo.systemUptime)
+    }
+    XCTAssertTrue(lifecycle.healthy)
+
+    let gate = DispatchSemaphore(value: 0)
+    lifecycle.queue.async { _ = gate.wait(timeout: .now() + 2) }
+    var answeredSynchronously = false
+    lifecycle.ensureReady { ready in
+      XCTAssertTrue(Thread.isMainThread)
+      XCTAssertTrue(ready)
+      answeredSynchronously = true
+    }
+    XCTAssertTrue(answeredSynchronously, "warm ensureReady must not wait on lifecycle.queue")
+    gate.signal()
+    lifecycle.suspend()
+  }
+
+  func testConfigurationChangedImmediatelyInvalidatesHealth() {
+    var running = false
+    let lifecycle = MicrophoneLifecycle(
+      rebuild: {
+        running = true
+        return true
+      }, stop: { running = false }, running: { running }, interrupted: { _ in })
+    lifecycle.start()
+    lifecycle.queue.sync {
+      lifecycle.receivedBufferOnQueue(
+        generation: lifecycle.generation, at: ProcessInfo.processInfo.systemUptime)
+    }
+    XCTAssertTrue(lifecycle.healthy)
+
+    let gate = DispatchSemaphore(value: 0)
+    lifecycle.queue.async { _ = gate.wait(timeout: .now() + 2) }
+    lifecycle.configurationChanged()
+    XCTAssertFalse(lifecycle.healthy, "device change must immediately clear cached health")
+    var syncReady = false
+    lifecycle.ensureReady { _ in syncReady = true }
+    XCTAssertFalse(syncReady, "ensureReady must never return a stale healthy answer")
+    gate.signal()
+    lifecycle.suspend()
+  }
 }

@@ -136,4 +136,13 @@ final class SettingsChangeTests: XCTestCase {
     XCTAssertEqual(DeliveryLabel.outcome("empty"), "No speech")
     XCTAssertEqual(DeliveryLabel.outcome("success"), "Completed")
   }
+
+  func testSettingsFileWorkCanBeAwaitedFromMain() {
+    let (settings, suite, directory) = makeSettings()
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    XCTAssertFalse(settings.files.queue === DispatchQueue.main)
+    XCTAssertEqual(settings.files.queue.qos, .utility)
+    XCTAssertEqual(settings.files.directory, directory)
+    XCTAssertEqual(settings.files.sync { 7 }, 7, "a main-queue store would deadlock here")
+  }
 }

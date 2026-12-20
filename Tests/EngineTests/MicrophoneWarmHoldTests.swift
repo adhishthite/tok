@@ -52,10 +52,10 @@ final class MicrophoneWarmHoldTests: XCTestCase {
     finishCapture(engine)
   }
 
-  /// Runs everything the engine has queued on the session queue and then on main.
+  /// Runs everything the engine has queued on the REST and session queues and then on main.
   private func drain(_ engine: DictationEngine) {
     for _ in 0..<3 {
-      engine.sessionQueue.sync {}
+      engine.drainRest()
       let ran = expectation(description: "main queue ran")
       DispatchQueue.main.async { ran.fulfill() }
       wait(for: [ran], timeout: 10)

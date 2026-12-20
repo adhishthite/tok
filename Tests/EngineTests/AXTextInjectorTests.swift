@@ -7,6 +7,15 @@ import XCTest
 
 @testable import TokEngine
 
+extension FakeAXProvider {
+  @TaskLocal static var subroleResult: AXTextInjector.ProbeResult<String> = .error(.noValue)
+
+  func subrole(of element: AXUIElement) -> AXTextInjector.ProbeResult<String> {
+    calls.append("subrole")
+    return Self.subroleResult
+  }
+}
+
 final class AXTextInjectorTests: XCTestCase {
   func testDenyListContainsExpectedExactIDsAndPrefixesAndSkipsProvider() {
     let expectedExactIDs: [String] = [
@@ -66,7 +75,6 @@ final class AXTextInjectorTests: XCTestCase {
     for bundleID in expectedExactIDs + prefixSamples {
       let provider = FakeAXProvider()
       var clockReads = 0
-      var fallbackReasons: [AXTextInjector.FallbackReason] = []
       let injector = AXTextInjector(
         provider: provider,
         now: {
@@ -77,16 +85,76 @@ final class AXTextInjectorTests: XCTestCase {
       // Verify excluded_app is checked before empty-text, PID, clock, or AX calls.
       let outcome = injector.inject(
         text: "", targetPID: nil, bundleID: bundleID.uppercased()
-      ) { reason in
-        fallbackReasons.append(reason)
-      }
+      )
       XCTAssertEqual(outcome, .fallback(.excludedApp), "bundleID: \(bundleID)")
-      XCTAssertEqual(fallbackReasons, [.excludedApp], "bundleID: \(bundleID)")
-      XCTAssertEqual(outcome.fallbackReason?.label, "excluded_app")
-      XCTAssertTrue(outcome.shouldFallbackToClipboard)
+      XCTAssertEqual(AXTextInjector.FallbackReason.excludedApp.label, "excluded_app")
       XCTAssertTrue(provider.calls.isEmpty, "excluded app must not call AX: \(bundleID)")
       XCTAssertEqual(clockReads, 0, "excluded app must not read clock: \(bundleID)")
     }
+  }
+
+  func testPreparedTargetVerifiesFocusAndWritesOnceWithoutRepeatingEligibility() throws {
+    let provider = FakeAXProvider()
+    let injector = AXTextInjector(provider: provider)
+    let app = "com.apple.Notes"
+    let target = try XCTUnwrap(injector.prepareTarget(targetPID: 4242, bundleID: app))
+    XCTAssertTrue(provider.writtenTexts.isEmpty)
+    provider.calls.removeAll()
+    let result = injector.inject(text: "text", targetPID: 4242, bundleID: app, prepared: target)
+    XCTAssertEqual(result, .inserted)
+    XCTAssertEqual(provider.writtenTexts, ["text"])
+    XCTAssertEqual(
+      provider.calls,
+      [
+        "appElement", "setMessagingTimeout", "focusedElement", "setMessagingTimeout", "subrole",
+        "frontmostPID", "setMessagingTimeout", "setSelectedText",
+      ])
+  }
+
+  func testPreparedTargetRejectsStaleFieldOrProcessAndHonorsBudget() throws {
+    let provider = FakeAXProvider()
+    var now = 0.0
+    let injector = AXTextInjector(provider: provider, now: { now })
+    XCTAssertNil(injector.prepareTarget(targetPID: 4242, bundleID: "com.apple.Terminal"))
+    XCTAssertNil(injector.prepareTarget(targetPID: nil, bundleID: nil))
+    XCTAssertTrue(provider.calls.isEmpty)
+    let target = try XCTUnwrap(injector.prepareTarget(targetPID: 4242, bundleID: nil))
+    func insert() -> AXTextInjector.Outcome {
+      injector.inject(text: "words", targetPID: 4242, bundleID: nil, prepared: target)
+    }
+    provider.focusedResult = .value(AXUIElementCreateSystemWide())
+    XCTAssertEqual(insert(), .fallback(.targetMismatch))
+    provider.focusedResult = .value(target.element)
+    provider.pid = 23
+    XCTAssertEqual(insert(), .fallback(.targetMismatch))
+    provider.pid = 4242
+    provider.onFocusedElement = { now += 0.03 }
+    provider.onFrontmostPID = { _ in
+      XCTAssertEqual(FrontmostAppCache.focusBudget, 0.02, accuracy: 0.0001)
+      now += 0.03
+    }
+    XCTAssertEqual(insert(), .fallback(.deadlineExceeded))
+    XCTAssertTrue(provider.writtenTexts.isEmpty)
+    XCTAssertEqual(FrontmostAppCache.focusBudget, 0.05)
+  }
+
+  func testPreparedTargetRejectsBundleMismatchAndClassifiesWriteFailures() throws {
+    let provider = FakeAXProvider()
+    let injector = AXTextInjector(provider: provider)
+    let target = try XCTUnwrap(injector.prepareTarget(targetPID: 4242, bundleID: nil))
+    provider.settableResult = .value(false)
+    XCTAssertEqual(
+      injector.inject(text: "text", targetPID: 4242, bundleID: "changed", prepared: target),
+      .fallback(.attributeNotSettable))
+    for status in [AXError.cannotComplete, .invalidUIElement] {
+      provider.setSelectedTextStatus = status
+      let outcome = injector.inject(text: "text", targetPID: 4242, bundleID: nil, prepared: target)
+      XCTAssertEqual(
+        outcome,
+        status == .cannotComplete
+          ? .indeterminate(.cannotComplete) : .fallback(.rejected(status)))
+    }
+    XCTAssertEqual(provider.writtenTexts.count, 2)
   }
 
   func testSuccessInsertsSelectedTextAndSharesFiftyMillisecondBudget() {
@@ -95,7 +163,6 @@ final class AXTextInjectorTests: XCTestCase {
       let provider = FakeAXProvider()
       provider.roleResult = .value(role)
       var now: TimeInterval = 10.0
-      var fallbackCalled = false
 
       provider.onFocusedElement = { now += 0.010 }
       provider.onRole = { now += 0.010 }
@@ -104,14 +171,11 @@ final class AXTextInjectorTests: XCTestCase {
       let injector = AXTextInjector(provider: provider, now: { now })
       let outcome = injector.inject(
         text: "Hello world ", targetPID: 4242, bundleID: "com.apple.TextEdit"
-      ) { _ in
-        fallbackCalled = true
-      }
+      )
 
       XCTAssertEqual(outcome, .inserted)
-      XCTAssertFalse(outcome.shouldFallbackToClipboard)
-      XCTAssertFalse(fallbackCalled)
       XCTAssertEqual(provider.writtenTexts, ["Hello world "])
+      let field = role == kAXTextFieldRole as String
       XCTAssertEqual(
         provider.calls,
         [
@@ -122,6 +186,7 @@ final class AXTextInjectorTests: XCTestCase {
           "pid",
           "setMessagingTimeout",
           "role",
+        ] + (field ? ["setMessagingTimeout", "subrole"] : []) + [
           "setMessagingTimeout",
           "isSelectedTextSettable",
           "frontmostPID",
@@ -129,12 +194,53 @@ final class AXTextInjectorTests: XCTestCase {
           "setSelectedText",
         ]
       )
-      XCTAssertEqual(provider.recordedTimeouts.count, 4)
-      XCTAssertEqual(provider.recordedTimeouts[0], 0.050, accuracy: 0.0001)
-      XCTAssertEqual(provider.recordedTimeouts[1], 0.040, accuracy: 0.0001)
-      XCTAssertEqual(provider.recordedTimeouts[2], 0.030, accuracy: 0.0001)
-      XCTAssertEqual(provider.recordedTimeouts[3], 0.020, accuracy: 0.0001)
+      let expected: [Float] = field ? [0.05, 0.04, 0.03, 0.03, 0.02] : [0.05, 0.04, 0.03, 0.02]
+      XCTAssertEqual(provider.recordedTimeouts.count, expected.count)
+      for (actual, budget) in zip(provider.recordedTimeouts, expected) {
+        XCTAssertEqual(actual, budget, accuracy: 0.0001)
+      }
     }
+  }
+
+  func testSecureTextFieldIsRejectedBeforeWritingEvenIfPreviouslyPrepared() throws {
+    let provider = FakeAXProvider()
+    let injector = AXTextInjector(provider: provider)
+    let target = try XCTUnwrap(injector.prepareTarget(targetPID: 4242, bundleID: nil))
+    provider.calls.removeAll()
+    FakeAXProvider.$subroleResult.withValue(.value(kAXSecureTextFieldSubrole as String)) {
+      for prepared in [nil, target] {
+        let result = injector.inject(
+          text: "text", targetPID: 4242, bundleID: nil, prepared: prepared)
+        XCTAssertEqual(result, .fallback(.roleNotEditable))
+      }
+    }
+    XCTAssertFalse(provider.calls.contains("isSelectedTextSettable"))
+    XCTAssertTrue(provider.writtenTexts.isEmpty)
+  }
+
+  func testSubroleAllowsMissingValuesButRejectsFailedAndOverdueLookups() {
+    let provider = FakeAXProvider()
+    var now = 0.0
+    let injector = AXTextInjector(provider: provider, now: { now })
+    func insert() -> AXTextInjector.Outcome {
+      injector.inject(text: "text", targetPID: 4242, bundleID: nil)
+    }
+    for error in [AXError.noValue, .attributeUnsupported] {
+      FakeAXProvider.$subroleResult.withValue(.error(error)) {
+        XCTAssertEqual(insert(), .inserted)
+      }
+    }
+    FakeAXProvider.$subroleResult.withValue(.error(.cannotComplete)) {
+      XCTAssertEqual(insert(), .fallback(.roleNotEditable))
+    }
+    FakeAXProvider.$subroleResult.withValue(.value("AXSearchField")) {
+      XCTAssertEqual(insert(), .inserted)
+    }
+    provider.onSetMessagingTimeout = { [weak provider] _ in
+      if provider?.calls.dropLast().last == "role" { now += 0.06 }
+    }
+    XCTAssertEqual(insert(), .fallback(.deadlineExceeded))
+    XCTAssertEqual(provider.writtenTexts.count, 3)
   }
 
   func testPreWriteDeadlineExpirySafelyFallsBackWithoutWrite() {
@@ -146,7 +252,7 @@ final class AXTextInjectorTests: XCTestCase {
       (
         "write timeout configuration",
         { provider, expire in
-          provider.onSetMessagingTimeout = { count in if count == 4 { expire() } }
+          provider.onSetMessagingTimeout = { count in if count == 5 { expire() } }
         }
       ),
     ]
@@ -159,7 +265,6 @@ final class AXTextInjectorTests: XCTestCase {
       let outcome = injector.inject(text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
 
       XCTAssertEqual(outcome, .fallback(.deadlineExceeded), "stage: \(stage)")
-      XCTAssertTrue(outcome.shouldFallbackToClipboard, "stage: \(stage)")
       XCTAssertTrue(provider.writtenTexts.isEmpty, "must not write after expiry at \(stage)")
     }
   }
@@ -170,7 +275,6 @@ final class AXTextInjectorTests: XCTestCase {
     let elementMismatch = AXTextInjector(provider: elementMismatchProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(elementMismatch, .fallback(.targetMismatch))
-    XCTAssertTrue(elementMismatch.shouldFallbackToClipboard)
     XCTAssertFalse(elementMismatchProvider.calls.contains("role"))
     XCTAssertTrue(elementMismatchProvider.writtenTexts.isEmpty)
 
@@ -183,7 +287,6 @@ final class AXTextInjectorTests: XCTestCase {
     let focusChanged = AXTextInjector(provider: focusChangedProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(focusChanged, .fallback(.targetMismatch))
-    XCTAssertTrue(focusChanged.shouldFallbackToClipboard)
     XCTAssertTrue(focusChangedProvider.writtenTexts.isEmpty)
   }
 
@@ -198,12 +301,11 @@ final class AXTextInjectorTests: XCTestCase {
 
     let writeTimeoutProvider = FakeAXProvider()
     writeTimeoutProvider.messagingTimeoutStatuses = [
-      .success, .success, .success, .illegalArgument,
+      .success, .success, .success, .success, .illegalArgument,
     ]
     let writeOutcome = AXTextInjector(provider: writeTimeoutProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(writeOutcome, .fallback(.rejected(.illegalArgument)))
-    XCTAssertTrue(writeOutcome.shouldFallbackToClipboard)
     XCTAssertTrue(writeTimeoutProvider.writtenTexts.isEmpty)
   }
 
@@ -213,15 +315,13 @@ final class AXTextInjectorTests: XCTestCase {
     let mismatch = AXTextInjector(provider: mismatchProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(mismatch, .fallback(.targetMismatch))
-    XCTAssertTrue(mismatch.shouldFallbackToClipboard)
     XCTAssertEqual(mismatchProvider.calls, ["frontmostPID"])
 
     let roleProvider = FakeAXProvider()
     roleProvider.roleResult = .value(kAXButtonRole as String)
     let roleOutcome = AXTextInjector(provider: roleProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
-    XCTAssertEqual(roleOutcome, .fallback(.roleNotEditable))
-    XCTAssertTrue(roleOutcome.shouldFallbackToClipboard)
+    XCTAssertEqual(roleOutcome, .fallback(.unsupportedRole))
     XCTAssertTrue(roleProvider.writtenTexts.isEmpty)
 
     let settableProvider = FakeAXProvider()
@@ -229,7 +329,6 @@ final class AXTextInjectorTests: XCTestCase {
     let settableOutcome = AXTextInjector(provider: settableProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(settableOutcome, .fallback(.attributeNotSettable))
-    XCTAssertTrue(settableOutcome.shouldFallbackToClipboard)
     XCTAssertTrue(settableProvider.writtenTexts.isEmpty)
   }
 
@@ -248,37 +347,27 @@ final class AXTextInjectorTests: XCTestCase {
     for error in deterministicErrors {
       let provider = FakeAXProvider()
       provider.setSelectedTextStatus = error
-      var fallbackReasons: [AXTextInjector.FallbackReason] = []
       let outcome = AXTextInjector(provider: provider).inject(
         text: "hello", targetPID: 4242, bundleID: "com.apple.Notes"
-      ) { reason in
-        fallbackReasons.append(reason)
-      }
+      )
       XCTAssertEqual(outcome, .fallback(.rejected(error)), "error: \(error.rawValue)")
-      XCTAssertEqual(fallbackReasons, [.rejected(error)], "error: \(error.rawValue)")
-      XCTAssertTrue(outcome.shouldFallbackToClipboard, "error: \(error.rawValue)")
     }
   }
 
   func testCannotCompleteAndUncertainPostWriteResultsAreIndeterminateWithoutFallback() {
-    var fallbackCalled = false
     let cannotCompleteProvider = FakeAXProvider()
     cannotCompleteProvider.setSelectedTextStatus = .cannotComplete
     let cannotComplete = AXTextInjector(provider: cannotCompleteProvider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes"
-    ) { _ in fallbackCalled = true }
+    )
     XCTAssertEqual(cannotComplete, .indeterminate(.cannotComplete))
-    XCTAssertFalse(cannotComplete.shouldFallbackToClipboard)
-    XCTAssertFalse(fallbackCalled)
 
     let uncertainProvider = FakeAXProvider()
     uncertainProvider.setSelectedTextStatus = .failure
     let uncertain = AXTextInjector(provider: uncertainProvider, now: { 1.0 }).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes"
-    ) { _ in fallbackCalled = true }
+    )
     XCTAssertEqual(uncertain, .indeterminate(.unexpectedError))
-    XCTAssertFalse(uncertain.shouldFallbackToClipboard)
-    XCTAssertFalse(fallbackCalled)
 
     let postWriteTimeoutProvider = FakeAXProvider()
     var now: TimeInterval = 2.0
@@ -286,10 +375,8 @@ final class AXTextInjectorTests: XCTestCase {
     postWriteTimeoutProvider.setSelectedTextStatus = .failure
     let postWriteTimeout = AXTextInjector(provider: postWriteTimeoutProvider, now: { now }).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes"
-    ) { _ in fallbackCalled = true }
+    )
     XCTAssertEqual(postWriteTimeout, .indeterminate(.deadlineExceeded))
-    XCTAssertFalse(postWriteTimeout.shouldFallbackToClipboard)
-    XCTAssertFalse(fallbackCalled)
   }
 
   func testPreWriteCannotCompleteRemainsSafeFallback() {
@@ -298,7 +385,6 @@ final class AXTextInjectorTests: XCTestCase {
     let outcome = AXTextInjector(provider: provider).inject(
       text: "hello", targetPID: 4242, bundleID: "com.apple.Notes")
     XCTAssertEqual(outcome, .fallback(.noFocusedElement))
-    XCTAssertTrue(outcome.shouldFallbackToClipboard)
     XCTAssertTrue(provider.writtenTexts.isEmpty)
   }
 
@@ -311,7 +397,7 @@ final class AXTextInjectorTests: XCTestCase {
         return .success
       })
     let element = provider.appElement(for: 4242)
-    XCTAssertEqual(applied, [0.050], "an element never starts on the 0.25 s process default")
+    XCTAssertEqual(applied, [0.050], "initial element budget")
     XCTAssertEqual(provider.setMessagingTimeout(element, timeoutSeconds: 0.020), .success)
     XCTAssertEqual(provider.setMessagingTimeout(element, timeoutSeconds: 0), .success)
     XCTAssertEqual(applied, [0.050, 0.020, SystemAXProvider.minimumTimeoutSeconds])
@@ -320,13 +406,11 @@ final class AXTextInjectorTests: XCTestCase {
   func testSystemAXProviderUsesInjectedCurrentPIDWithoutMainSync() {
     let provider = SystemAXProvider(currentPID: { 1234 })
     let queue = DispatchQueue(label: "com.adhishthite.tok.test.ax-pid")
-    var observed: pid_t?
     let done = expectation(description: "off-main PID lookup")
     queue.async {
-      observed = provider.frontmostPID()
+      XCTAssertEqual(provider.frontmostPID(), 1234)
       done.fulfill()
     }
     wait(for: [done], timeout: 1.0)
-    XCTAssertEqual(observed, 1234)
   }
 }

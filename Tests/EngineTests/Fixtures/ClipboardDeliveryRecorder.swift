@@ -34,17 +34,19 @@ final class ClipboardDeliveryRecorder: @unchecked Sendable {
         completion(self.snapshotReady)
       },
       paste: { text, restore, _, appendSpace, shouldDispatch in
-        // Match the checks before writing the clipboard and before posting the key.
         let decision = shouldDispatch()
-        let allowed = decision == .paste && shouldDispatch() == .paste
+        let allowed = decision == .paste
         self.record("paste:\(text) restore=\(restore) space=\(appendSpace) allowed=\(allowed)")
         return TextInjector.InjectionResult(
           outcome: allowed ? .dispatched : (decision == .cancel ? .dispatchCancelled : .copied),
           latencyMs: 1)
       },
-      copyOnly: { text, _ in
+      copyOnly: { text, _, _, decision in
+        guard decision() == .copy else {
+          return TextInjector.InjectionResult(outcome: .dispatchCancelled, latencyMs: 1)
+        }
         self.record("copy:\(text)")
-        return true
+        return TextInjector.InjectionResult(outcome: .copied, latencyMs: 1)
       })
   }
 }

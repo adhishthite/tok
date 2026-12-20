@@ -4,49 +4,81 @@
 import Foundation
 import os
 
+final class BoundedLogBuffer {
+  let lock = NSLock()
+  let queue = DispatchQueue(label: "com.adhishthite.tok.log", qos: .utility)
+  private var lines: [String] = []
+  private var latestMeter: String?
+  private var draining = false
+  private var dropped = 0
+  let write: (String) -> Void
+  init(write: @escaping (String) -> Void) {
+    self.write = write
+  }
+  func submit(_ text: String, meter: Bool = false, endMeter: Bool = false) {
+    let bounded = String(text.prefix(8192))
+    lock.lock()
+    if endMeter { latestMeter = nil }
+    if meter {
+      latestMeter = bounded
+    } else if lines.count < 128 {
+      lines.append(bounded)
+    } else {
+      dropped += 1
+    }
+    let start = !draining
+    draining = true
+    lock.unlock()
+    if start { queue.async { self.drain() } }
+  }
+  private func drain() {
+    while true {
+      guard let next = lock.withLock(take) else { return }
+      write(next)
+    }
+  }
+  private func take() -> String? {
+    if !lines.isEmpty { return lines.removeFirst() }
+    if let latestMeter {
+      self.latestMeter = nil
+      return latestMeter
+    }
+    if dropped > 0 {
+      defer { dropped = 0 }
+      return "\n[LOG] Dropped \(dropped) messages while output was busy.\n"
+    }
+    draining = false
+    return nil
+  }
+  func flush(timeout: TimeInterval = 0.2) {
+    let done = DispatchSemaphore(value: 0)
+    queue.async { done.signal() }
+    _ = done.wait(timeout: .now() + timeout)
+  }
+}
+
 enum Log {
   private static let lock = NSLock()
-  private static var verbose = true
-  private static var privacy = false
-  private static var secret = ""
+  private static var (verbose, privacy, secret) = (true, false, "")
   private static weak var delegate: DictationEngineDelegate?
   private static let system = os.Logger(subsystem: "com.adhishthite.tok", category: "engine")
   private static let writer = BoundedLogBuffer { line in
-    lock.lock()
-    let sink = delegate
-    lock.unlock()
+    let sink = lock.withLock { delegate }
     system.debug("\(line, privacy: .private)")
     sink?.engineDidEmit(.diagnostic(line))
   }
-
   static var isVerbose: Bool {
-    get {
-      lock.lock()
-      defer { lock.unlock() }
-      return verbose
-    }
-    set {
-      lock.lock()
-      verbose = newValue
-      lock.unlock()
-    }
+    get { lock.withLock { verbose } }
+    set { lock.withLock { verbose = newValue } }
   }
-
   static func configure(delegate: DictationEngineDelegate?, apiKey: String, privacyMode: Bool) {
-    lock.lock()
-    self.delegate = delegate
-    secret = apiKey
-    privacy = privacyMode
-    lock.unlock()
+    lock.withLock { (self.delegate, secret, privacy) = (delegate, apiKey, privacyMode) }
   }
-
-  static func raw(_ message: String) {
-    lock.lock()
-    let key = secret
-    lock.unlock()
-    writer.submit(key.isEmpty ? message : message.replacingOccurrences(of: key, with: "[redacted]"))
+  static func raw(_ message: String) { submit(message, key: lock.withLock { secret }) }
+  private static func submit(_ line: String, key: String, meter: Bool = false) {
+    writer.submit(
+      key.isEmpty ? line : line.replacingOccurrences(of: key, with: "[redacted]"), meter: meter)
   }
-
   static func flush() { writer.flush() }
   static func info(_ tag: String, _ message: String) { raw("[\(tag)] \(message)") }
   static func success(_ tag: String, _ message: String) { info(tag, message) }
@@ -56,14 +88,8 @@ enum Log {
     if isVerbose { raw("[DEBUG] [\(tag)] \(message())") }
   }
   static func meter(_ message: @autoclosure () -> String) {
-    lock.lock()
-    let enabled = verbose && !privacy
-    let key = secret
-    lock.unlock()
-    guard enabled else { return }
-    let line = message()
-    writer.submit(
-      key.isEmpty ? line : line.replacingOccurrences(of: key, with: "[redacted]"), meter: true)
+    let (enabled, key) = lock.withLock { (verbose && !privacy, secret) }
+    if enabled { submit(message(), key: key, meter: true) }
   }
   static func endMeter() { writer.submit("", endMeter: true) }
 }

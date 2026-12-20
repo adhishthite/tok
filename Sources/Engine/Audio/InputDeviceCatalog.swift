@@ -1,26 +1,42 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
-import AVFoundation
-import AppKit
-import AudioToolbox
-import Carbon
 import CoreAudio
 import Foundation
 import IOKit
-import Network
-import SQLite3
+
+// Shared property reads use the concrete value size, including retained CF strings.
+private let system = AudioObjectID(kAudioObjectSystemObject)
+func audioProperty<T: BitwiseCopyable>(
+  _ id: AudioObjectID, _ address: AudioObjectPropertyAddress, _ initial: T
+) -> T? {
+  var key = address
+  var value = initial
+  var size = UInt32(MemoryLayout<T>.size)
+  return AudioObjectGetPropertyData(id, &key, 0, nil, &size, &value) == noErr ? value : nil
+}
+private func global(_ selector: UInt32) -> AudioObjectPropertyAddress {
+  .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
+}
+func defaultAudioDevice(_ selector: UInt32) -> AudioDeviceID? {
+  audioProperty(system, global(selector), AudioDeviceID(0)).flatMap { $0 == 0 ? nil : $0 }
+}
 
 public struct InputDeviceCatalog {
-
+  public struct Device: Sendable {
+    public let id: AudioDeviceID
+    public let name, uid, transport: String
+    public let isDefault: Bool
+    public init(id: AudioDeviceID, name: String, uid: String, transport: String, isDefault: Bool) {
+      (self.id, self.name, self.uid, self.transport, self.isDefault) = (
+        id, name, uid, transport, isDefault
+      )
+    }
+    var label: String { "\(name) [\(transport)]" }
+  }
   public static func inputDevices() -> [Device] {
-    var address = AudioObjectPropertyAddress(
-      mSelector: kAudioHardwarePropertyDevices,
-      mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: 0
-    )
+    var address = global(kAudioHardwarePropertyDevices)
     var size: UInt32 = 0
-    let system = AudioObjectID(kAudioObjectSystemObject)
     guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else {
       return []
     }
@@ -28,39 +44,19 @@ public struct InputDeviceCatalog {
     guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else {
       return []
     }
-
     let defaultID = defaultInputDevice()
     return ids.filter { hasInputStreams($0) }.map { describe($0, isDefault: $0 == defaultID) }
   }
-
   static func defaultInputDevice() -> AudioDeviceID? {
-    var deviceID = AudioDeviceID(0)
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    var address = AudioObjectPropertyAddress(
-      mSelector: kAudioHardwarePropertyDefaultInputDevice,
-      mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: 0
-    )
-    let status = AudioObjectGetPropertyData(
-      AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
-    )
-    guard status == noErr, deviceID != 0 else { return nil }
-    return deviceID
+    defaultAudioDevice(kAudioHardwarePropertyDefaultInputDevice)
   }
-
   static func describe(_ id: AudioDeviceID, isDefault: Bool) -> Device {
     Device(
-      id: id,
-      name: stringProperty(id, kAudioObjectPropertyName) ?? "Unknown Input (\(id))",
-      uid: stringProperty(id, kAudioDevicePropertyDeviceUID) ?? "",
-      transport: transportName(id),
-      isDefault: isDefault
-    )
+      id: id, name: stringProperty(id, kAudioObjectPropertyName) ?? "Unknown Input (\(id))",
+      uid: stringProperty(id, kAudioDevicePropertyDeviceUID) ?? "", transport: transportName(id),
+      isDefault: isDefault)
   }
-
-  // INPUT_DEVICE matching: exact UID first (stable across renames), then case-insensitive
-  // substring of the name, so "studio" finds "Studio Display Microphone". Ambiguity
-  // resolves to the first match in HAL order; the log line shows what was picked.
+  /// Matches exact UID first (stable across renames), then case-insensitive name substring.
   public static func match(_ query: String, in devices: [Device]) -> Device? {
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !q.isEmpty else { return nil }
@@ -68,72 +64,38 @@ public struct InputDeviceCatalog {
     let lowered = q.lowercased()
     return devices.first(where: { $0.name.lowercased().contains(lowered) })
   }
-
-  // Lid state from the power-management root (the node `pmset` reads); nil on Macs
-  // without a clamshell or when IOKit declines.
+  /// Clamshell state from `IOPMrootDomain`, or nil when unavailable.
   static func lidClosed() -> Bool? {
     let service = IOServiceGetMatchingService(
       kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
     guard service != 0 else { return nil }
     defer { IOObjectRelease(service) }
-    guard
-      let prop = IORegistryEntryCreateCFProperty(
-        service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
-    else {
-      return nil
-    }
-    return prop.takeRetainedValue() as? Bool
+    return IORegistryEntryCreateCFProperty(
+      service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+      as? Bool
   }
-
-  // INPUT_DEVICE=auto: lid open -> the built-in mic; lid closed -> a physical external one
-  // (the default if it already is, else first in HAL order). Virtual/aggregate devices
-  // are never auto-picked - name them explicitly. Falls back to the default when the
-  // wanted class is absent (no external mic while closed, desktop with no built-in).
+  /// `INPUT_DEVICE=auto`: built-in mic when lid open, physical external when lid closed.
+  /// Virtual and aggregate devices are never auto-selected.
   static func autoSelection(in devices: [Device], lidClosed: Bool) -> Device? {
-    let builtin = devices.filter { $0.transport == "builtin" }
-    let external = devices.filter { !["builtin", "virtual", "aggregate"].contains($0.transport) }
-    let wanted = lidClosed ? external : builtin
+    let wanted = devices.filter {
+      lidClosed
+        ? !["builtin", "virtual", "aggregate"].contains($0.transport) : $0.transport == "builtin"
+    }
     return wanted.first(where: { $0.isDefault }) ?? wanted.first
       ?? devices.first(where: { $0.isDefault })
   }
-
   private static func hasInputStreams(_ id: AudioDeviceID) -> Bool {
     var address = AudioObjectPropertyAddress(
-      mSelector: kAudioDevicePropertyStreams,
-      mScope: kAudioDevicePropertyScopeInput,
-      mElement: 0
-    )
+      mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput, mElement: 0)
     var size: UInt32 = 0
     return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
   }
-
-  private static func stringProperty(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector)
-    -> String?
-  {
-    var address = AudioObjectPropertyAddress(
-      mSelector: selector,
-      mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: 0
-    )
-    var value: Unmanaged<CFString>?
-    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-    let status = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
-    guard status == noErr, let cf = value?.takeRetainedValue() else { return nil }
-    return cf as String
+  private static func stringProperty(_ id: AudioDeviceID, _ selector: UInt32) -> String? {
+    let value = audioProperty(id, global(selector), nil as Unmanaged<CFString>?) ?? nil
+    return value?.takeRetainedValue() as String?
   }
-
   private static func transportName(_ id: AudioDeviceID) -> String {
-    var address = AudioObjectPropertyAddress(
-      mSelector: kAudioDevicePropertyTransportType,
-      mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: 0
-    )
-    var value: UInt32 = 0
-    var size = UInt32(MemoryLayout<UInt32>.size)
-    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else {
-      return "unknown"
-    }
-    switch value {
+    switch audioProperty(id, global(kAudioDevicePropertyTransportType), UInt32(0)) ?? 0 {
     case kAudioDeviceTransportTypeBuiltIn: return "builtin"
     case kAudioDeviceTransportTypeUSB: return "usb"
     case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:

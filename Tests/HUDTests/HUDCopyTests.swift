@@ -17,7 +17,6 @@ final class HUDCopyTests: XCTestCase {
     hud.hideWorkItem?.cancel()
     hud.stopTick()
     hud.hostPanel.orderOut(nil)
-    hud.notchPanel.orderOut(nil)
   }
 
   func testListeningPlaceholderFollowsHotkeyMode() {
@@ -138,6 +137,24 @@ final class HUDCopyTests: XCTestCase {
     XCTAssertEqual(hud.currentHeaderText, "LIVE UNAVAILABLE. USING BACKUP ROUTE.")
 
     // A new turn clears any prior deferred status.
+    hud.showListening()
+    hud.showProcessing()
+    XCTAssertEqual(hud.currentHeaderText, "FINISHING")
+  }
+
+  func testLockedStatusSurvivesUntilReleaseButNotANewTurn() {
+    let hud = makeHUD()
+    defer { tearDown(hud) }
+    hud.showListening()
+    hud.updateProcessingStatus("First notice")
+    hud.showLocked()
+    hud.updateProcessingStatus("Latest notice")
+    XCTAssertEqual(hud.currentHeaderText, "LOCKED")
+    hud.showProcessing()
+    XCTAssertEqual(hud.currentHeaderText, "LATEST NOTICE")
+    hud.showListening()
+    hud.updateProcessingStatus("Stale notice")
+    hud.showCancelled()
     hud.showListening()
     hud.showProcessing()
     XCTAssertEqual(hud.currentHeaderText, "FINISHING")

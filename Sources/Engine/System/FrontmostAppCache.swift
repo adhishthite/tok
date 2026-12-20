@@ -20,21 +20,16 @@ final class FrontmostAppCache: @unchecked Sendable {
 
   convenience init() {
     self.init(
-      center: NSWorkspace.shared.notificationCenter,
-      initial: NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
-      focusedProcess: Self.focusedApplicationPID,
-      focusedElementProcess: Self.focusedElementPID,
+      focusedProcess: Self.focusedApplicationPID, focusedElementProcess: Self.focusedElementPID,
       workspaceProcess: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
   }
 
   init(
     center: NotificationCenter = NSWorkspace.shared.notificationCenter,
     initial: FrontmostApp? = NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
-    focusedProcess: @escaping () -> pid_t? = FrontmostAppCache.focusedApplicationPID,
+    focusedProcess: @escaping () -> pid_t?,
     focusedElementProcess: (() -> pid_t?)? = nil,
-    workspaceProcess: @escaping () -> pid_t? = {
-      NSWorkspace.shared.frontmostApplication?.processIdentifier
-    }
+    workspaceProcess: @escaping () -> pid_t?
   ) {
     self.center = center
     self.latest = initial
@@ -70,55 +65,61 @@ final class FrontmostAppCache: @unchecked Sendable {
     lock.unlock()
   }
 
-  /// Verifies which application owns keyboard focus right now for clipboard paste.
-  /// Requires agreement between the live Accessibility focused application and the live
-  /// NSWorkspace frontmost app. A missing or conflicting answer (including a non-activating
-  /// panel holding focus over the workspace app) fails closed and never authorizes delivery.
+  static let queryTimeout: Float = 0.05
+  // A shorter caller budget limits the validity of the answer, never the process default.
+  @TaskLocal static var focusBudget = queryTimeout
+
+  /// A matching activation can be used for speculative work. Verify live before delivery.
+  func cachedOrVerifiedPID(expected: pid_t?, timeout: Float = queryTimeout) -> pid_t? {
+    if let expected, current?.processIdentifier == expected { return expected }
+    return verifiedProcessIdentifier(timeout: timeout)
+  }
+
   func verifiedProcessIdentifier() -> pid_t? {
-    guard let pid = focusedProcess(), pid > 0, workspaceProcess() == pid else { return nil }
+    verifiedProcessIdentifier(timeout: Self.focusBudget)
+  }
+
+  func verifiedProcessIdentifier(timeout: Float) -> pid_t? {
+    let budget = min(timeout, Self.focusBudget)
+    guard budget > 0 else { return nil }
+    let deadline = DispatchTime.now() + Double(budget)
+    // Accessory panels can hold keyboard focus without becoming the active workspace app.
+    guard let pid = focusedProcess(), pid > 0, workspaceProcess() == pid, .now() < deadline else {
+      return nil
+    }
     return pid
   }
 
-  /// Verifies system-wide focused element ownership for direct Accessibility insertion.
-  /// Requires both application-level focus verification and that the system-wide focused UI
-  /// element belongs to the same process (so helper-hosted fields fall back to clipboard paste
-  /// and overlays cannot hijack direct writes).
+  func ownsFocusedElement(_ pid: pid_t) -> Bool {
+    focusedElementProcess() == pid
+  }
+
   func verifiedDirectInsertionPID() -> pid_t? {
-    guard let pid = verifiedProcessIdentifier(),
-      let elementPID = focusedElementProcess(), elementPID == pid
+    let deadline = DispatchTime.now() + Double(Self.focusBudget)
+    guard let pid = verifiedProcessIdentifier(), ownsFocusedElement(pid), .now() < deadline
     else { return nil }
     return pid
   }
 
-  /// How long an unresponsive app may hold up the query. The default is several seconds.
-  /// PermissionHealthProbe sets the same value, so neither undoes the other's limit.
-  static let queryTimeout: Float = 0.25
-
-  private static let systemWide: AXUIElement = {
-    let element = AXUIElementCreateSystemWide()
-    // On this element the timeout is the process default. Other Accessibility callers in Tok
-    // set their own, shorter one on the element they query.
-    AXUIElementSetMessagingTimeout(element, queryTimeout)
-    return element
-  }()
+  // This timeout is process-wide. Use the same fixed default as PermissionHealthProbe.
+  // The injector checks its own deadline again after the query, before any write.
+  private static let timeoutStatus = AXUIElementSetMessagingTimeout(
+    AXUIElementCreateSystemWide(), queryTimeout)
 
   static func focusedApplicationPID() -> pid_t? {
-    var value: CFTypeRef?
-    guard
-      AXUIElementCopyAttributeValue(
-        systemWide, kAXFocusedApplicationAttribute as CFString, &value) == .success,
-      let value, CFGetTypeID(value) == AXUIElementGetTypeID()
-    else { return nil }
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(value as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
-    return pid
+    focusedPID(kAXFocusedApplicationAttribute as CFString)
   }
 
   static func focusedElementPID() -> pid_t? {
+    focusedPID(kAXFocusedUIElementAttribute as CFString)
+  }
+
+  private static func focusedPID(_ attribute: CFString) -> pid_t? {
+    guard focusBudget > 0, timeoutStatus == .success else { return nil }
+    let systemWide = AXUIElementCreateSystemWide()
     var value: CFTypeRef?
     guard
-      AXUIElementCopyAttributeValue(
-        systemWide, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+      AXUIElementCopyAttributeValue(systemWide, attribute, &value) == .success,
       let value, CFGetTypeID(value) == AXUIElementGetTypeID()
     else { return nil }
     var pid: pid_t = 0

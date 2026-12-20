@@ -2,11 +2,98 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AppKit
+import Combine
 import SwiftUI
 import TokEngine
 
-/// The stats dashboard window: headline numbers, activity charts, and word lists for
-/// one calendar range.
+/// Rounded surface for one dashboard section.
+struct StatsCard<Content: View>: View {
+  var title: String? = nil
+  var subtitle: String? = nil
+  @ViewBuilder let content: Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if let title {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.headline)
+          if let subtitle { Text(subtitle).secondary() }
+        }
+      }
+      content
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(16)
+    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+  }
+}
+
+/// Headline metric tile with caption and optional trend indicator.
+struct StatsTile: View {
+  let title: String
+  let value: String
+  var detail: String? = nil
+  var rising: Bool? = nil
+
+  var body: some View {
+    StatsCard {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(title).secondary()
+        Text(value)
+          .font(.system(.title, design: .rounded).weight(.semibold)).monospacedDigit()
+          .contentTransition(.numericText())
+          .lineLimit(1).minimumScaleFactor(0.7)
+        if let detail {
+          HStack(spacing: 4) {
+            if let rising {
+              Image(systemName: rising ? "arrow.up.right" : "arrow.down.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(rising ? Color.green : Color.secondary)
+                .accessibilityHidden(true)
+            }
+            Text(detail).secondary()
+          }
+          .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
+/// Inline editor for `TYPING_WPM`, which drives the time-saved estimate.
+struct StatsTypingSpeedRow: View {
+  @Environment(DictationStore.self) private var store
+  private static let key = "TYPING_WPM"
+  private static let range = 10...200
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text("Time saved assumes you type at").foregroundStyle(.secondary)
+      TextField("Typing speed", value: binding, format: .number.grouping(.never))
+        .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+        .frame(width: 52)
+      Stepper("Typing speed", value: binding, in: Self.range, step: 5).labelsHidden()
+      Text("words per minute.").foregroundStyle(.secondary)
+      if store.settings.isOverridden(Self.key) {
+        Label("Set by environment", systemImage: "terminal").foregroundStyle(.secondary)
+      }
+    }
+    .font(.callout)
+    .disabled(store.settings.isOverridden(Self.key))
+  }
+
+  private var binding: Binding<Int> {
+    Binding(
+      get: { Int(store.settings.string(Self.key)) ?? 40 },
+      set: {
+        store.settings.set(
+          Self.key, String(min(max($0, Self.range.lowerBound), Self.range.upperBound)))
+      })
+  }
+}
+
 struct StatsView: View {
   @Environment(DictationStore.self) private var store
   @State private var confirmReset = false
@@ -45,9 +132,7 @@ struct StatsView: View {
       .padding(20)
     }
     .background(Color(nsColor: .windowBackgroundColor))
-    .safeAreaInset(edge: .top, spacing: 0) {
-      if !stats.isEnabled { trackingOffBanner }
-    }
+    .safeAreaInset(edge: .top, spacing: 0) { if !stats.isEnabled { trackingOffBanner } }
     .toolbar {
       ToolbarItem {
         Picker("Range", selection: $stats.range) {
@@ -62,7 +147,7 @@ struct StatsView: View {
       }
       ToolbarItem {
         Menu {
-          Button("Show stats file") { revealFile() }
+          Button("Show stats file") { if let url = stats.fileURL { FileDialogs.reveal(url) } }
           Divider()
           Button("Reset stats…", role: .destructive) { confirmReset = true }
         } label: {
@@ -76,24 +161,14 @@ struct StatsView: View {
       stats.refresh()
     }
     .onDisappear { stats.visible = false }
-    .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
-      stats.refresh()
-    }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
-    { _ in
-      stats.refresh()
-    }
-    .onReceive(
-      NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-    ) { _ in
-      stats.refresh()
-    }
-    .confirmationDialog("Reset all dictation stats?", isPresented: $confirmReset) {
-      Button("Reset stats", role: .destructive) { Task { await stats.clear() } }
-    } message: {
-      Text("Words, streaks, and time saved start again from zero. History and vocabulary are kept.")
-    }
+    .onReceive(Self.refreshSignals) { _ in stats.refresh() }
+    .resetStatsDialog(isPresented: $confirmReset, stats: stats)
   }
+
+  private static let refreshSignals = Publishers.Merge3(
+    NotificationCenter.default.publisher(for: .NSCalendarDayChanged),
+    NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification),
+    NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification))
 
   @ViewBuilder private func tiles(_ report: StatsReport) -> some View {
     StatsTile(
@@ -116,24 +191,22 @@ struct StatsView: View {
       title: "Dictations", value: StatsFormat.count(report.dictations),
       detail: report.averageWords.map {
         "\(StatsFormat.decimal($0, digits: 0)) words each on average."
-      }
-        ?? "Dictations that produced text.")
+      } ?? "Dictations that produced text.")
     StatsTile(
       title: "Speaking time", value: StatsFormat.duration(report.speakingSeconds),
       detail: "Plus \(StatsFormat.duration(report.latencySeconds)) waiting for text.")
     StatsTile(
-      title: "Streak",
-      value: "\(report.currentStreakDays) \(report.currentStreakDays == 1 ? "day" : "days")",
+      title: "Streak", value: Self.days(report.currentStreakDays),
       detail:
-        "Best \(report.bestStreakDays) \(report.bestStreakDays == 1 ? "day" : "days"). Active on \(report.activeDays) \(report.activeDays == 1 ? "day" : "days") in this range."
+        "Best \(Self.days(report.bestStreakDays)). Active on \(Self.days(report.activeDays)) in this range."
     )
   }
 
+  private static func days(_ count: Int) -> String { "\(count) \(count == 1 ? "day" : "days")" }
+
   @ViewBuilder private func wordsSection(_ report: StatsReport) -> some View {
     if store.settings.bool("PRIVACY_MODE") {
-      StatsCard(title: "Words") {
-        note("Hidden while “Hide dictated words on screen” is on.")
-      }
+      StatsCard(title: "Words") { note("Hidden while “Hide dictated words on screen” is on.") }
     } else if !store.stats.tracksWords {
       StatsCard(title: "Words") {
         HStack {
@@ -147,52 +220,49 @@ struct StatsView: View {
       }
     } else {
       HStack(alignment: .top, spacing: 16) {
-        StatsCard(
-          title: "Most used words",
-          subtitle:
-            "\(StatsFormat.count(report.distinctWords)) distinct words. Common function words are not counted."
-        ) {
-          if report.topWords.isEmpty {
-            note("No words counted yet.")
-          } else {
-            StatsWordList(words: report.topWords)
-          }
-        }
-        StatsCard(title: "Rarely used words", subtitle: "Words you dictate least often.") {
-          if report.rareWords.isEmpty {
-            note("No words counted yet.")
-          } else {
-            StatsWordList(words: report.rareWords)
-          }
-        }
+        wordCard(
+          "Most used words",
+          "\(StatsFormat.count(report.distinctWords)) distinct words. Common function words are not counted.",
+          report.topWords)
+        wordCard("Rarely used words", "Words you dictate least often.", report.rareWords)
       }
+    }
+  }
+
+  private func wordCard(_ title: String, _ subtitle: String, _ words: [StatsWordCount]) -> some View
+  {
+    StatsCard(title: title, subtitle: subtitle) {
+      if words.isEmpty { note("No words counted yet.") } else { StatsWordList(words: words) }
     }
   }
 
   private func details(_ report: StatsReport) -> some View {
     Grid(alignment: .leading, horizontalSpacing: 32, verticalSpacing: 8) {
       GridRow {
-        LabeledContent("Characters", value: StatsFormat.count(report.characters))
-        LabeledContent(
-          "Longest dictation",
-          value: report.longestWords == 0
-            ? "None" : "\(StatsFormat.count(report.longestWords)) words")
+        LabeledRows([
+          "Characters": StatsFormat.count(report.characters),
+          "Longest dictation": report.longestWords == 0
+            ? "None" : "\(StatsFormat.count(report.longestWords)) words",
+        ])
       }
       GridRow {
-        LabeledContent(
-          "Median latency",
-          value: report.medianLatencyMs.map { String(format: "%.0f ms", $0) } ?? "Not measured")
-        LabeledContent(
-          "Empty or failed turns", value: StatsFormat.count(report.attempts - report.dictations))
+        LabeledRows([
+          "Median latency": LatencySnapshot.milliseconds(report.medianLatencyMs),
+          "Empty or failed turns": StatsFormat.count(report.attempts - report.dictations),
+        ])
       }
       GridRow {
-        LabeledContent(
-          "First dictation",
-          value: report.firstDate.map { $0.formatted(.dateTime.day().month().year()) } ?? "None")
-        LabeledContent("Typing speed assumed", value: "\(report.typingWordsPerMinute) wpm")
+        LabeledRows([
+          "First dictation": report.firstDate.map(Self.day) ?? "None",
+          "Typing speed assumed": "\(report.typingWordsPerMinute) wpm",
+        ])
       }
     }
     .font(.callout)
+  }
+
+  private static func day(_ date: Date) -> String {
+    date.formatted(.dateTime.day().month().year())
   }
 
   private func emptyState(_ report: StatsReport) -> some View {
@@ -219,19 +289,18 @@ struct StatsView: View {
       Button("Turn on") { store.settings.set("STATS", "true") }
         .controlSize(.small).disabled(store.settings.isOverridden("STATS"))
     }
-    .font(.callout).foregroundStyle(.secondary)
+    .secondary(.callout)
     .padding(.horizontal, 20).padding(.vertical, 8)
     .background(.bar)
   }
 
   private func note(_ text: String) -> some View {
-    Text(text).font(.callout).foregroundStyle(.secondary)
-      .frame(maxWidth: .infinity, alignment: .leading)
+    Text(text).secondary(.callout).frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func sinceDetail(_ report: StatsReport) -> String? {
     guard report.range == .all, let first = report.firstDate else { return nil }
-    return "Since \(first.formatted(.dateTime.day().month().year()))."
+    return "Since \(Self.day(first))."
   }
 
   private func seriesSubtitle(_ report: StatsReport) -> String {
@@ -239,15 +308,6 @@ struct StatsView: View {
     case .hour: "Per hour"
     case .day: "Per day"
     case .month: "Per month"
-    }
-  }
-
-  private func revealFile() {
-    guard let url = store.stats.fileURL else { return }
-    if FileManager.default.fileExists(atPath: url.path) {
-      NSWorkspace.shared.activateFileViewerSelecting([url])
-    } else {
-      NSWorkspace.shared.activateFileViewerSelecting([url.deletingLastPathComponent()])
     }
   }
 }

@@ -1,15 +1,7 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
-import AVFoundation
-import AppKit
-import AudioToolbox
-import Carbon
-import CoreAudio
 import Foundation
-import IOKit
-import Network
-import SQLite3
 import XCTest
 
 @testable import TokEngine
@@ -138,5 +130,68 @@ final class CoreRegressionTests: XCTestCase {
       rotation.isReady && rotation.canCommitTurn,
       "healthy active turn defers idle rotation without opening a connection")
 
+  }
+
+  func testSettingCatalogDefaultsAndParsing() {
+    let direct = EngineConfiguration()
+    var fromCatalog = EngineConfiguration()
+    for setting in SettingCatalog.all { setting.resetToDefault(&fromCatalog) }
+    let loaded = EngineConfiguration.load(values: [:])
+
+    XCTAssertEqual(SettingCatalog.all.count, 62)
+    for config in [fromCatalog, loaded] {
+      XCTAssertEqual(config.soundFeedback, direct.soundFeedback)
+      XCTAssertEqual(config.releaseSound, direct.releaseSound)
+      XCTAssertEqual(config.hudRevealStyle, direct.hudRevealStyle)
+      XCTAssertEqual(config.hudParticles, direct.hudParticles)
+      XCTAssertEqual(config.customVocabularyFile, direct.customVocabularyFile)
+      XCTAssertEqual(config.logLevel, direct.logLevel)
+      XCTAssertEqual(config.languageCodes, direct.languageCodes)
+      XCTAssertEqual(config.holdToLockSec, direct.holdToLockSec)
+      XCTAssertEqual(config.lockLimitSec, direct.lockLimitSec)
+      XCTAssertEqual(config.restFallbackTimeout, direct.restFallbackTimeout)
+      XCTAssertEqual(config.trailSilenceDb, direct.trailSilenceDb)
+      XCTAssertEqual(config.quietMarginDb, direct.quietMarginDb)
+      XCTAssertEqual(config.liveInputPricePer1M, direct.liveInputPricePer1M)
+      XCTAssertEqual(config.liveOutputPricePer1M, direct.liveOutputPricePer1M)
+      XCTAssertEqual(config.restInputPricePer1M, direct.restInputPricePer1M)
+      XCTAssertEqual(config.restOutputPricePer1M, direct.restOutputPricePer1M)
+      XCTAssertEqual(config.postProcessInputPricePer1M, direct.postProcessInputPricePer1M)
+      XCTAssertEqual(config.postProcessOutputPricePer1M, direct.postProcessOutputPricePer1M)
+      XCTAssertEqual(config.experimentTag, direct.experimentTag)
+    }
+
+    let edge = EngineConfiguration.load(values: [
+      "HOLD_TO_LOCK": "999",
+      "LOCK_LIMIT": "-5",
+      "TYPING_WPM": "not-a-number",
+      "POST_PROCESS_TIMEOUT_MS": "999999",
+      "REST_FALLBACK_TIMEOUT": "45.5",
+      "LIVE_INPUT_PRICE_PER_1M": "-1",
+      "LIVE_OUTPUT_PRICE_PER_1M": "1500",
+      "POST_PROCESS_INPUT_PRICE_PER_1M": "nan",
+      "POST_PROCESS_OUTPUT_PRICE_PER_1M": "2000",
+      "HUD_REVEAL": "bogus",
+      "VAD_MODE": "bogus",
+      "POST_PROCESS_MODEL": "  gemini-test  ",
+      "EXPERIMENT_TAG": "  " + String(repeating: "x", count: 80) + "  ",
+      "TRAIL_SILENCE_DB": "-200",
+      "QUIET_MARGIN_DB": "99",
+    ])
+    XCTAssertEqual(edge.holdToLockSec, 60)
+    XCTAssertEqual(edge.lockLimitSec, 0)
+    XCTAssertEqual(edge.typingWordsPerMinute, 40)
+    XCTAssertEqual(edge.postProcessTimeoutMs, 10000)
+    XCTAssertEqual(edge.restFallbackTimeout, 45.5)
+    XCTAssertEqual(edge.liveInputPricePer1M, 2.50)
+    XCTAssertEqual(edge.liveOutputPricePer1M, 1500)
+    XCTAssertEqual(edge.postProcessInputPricePer1M, 1.50)
+    XCTAssertEqual(edge.postProcessOutputPricePer1M, 1000)
+    XCTAssertEqual(edge.hudRevealStyle, "drift")
+    XCTAssertEqual(edge.vadMode, "manual")
+    XCTAssertEqual(edge.postProcessModel, "gemini-test")
+    XCTAssertEqual(edge.experimentTag?.count, 64)
+    XCTAssertEqual(edge.trailSilenceDb, -80)
+    XCTAssertEqual(edge.quietMarginDb, 20)
   }
 }

@@ -38,26 +38,55 @@ def with_header(text, suffix):
     return shebang + "\n".join(header_lines(suffix)) + "\n\n" + body.lstrip("\n")
 
 
-def tracked_files():
+def tracked_files(include_untracked=False):
     patterns = [f"*{suffix}" for suffix in COMMENT_PREFIX]
+    command = ["git", "ls-files", "-z", "--cached"]
+    if include_untracked:
+        command.extend(["--others", "--exclude-standard"])
+    command.extend(["--", *patterns])
     output = subprocess.run(
-        ["git", "ls-files", "--", *patterns],
+        command,
         cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=10,
         check=True,
     ).stdout
-    return [ROOT / line for line in output.splitlines()]
+    files = []
+    for line in dict.fromkeys(output.split("\0")):
+        if not line:
+            continue
+        path = ROOT / line
+        if not path.is_symlink() and path.is_file():
+            files.append(path)
+    return files
 
 
 def main(arguments):
-    write = arguments == ["--write"]
-    if arguments not in ([], ["--check"], ["--write"]):
-        print("Usage: license_headers.py [--check | --write]", file=sys.stderr)
+    write = False
+    check = False
+    include_untracked = False
+    for arg in arguments:
+        if arg == "--write" and not write:
+            write = True
+        elif arg == "--check" and not check:
+            check = True
+        elif arg == "--include-untracked" and not include_untracked:
+            include_untracked = True
+        else:
+            print(
+                "Usage: license_headers.py [--check | --write] [--include-untracked]",
+                file=sys.stderr,
+            )
+            return 2
+    if write and check:
+        print(
+            "Usage: license_headers.py [--check | --write] [--include-untracked]",
+            file=sys.stderr,
+        )
         return 2
     missing = []
-    for path in tracked_files():
+    for path in tracked_files(include_untracked=include_untracked):
         text = path.read_text(encoding="utf-8")
         if has_header(text, path.suffix):
             continue
@@ -72,7 +101,10 @@ def main(arguments):
     if missing:
         print("Run: python3 Scripts/license_headers.py --write", file=sys.stderr)
         return 1
-    print("PASS: every tracked source file has the license header.")
+    if include_untracked:
+        print("PASS: every tracked and untracked source file has the license header.")
+    else:
+        print("PASS: every tracked source file has the license header.")
     return 0
 
 

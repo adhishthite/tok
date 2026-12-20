@@ -1,6 +1,7 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
+import Sparkle
 import XCTest
 
 @testable import Tok
@@ -60,5 +61,84 @@ final class StoreTests: XCTestCase {
     XCTAssertEqual(parsed["CUSTOM_VOCABULARY"], "a=b, c#d")
     XCTAssertEqual(parsed["INPUT_DEVICE"], "")
     XCTAssertEqual(parsed["LANGUAGE_CODES"], "en-IN,mr-IN")
+  }
+
+  func testUpdateDelegatePinsPostponementSelectorAndInvokesOnce() {
+    let delegate = UpdateDelegate()
+    let selector = NSSelectorFromString(
+      "updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:")
+    XCTAssertTrue(delegate.responds(to: selector))
+
+    var active = false
+    delegate.isDictationActive = { active }
+    let driver = SPUStandardUserDriver(hostBundle: .main, delegate: nil)
+    let updater = SPUUpdater(
+      hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: delegate)
+    let item = SUAppcastItem.empty()
+
+    var calls = 0
+    XCTAssertFalse(
+      delegate.updater(updater, shouldPostponeRelaunchForUpdate: item) { calls += 1 })
+    XCTAssertEqual(calls, 0)
+
+    active = true
+    XCTAssertTrue(
+      delegate.updater(updater, shouldPostponeRelaunchForUpdate: item) { calls += 1 })
+    XCTAssertEqual(calls, 0)
+
+    delegate.dictationEnded()
+    XCTAssertEqual(calls, 1)
+    delegate.dictationEnded()
+    XCTAssertEqual(calls, 1)
+  }
+
+  func testPostponedUpdateRunsOnceOnPauseAndPermissionLoss() throws {
+    let suite = "TokPostponeTests.\(UUID().uuidString)"
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let defaults = UserDefaults(suiteName: suite)!
+    defer {
+      defaults.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: directory)
+    }
+    var granted = true
+    let settings = SettingsStore(
+      defaults: defaults, supportDirectory: directory, readKey: { nil }, invalidateKeyCache: {})
+    let health = PermissionHealthStore(confirmationDelay: .zero, minimumInterval: 60) { .healthy }
+    let store = DictationStore(
+      settings: settings, permissionHealth: health,
+      currentPermissions: {
+        PermissionStatus(microphone: granted, accessibility: granted, inputMonitoring: granted)
+      })
+    store.updates.isDictationActive = { [weak store] in store?.dictationActive ?? false }
+    let delegate = try XCTUnwrap(
+      Mirror(reflecting: store.updates).children.compactMap { $0.value as? UpdateDelegate }.first)
+    let driver = SPUStandardUserDriver(hostBundle: .main, delegate: nil)
+    let updater = SPUUpdater(
+      hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: delegate)
+    let item = SUAppcastItem.empty()
+
+    var pauseCalls = 0
+    store.engineDidEmit(.listening(lockAfter: 15))
+    XCTAssertTrue(
+      delegate.updater(updater, shouldPostponeRelaunchForUpdate: item) { pauseCalls += 1 })
+    XCTAssertEqual(pauseCalls, 0)
+    store.setPaused(true)
+    XCTAssertEqual(store.status, .paused)
+    XCTAssertEqual(pauseCalls, 1)
+    store.setPaused(true)
+    store.updates.dictationEnded()
+    XCTAssertEqual(pauseCalls, 1)
+
+    var permissionCalls = 0
+    store.engineDidEmit(.listening(lockAfter: 15))
+    XCTAssertTrue(
+      delegate.updater(updater, shouldPostponeRelaunchForUpdate: item) { permissionCalls += 1 })
+    XCTAssertEqual(permissionCalls, 0)
+    granted = false
+    store.refreshPermissions()
+    XCTAssertEqual(store.status, .setup)
+    XCTAssertEqual(permissionCalls, 1)
+    store.updates.dictationEnded()
+    XCTAssertEqual(permissionCalls, 1)
   }
 }

@@ -4,23 +4,25 @@
 import AppKit
 import TokEngine
 
-public final class HUDController {
+@MainActor public final class HUDController {
   let hud = FloatingHUD()
   private var enabled = true
   private var generation: UInt64 = 0
-
-  public init(configuration: EngineConfiguration) { update(configuration: configuration) }
-
+  public init(configuration: EngineConfiguration) {
+    DispatchQueue.global(qos: .utility).async { [weak hud] in
+      let pipeline = HUDRenderer.prewarm()
+      DispatchQueue.main.async { [weak hud] in hud?.installPipeline(pipeline) }
+    }
+    update(configuration: configuration)
+  }
   public func update(configuration: EngineConfiguration) {
     enabled = configuration.showHUD
     hud.privacyMode = configuration.privacyMode
-    // Listening copy names the key the user must press in toggle mode, so both fields
-    // ride every settings change.
     hud.hotkeyMode = configuration.hotkeyMode
     hud.shortcutLabel = configuration.shortcutLabel
     hud.revealStyle = configuration.hudRevealStyle
     hud.particlesEnabled = configuration.hudParticles
-    if !enabled { hud.hide() }
+    if !enabled { hide() }
   }
 
   public func handle(_ event: EngineEvent) {
@@ -35,9 +37,7 @@ public final class HUDController {
     case .locked: hud.showLocked()
     case .processing: hud.showProcessing()
     case .busy: hud.showBusy()
-    case .hidden:
-      generation &+= 1
-      hud.hide()
+    case .hidden: hide()
     case .failure(let message): hud.showError(message: message)
     case .success(let text): hud.showSuccess(text: text)
     case .cancelled: hud.showCancelled()
@@ -54,9 +54,6 @@ public final class HUDController {
     default: break
     }
   }
-
-  // Progress inside a long finish. Changes only the processing header, so it is a no-op
-  // once the HUD has left the processing state.
   public func showProcessingStatus(_ text: String) {
     guard enabled else { return }
     hud.updateProcessingStatus(text)
@@ -65,23 +62,20 @@ public final class HUDController {
   public func preview() {
     generation &+= 1
     let expected = generation
-    hud.showListening(lockAfter: nil)
-    for index in 0..<24 {
-      DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.08) { [weak self] in
+    let sample = "Your words, right where you need them."
+    hud.showListening()
+    func after(_ delay: Double, _ action: @escaping @MainActor (FloatingHUD) -> Void) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
         guard let self, self.generation == expected else { return }
-        self.hud.updateAudioLevel(db: -32 + 12 * sin(Double(index) * 0.8))
+        action(self.hud)
       }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-      guard let self, self.generation == expected else { return }
-      self.hud.updateLiveText("Your words, right where you need them.")
+    for i in 0..<24 {
+      after(Double(i) * 0.08) { $0.updateAudioLevel(db: -32 + 12 * sin(Double(i) * 0.8)) }
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-      guard let self, self.generation == expected else { return }
-      self.hud.showSuccess(text: "Your words, right where you need them.")
-    }
+    after(0.6) { $0.updateLiveText(sample) }
+    after(2) { $0.showSuccess(text: sample) }
   }
-
   public func hide() {
     generation &+= 1
     hud.hide()
