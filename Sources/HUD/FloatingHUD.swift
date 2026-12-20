@@ -102,6 +102,9 @@ final class FloatingHUD: NSObject {
   // keep their own word ("Copied", "Cancelled"); every real failure reads "Error", because
   // a leading word like "No" or "Microphone" says nothing on its own.
   private var lastErrorWord = "Error"
+  // Status notice delivered while still listening (for example, Live falling back to REST);
+  // applied as the processing header when the user releases the key.
+  private var deferredProcessingStatus: String?
 
   static func shortErrorWord(_ message: String) -> String {
     let first = message.split(whereSeparator: { $0 == " " || $0 == "\n" }).first.map(String.init)
@@ -128,6 +131,8 @@ final class FloatingHUD: NSObject {
   private let contrastIncreased: () -> Bool
   private let accessibilityNotifications: NotificationCenter
   private var accessibilityObserver: NSObjectProtocol?
+  private let screenNotifications: NotificationCenter
+  private var screenObserver: NSObjectProtocol?
   private var lastReducedMotion: Bool
 
   var isTicking: Bool { displayLink != nil }
@@ -141,6 +146,7 @@ final class FloatingHUD: NSObject {
   init(
     reduceMotion: @escaping () -> Bool,
     accessibilityNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+    screenNotifications: NotificationCenter = .default,
     increaseContrast: @escaping () -> Bool = {
       NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
@@ -148,6 +154,7 @@ final class FloatingHUD: NSObject {
     motionReduced = reduceMotion
     contrastIncreased = increaseContrast
     self.accessibilityNotifications = accessibilityNotifications
+    self.screenNotifications = screenNotifications
     lastReducedMotion = reduceMotion()
     let screen = NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
     let screenFrame = screen.frame
@@ -289,7 +296,7 @@ final class FloatingHUD: NSObject {
     // Re-run screen-dependent layout whenever the display configuration changes
     // (monitor plugged/unplugged, resolution change, etc.) so the notch aura and
     // pill don't stay pinned to stale geometry.
-    NotificationCenter.default.addObserver(
+    screenObserver = screenNotifications.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification,
       object: nil,
       queue: .main
@@ -310,6 +317,7 @@ final class FloatingHUD: NSObject {
   }
 
   deinit {
+    if let screenObserver { screenNotifications.removeObserver(screenObserver) }
     if let accessibilityObserver {
       accessibilityNotifications.removeObserver(accessibilityObserver)
     }
@@ -319,7 +327,7 @@ final class FloatingHUD: NSObject {
     // Increase Contrast rides the same notification as Reduce Motion, and it can change
     // on its own, so it is handled before the reduced-motion early exit.
     applyContrastSurface()
-    let reduced = reduceMotion
+    let reduced = motionReduced()
     guard reduced != lastReducedMotion else { return }
     lastReducedMotion = reduced
     lastFrameState = nil
@@ -354,9 +362,7 @@ final class FloatingHUD: NSObject {
     }
   }
 
-  private var reduceMotion: Bool {
-    motionReduced()
-  }
+  private var reduceMotion: Bool { lastReducedMotion }
 
   // Recomputes screenFrame, notchInfo, and repositions the panels - the same geometry
   // math used to place them in init().
@@ -747,6 +753,11 @@ final class FloatingHUD: NSObject {
     transcriptLabel.attributedStringValue = body
   }
 
+  // Plain header text currently displayed in the eyebrow label.
+  var currentHeaderText: String {
+    headerLabel.attributedStringValue.string
+  }
+
   // Plain transcript text with any streaming caret stripped.
   var currentTranscriptText: String {
     var text = transcriptLabel.attributedStringValue.string
@@ -773,6 +784,7 @@ final class FloatingHUD: NSObject {
   func showListening(lockAfter: TimeInterval? = nil) {
     hideWorkItem?.cancel()
     shownTarget = true
+    deferredProcessingStatus = nil
 
     clearLockRing()
     lockPulse.value = 0.0
@@ -905,6 +917,18 @@ final class FloatingHUD: NSObject {
       return
     }
 
+    // An empty update is a spoken edit that removed every word ("Delete everything"), so the
+    // old words must go and the pill shrinks back.
+    if text.isEmpty {
+      if notchGlowView.state == .processing {
+        setTranscript("Finishing…", color: NSColor(white: 1.0, alpha: 0.70), caret: false)
+      } else {
+        setTranscript("", color: .white, caret: true)
+      }
+      retargetWidth(HUDMetrics.minPillWidth)
+      return
+    }
+
     let clean = String(text.suffix(512)).replacingOccurrences(of: "\n", with: " ")
       .trimmingCharacters(in: .whitespaces)
     guard !clean.isEmpty else { return }
@@ -914,19 +938,22 @@ final class FloatingHUD: NSObject {
     setTranscript(clean, color: .white, caret: true, truncation: .byTruncatingHead)
 
     // Fluid auto-expansion based on text width. Once the target is at max width it can
-    // only stay there until the next showListening resets it, so stop paying the
-    // full-transcript measurement on every interim update.
+    // only stay there until an empty update or the next showListening resets it, so stop
+    // paying the full-transcript measurement on every interim update.
     if widthSpring.target < HUDMetrics.maxPillWidth {
-      let needed = neededWidth(forText: clean)
-      if abs(needed - widthSpring.target) > 8.0 {
-        widthSpring.target = needed
-        if reduceMotion {
-          widthSpring.snap()
-          applyFrame()
-        } else {
-          startTick()
-        }
-      }
+      retargetWidth(neededWidth(forText: clean))
+    }
+  }
+
+  // Follows the text width, ignoring changes too small to notice.
+  private func retargetWidth(_ width: CGFloat) {
+    guard abs(width - widthSpring.target) > 8.0 else { return }
+    widthSpring.target = width
+    if reduceMotion {
+      widthSpring.snap()
+      applyFrame()
+    } else {
+      startTick()
     }
   }
 
@@ -951,12 +978,14 @@ final class FloatingHUD: NSObject {
     hideWorkItem?.cancel()
     // Words still queued behind the lock hint are the freshest transcript there is.
     let deferred = deferredLiveText
+    let pendingStatus = deferredProcessingStatus
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .processing
     orbIcon.state = .processing
 
     crossfadeTextChange()
-    setHeader("Finishing", color: Palette.accentLight)
+    setHeader(pendingStatus ?? "Finishing", color: Palette.accentLight)
     // Keep the user's words on screen, just dimmed - wiping them for a status message
     // makes the pill feel like it lost the dictation.
     let existing =
@@ -975,13 +1004,19 @@ final class FloatingHUD: NSObject {
   // Progress inside a long finish, for example a fallback route taking over. Only the
   // eyebrow word changes, so the processing animation and the user's words stay put.
   func updateProcessingStatus(_ text: String) {
+    if notchGlowView.state == .listening {
+      deferredProcessingStatus = text
+      return
+    }
     guard notchGlowView.state == .processing else { return }
+    deferredProcessingStatus = nil
     crossfadeTextChange()
     setHeader(text, color: Palette.accentLight)
   }
 
   func showSuccess(text: String) {
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .success
     orbIcon.state = .success
@@ -1006,6 +1041,7 @@ final class FloatingHUD: NSObject {
   func showCancelled() {
     if !shownTarget { showListening() }
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .processing
     orbIcon.state = .processing
@@ -1026,6 +1062,7 @@ final class FloatingHUD: NSObject {
   func showError(message: String) {
     if !shownTarget { showListening() }
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .error
     orbIcon.state = .error
@@ -1039,16 +1076,7 @@ final class FloatingHUD: NSObject {
     waveformView.reset()
     // A recovery instruction is useless truncated, so the pill sizes itself to the
     // message (capped at maxPillWidth by neededWidth).
-    let needed = neededWidth(forText: shown)
-    if abs(needed - widthSpring.target) > 8.0 {
-      widthSpring.target = needed
-      if reduceMotion {
-        widthSpring.snap()
-        applyFrame()
-      } else {
-        startTick()
-      }
-    }
+    retargetWidth(neededWidth(forText: shown))
     HUDAnnouncer.announce(message)
 
     let workItem = DispatchWorkItem { [weak self] in
@@ -1068,6 +1096,7 @@ final class FloatingHUD: NSObject {
 
   func hide() {
     shownTarget = false
+    deferredProcessingStatus = nil
     clearLockRing()
     // Exits are brisker than entrances: stiffer spring, critically damped, retracing the
     // entrance mapping in reverse (each style exits the way it arrived).

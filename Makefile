@@ -6,7 +6,7 @@ APP := $(DERIVED)/Build/Products/$(CONFIGURATION)/Tok.app
 ACTIONLINT ?= actionlint
 XCODEBUILD := ./Scripts/xcodebuild.sh -project Tok.xcodeproj -scheme Tok -configuration $(CONFIGURATION) -derivedDataPath "$(DERIVED)" -destination 'platform=macOS'
 
-.PHONY: install clean check format lint generate build run test package test-live distribute containers notarize-app notarize-dmg profile-microphone icon check-updates settings-tool settings-reference check-settings test-cleanup-live test-tsan check-ci report harness-clips harness-build harness harness-smoke harness-direct harness-report
+.PHONY: install clean check format lint generate build run test package test-live distribute containers notarize-app notarize-dmg profile-microphone icon check-updates settings-tool settings-reference check-settings test-cleanup-live test-tsan check-ci report harness-clips harness-build harness harness-smoke harness-direct harness-rest harness-analyze harness-report
 
 install:
 	@command -v xcodegen >/dev/null || brew install xcodegen
@@ -44,6 +44,13 @@ harness-smoke: harness-build
 
 harness-direct: harness-build
 	@$(HARNESS_RUN) --seconds 7200 --label harness-direct -- "$$bin" --direct $(ARGS)
+
+harness-rest: harness-build
+	@$(HARNESS_RUN) --seconds 7200 --label harness-rest -- "$$bin" --rest $(ARGS)
+
+# FIXTURE_DB names a fixture history, never this Mac's own. Add ARGS=--offline to send nothing.
+harness-analyze: harness-build
+	@$(HARNESS_RUN) --seconds 1800 --label harness-analyze -- "$$bin" --analyze --history-db "$(FIXTURE_DB)" $(ARGS)
 
 harness-report:
 	python3 Scripts/bounded_run.py --seconds 60 --label harness-report -- python3 Scripts/harness_report.py $(ARGS)

@@ -111,6 +111,60 @@ final class StatsRepositoryTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: repository.url.path))
   }
 
+  func testClearRollsBackIfDeletingWordRowsFails() async throws {
+    let repository = StatsRepository(directory: directory)
+    try await repository.record(record("count tokens"), trackWords: true)
+    var db: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(repository.url.path, &db), SQLITE_OK)
+    defer { sqlite3_close(db) }
+    XCTAssertEqual(
+      sqlite3_exec(
+        db,
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON word_days BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        nil, nil, nil), SQLITE_OK)
+    do {
+      try await repository.clear()
+      XCTFail("Expected the clear transaction to fail")
+    } catch {
+      XCTAssertEqual(error as? StatsRepositoryError, .queryFailed)
+    }
+    let report = try await repository.report(range: .all, typingWordsPerMinute: 40)
+    XCTAssertEqual(report.words, 2)
+    XCTAssertEqual(report.distinctWords, 2)
+
+    XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER refuse_delete", nil, nil, nil), SQLITE_OK)
+    try await repository.clear()
+    let remaining = try await repository.words(since: .distantPast)
+    XCTAssertEqual(remaining, 0)
+  }
+
+  func testCachedConnectionReopensAfterReplacementAndDeletion() async throws {
+    let repository = StatsRepository(directory: directory)
+    try await repository.record(record("old"), trackWords: false)
+
+    let replacementDirectory = directory.appendingPathComponent("replacement")
+    let replacementURL = replacementDirectory.appendingPathComponent(StatsRepository.fileName)
+    do {
+      let replacement = StatsRepository(directory: replacementDirectory)
+      try await replacement.record(record("brand new"), trackWords: false)
+      var db: OpaquePointer?
+      XCTAssertEqual(sqlite3_open(replacementURL.path, &db), SQLITE_OK)
+      defer { sqlite3_close(db) }
+      XCTAssertEqual(
+        sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil), SQLITE_OK)
+    }
+    XCTAssertEqual(rename(replacementURL.path, repository.url.path), 0)
+    let words = try await repository.words(since: .distantPast)
+    XCTAssertEqual(words, 2)
+
+    try FileManager.default.removeItem(at: repository.url)
+    let empty = try await repository.words(since: .distantPast)
+    XCTAssertEqual(empty, 0)
+    try await repository.record(record("recreated"), trackWords: false)
+    let recreated = try await repository.words(since: .distantPast)
+    XCTAssertEqual(recreated, 1)
+  }
+
   private func columns(_ db: OpaquePointer?, table: String) -> Set<String> {
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table))", -1, &statement, nil) == SQLITE_OK

@@ -47,6 +47,29 @@ final class RestDecoderTests: XCTestCase {
       .text("one two"))
   }
 
+  func testAudioJoinsSegmentsAndJSONKeepsSplitStringIntact() {
+    let parts: [[String: Any]] = [
+      ["thought": true, "audioTranscription": ["text": "ignore"], "text": "ignore"],
+      ["audioTranscription": ["text": " hello "], "text": "wrong"],
+      ["audioTranscription": ["text": "  "]],
+      ["text": "नमस्ते"],
+    ]
+    let audio = ["candidates": [["finishReason": "STOP", "content": ["parts": parts]]]]
+    XCTAssertEqual(
+      GeminiRestClient.decodeTranscription(audio, model: "gemini-transcribe-1"),
+      .text("hello नमस्ते"))
+    let jsonParts = [["text": #"{"text":"Lu"#], ["text": #"cy"}"#]]
+    let json = ["candidates": [["finishReason": "STOP", "content": ["parts": jsonParts]]]]
+    XCTAssertEqual(decode(json), .text(#"{"text":"Lucy"}"#))
+  }
+
+  func testStoppedAudioWithNoWordsIsEmpty() {
+    let parts = [["audioTranscription": ["text": "\n "]], ["audioTranscription": [:]]]
+    XCTAssertEqual(
+      GenerateContentDecoder.decodeAudioTranscription(
+        ["candidates": [["finishReason": "STOP", "content": ["parts": parts]]]]), .empty)
+  }
+
   func testInlineAudioSizeMathMatchesTheDocumentedCap() {
     // 4 base64 characters per 3 encoded bytes, padded.
     XCTAssertEqual(GeminiRestClient.inlineAudioBytes(encodedByteCount: 44), 60)

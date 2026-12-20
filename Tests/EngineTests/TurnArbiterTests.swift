@@ -1,0 +1,320 @@
+// Copyright 2026 Adhish Thite
+// SPDX-License-Identifier: Apache-2.0
+
+import AppKit
+import Foundation
+import XCTest
+
+@testable import TokEngine
+
+/// The live and backup routes through the real pipeline, with both services replaced.
+final class TurnArbiterTests: XCTestCase {
+  private var restCalls: [(DictationEngine.RestResult) -> Void] = []
+  private var pasted: [String] = []
+  private var log: [String] = []
+
+  private func makeEngine(
+    live: Bool = true, restModel: String = "gemini-fixture-flash", fallbackTimeout: Double = 30
+  ) -> (engine: DictationEngine, recorder: EngineEventRecorder) {
+    var config = EngineConfiguration()
+    config.geminiApiKey = "fixture-key"
+    config.geminiModel = restModel
+    config.enableLiveWebSocket = live
+    config.restFallbackTimeout = fallbackTimeout
+    config.showHUD = false
+    config.soundFeedback = false
+    config.duckAudio = false
+    config.learnCorrections = false
+    config.historyEnabled = false
+    config.postRollMs = 0
+    config.micIdleTimeoutSec = 0
+    config.keepMicrophoneWarm = true
+    let engine = DictationEngine(
+      config: config, delivery: .sink { [weak self] in self?.pasted.append($0) })
+    let recorder = EngineEventRecorder()
+    engine.delegate = recorder
+    engine.restTranscribe = { [weak self] _, completion in
+      self?.log.append("rest")
+      self?.restCalls.append(completion)
+      return CancellableRequest()
+    }
+    if let client = engine.liveClient {
+      client.fixtureOffline()
+      client.connect()
+      client.recoveryReady()
+      client.startNewTurn(token: engine.currentTurnToken)
+      client.fixtureDrainWrites()
+    }
+    return (engine, recorder)
+  }
+
+  private func runTurn(_ engine: DictationEngine, seconds: Double) {
+    engine.audioCapture.fixtureSpokenCapture(seconds: seconds)
+    engine.processingLock.lock()
+    engine.isProcessing = true
+    engine.processingLock.unlock()
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+  }
+
+  private func answerRest(
+    _ engine: DictationEngine, _ index: Int, _ result: DictationEngine.RestResult
+  ) {
+    guard restCalls.indices.contains(index) else { return XCTFail("REST call \(index) not made") }
+    restCalls[index](result)
+    drain(engine)
+  }
+
+  private func drain(_ engine: DictationEngine) {
+    for _ in 0..<5 {
+      engine.liveClient?.fixtureDrainWrites()
+      engine.sessionQueue.sync {}
+    }
+  }
+
+  private func outcomes(_ recorder: EngineEventRecorder) -> [String] {
+    recorder.events.compactMap {
+      if case .turnSettled(let record) = $0 { return record.outcome }
+      return nil
+    }
+  }
+
+  private let empty = DictationEngine.RestResult.success(
+    (text: "", latencyMs: 1, inputTokens: nil, outputTokens: nil))
+  private func text(_ value: String) -> DictationEngine.RestResult {
+    .success((text: value, latencyMs: 1, inputTokens: 10, outputTokens: 2))
+  }
+
+  func testTheCommitLeavesBeforeTheHedgeIsEncoded() {
+    let (engine, _) = makeEngine()
+    let client = engine.liveClient!
+    engine.restTranscribe = { [weak self] _, completion in
+      client.fixtureDrainWrites()
+      self?.log.append(client.isCommitting ? "rest_after_commit" : "rest_before_commit")
+      self?.restCalls.append(completion)
+      return CancellableRequest()
+    }
+    runTurn(engine, seconds: 2.5)
+    XCTAssertEqual(log, ["rest_after_commit"])
+    engine.stop()
+  }
+
+  func testDirectRestDiscardsQueuedLiveAudioBeforeHandshakeCompletes() throws {
+    let (engine, recorder) = makeEngine()
+    defer { engine.stop() }
+    let client = try XCTUnwrap(engine.liveClient)
+    client.abandonTurn()
+    client.connect()
+    let epoch = client.fixtureConnectionID
+    client.writeTransport = { _, _, _ in XCTFail("exclusive REST must not send live audio") }
+    client.startNewTurn(token: engine.currentTurnToken)
+    client.sendAudioChunk(Data([1, 0]))
+    XCTAssertGreaterThan(client.recoveryPending, 0)
+    runTurn(engine, seconds: 1)
+    XCTAssertEqual(client.recoveryPending, 0)
+    client.recoveryReady()
+    drain(engine)
+    answerRest(engine, 0, text("REST only"))
+    XCTAssertEqual(outcomes(recorder), ["success"])
+    XCTAssertEqual(client.fixtureConnectionID, epoch)
+  }
+
+  func testForeignMinusTwoAfterEmptyHedgeStillRetries() throws {
+    let (engine, _) = makeEngine()
+    defer { engine.stop() }
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    let client = try XCTUnwrap(engine.liveClient)
+    client.connectionFailed(
+      epoch: client.fixtureConnectionID, error: NSError(domain: "fixture", code: -2))
+    drain(engine)
+    XCTAssertEqual(restCalls.count, 2)
+    answerRest(engine, 1, text("Resent"))
+    XCTAssertEqual(pasted.count, 1)
+  }
+
+  func testAnEmptyHedgeDoesNotEndAViableLiveTurn() {
+    let (engine, recorder) = makeEngine()
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    XCTAssertFalse(engine.turnSettled)
+    XCTAssertEqual(restCalls.count, 1, "no re-send while the live route can answer")
+    engine.liveClient?.fixtureMessage([
+      "inputTranscription": ["text": "Live words."], "turnComplete": true,
+    ])
+    drain(engine)
+    XCTAssertEqual(pasted.count, 1)
+    XCTAssertTrue(pasted.first?.hasPrefix("Live words.") == true)
+    XCTAssertEqual(outcomes(recorder), ["success"])
+    engine.stop()
+  }
+
+  func testALiveFailureAfterAnEmptyHedgeResendsOnce() {
+    let (engine, recorder) = makeEngine()
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    engine.liveClient?.recoveryConnectionFailure()
+    drain(engine)
+    XCTAssertEqual(restCalls.count, 2)
+    XCTAssertFalse(engine.turnSettled)
+    answerRest(engine, 1, empty)
+    XCTAssertEqual(restCalls.count, 2)
+    XCTAssertEqual(outcomes(recorder), ["empty"])
+    engine.stop()
+  }
+
+  func testALiveFailureAfterAnEmptyTranscribeHedgeSettlesEmpty() {
+    let (engine, recorder) = makeEngine(restModel: "gemini-3.5-transcribe")
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    engine.liveClient?.recoveryConnectionFailure()
+    drain(engine)
+    XCTAssertEqual(restCalls.count, 1)
+    XCTAssertEqual(outcomes(recorder), ["empty"])
+    engine.stop()
+  }
+
+  func testDirectRestResendsAnEmptyAnswerOnceExceptForTranscribeModels() {
+    let (general, generalRecorder) = makeEngine(live: false)
+    runTurn(general, seconds: 1)
+    answerRest(general, 0, empty)
+    XCTAssertEqual(restCalls.count, 2)
+    answerRest(general, 1, text("Second try."))
+    XCTAssertEqual(outcomes(generalRecorder), ["success"])
+    general.stop()
+    restCalls = []
+    let (dedicated, dedicatedRecorder) = makeEngine(live: false, restModel: "gemini-3.5-transcribe")
+    runTurn(dedicated, seconds: 1)
+    answerRest(dedicated, 0, empty)
+    XCTAssertEqual(restCalls.count, 1)
+    XCTAssertEqual(outcomes(dedicatedRecorder), ["empty"])
+    dedicated.stop()
+  }
+
+  func testTheDeadlineReportsAnEmptyAnswerAsNoSpeech() {
+    let (engine, recorder) = makeEngine()
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    engine.sessionQueue.sync { engine.settleAtDeadline(turnId: 1, duration: 2.5) }
+    XCTAssertEqual(outcomes(recorder), ["empty"])
+    engine.stop()
+  }
+
+  func testTheDeadlineStillReportsAnError() {
+    for error in [nil, NSError(domain: "fixture", code: 9)] {
+      let (engine, recorder) = makeEngine()
+      runTurn(engine, seconds: 1)
+      engine.sessionQueue.sync {
+        engine.restReturnedEmpty = error != nil
+        engine.lastRestError = error
+        engine.settleAtDeadline(turnId: 1, duration: 1)
+      }
+      XCTAssertEqual(outcomes(recorder), ["error"])
+      engine.stop()
+    }
+  }
+
+  func testASettledTurnKeepsNoAudio() {
+    let (engine, _) = makeEngine(live: false)
+    runTurn(engine, seconds: 1)
+    engine.sessionQueue.sync { XCTAssertNotNil(engine.turnRestAudio) }
+    answerRest(engine, 0, text("Words."))
+    engine.sessionQueue.sync { XCTAssertNil(engine.turnRestAudio) }
+    XCTAssertTrue(engine.audioCapture.recordedPCMData.isEmpty)
+    engine.stop()
+  }
+
+  func testTheReleaseCueWaitsForTheRecordingToEnd() {
+    var config = EngineConfiguration()
+    config.enableLiveWebSocket = false
+    config.historyEnabled = false
+    config.learnCorrections = false
+    config.soundFeedback = true
+    config.releaseSound = true
+    config.duckAudio = false
+    config.postRollMs = 0
+    config.keepMicrophoneWarm = true
+    config.micIdleTimeoutSec = 0
+    let engine = DictationEngine(config: config, delivery: .sink { _ in })
+    var recordingAtCue: [Bool] = []
+    engine.playReleaseSound = { _ in recordingAtCue.append(engine.audioCapture.isRecording) }
+    // A click too short to transcribe: the cue still acknowledges the release.
+    engine.audioCapture.fixtureRejectedCapture(silent: false)
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+    XCTAssertEqual(recordingAtCue, [false])
+    XCTAssertTrue(engine.audioCapture.recordedPCMData.isEmpty)
+    engine.stop()
+  }
+
+  func testAClipThatWasNeverMeasuredStaysOnTheMac() throws {
+    var config = EngineConfiguration()
+    config.enableLiveWebSocket = false
+    config.historyEnabled = false
+    config.soundFeedback = false
+    config.duckAudio = false
+    config.keepMicrophoneWarm = true
+    config.micIdleTimeoutSec = 0
+    // Refused before any request, so even a wrong answer here sends nothing.
+    config.geminiModel = "a..b"
+    let engine = DictationEngine(config: config, delivery: .sink { _ in })
+    let recorder = EngineEventRecorder()
+    engine.delegate = recorder
+    let capture = CapturedAudio(
+      pcmData: Data(count: 64_000), duration: 2, chunkCount: 20, capturedBytes: 64_000,
+      peakDb: nil, speechFrames: 100, interrupted: false,
+      finalize: CaptureFinalizeStats(
+        exit: "none", drainMs: 0, trailWaitMs: 0, bankedQuietMs: 0, quietResets: 0,
+        trailPeakDb: nil, noiseFloorDb: nil, quietThresholdDb: nil))
+    engine.sessionQueue.sync {
+      engine.isProcessing = true
+      engine.finishTurn(capture, startTime: ProcessInfo.processInfo.systemUptime)
+      XCTAssertNil(engine.restAttemptStart, "no transcription was attempted")
+    }
+    XCTAssertFalse(engine.isProcessing)
+    let records = recorder.events.compactMap { event -> TurnRecord? in
+      if case .turnSettled(let record) = event { return record }
+      return nil
+    }
+    XCTAssertEqual(records.map(\.outcome), ["empty"])
+    XCTAssertNil(try XCTUnwrap(records.first).peakDb)
+    engine.stop()
+  }
+
+  func testWakeAndScreenLockParkUntilStopRemovesTheObservers() {
+    let (engine, _) = makeEngine()
+    let client = engine.liveClient!
+    client.disconnect()
+    client.abandonTurn()
+    // Plain centers: the real ones would reach other apps on this Mac.
+    let workspace = NotificationCenter()
+    let distributed = NotificationCenter()
+    engine.registerPowerObservers(workspace: workspace, distributed: distributed)
+    var kinds: [String] = []
+    client.onConnectionEvent = { kind, _, _ in kinds.append(kind) }
+    client.connect()
+    distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+    XCTAssertEqual(client.socketStateAtKeydown.state, "parked")
+    client.wakeIfParked()
+    workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+    XCTAssertEqual(client.socketStateAtKeydown.state, "parked")
+    XCTAssertEqual(
+      kinds, ["connect_reconnect", "closed_by_client", "connect_wake", "closed_by_client"],
+      "neither notification opens a connection")
+    client.wakeIfParked()
+    engine.stop()
+    engine.sessionQueue.sync {}
+    let events = kinds
+    workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+    distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+    XCTAssertEqual(kinds, events)
+    XCTAssertEqual(client.socketStateAtKeydown.state, "closed")
+  }
+}

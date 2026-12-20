@@ -46,6 +46,40 @@ final class HUDCopyTests: XCTestCase {
     XCTAssertEqual(hud.currentTranscriptText, "Finishing…")
   }
 
+  func testAnEmptyLiveUpdateClearsTheWordsAndShrinksThePill() {
+    let hud = makeHUD()
+    defer { tearDown(hud) }
+
+    hud.showListening()
+    hud.updateLiveText("Synthetic fixture with enough words to expand the listening pill")
+    XCTAssertGreaterThan(hud.widthSpring.target, HUDMetrics.minPillWidth)
+    hud.updateLiveText(" ")
+    XCTAssertTrue(
+      hud.currentTranscriptText.hasPrefix("Synthetic"), "whitespace is not a clear")
+    hud.updateLiveText("")
+    XCTAssertEqual(hud.currentTranscriptText, "")
+    XCTAssertEqual(hud.widthSpring.target, HUDMetrics.minPillWidth)
+
+    hud.updateLiveText("Second draft")
+    XCTAssertEqual(hud.currentTranscriptText, "Second draft")
+    hud.showProcessing()
+    hud.updateLiveText("")
+    XCTAssertEqual(hud.currentTranscriptText, "Finishing…")
+  }
+
+  func testAClearQueuedBehindTheLockHintIsNotLost() {
+    // Motion on, so the lock hint holds live text back instead of showing it at once.
+    let hud = FloatingHUD(reduceMotion: { false })
+    defer { tearDown(hud) }
+
+    hud.showListening(lockAfter: 2)
+    hud.updateLiveText("Synthetic fixture words")
+    hud.showLocked()
+    hud.updateLiveText("")
+    hud.showProcessing()
+    XCTAssertEqual(hud.currentTranscriptText, "Finishing…")
+  }
+
   func testErrorLingerStretchesForRecoveryInstructions() {
     XCTAssertEqual(FloatingHUD.errorLinger(for: "Microphone busy."), 1.4)
     XCTAssertEqual(FloatingHUD.errorLinger(for: "Copied."), 3.0)
@@ -90,5 +124,22 @@ final class HUDCopyTests: XCTestCase {
     hud.showSuccess(text: "Synthetic fixture words")
     hud.updateProcessingStatus("Using backup route")
     XCTAssertEqual(hud.currentTranscriptText, "Synthetic fixture words")
+    XCTAssertEqual(hud.currentHeaderText, "DONE")
+  }
+
+  func testProcessingStatusDuringListeningCarriesIntoProcessing() {
+    let hud = makeHUD()
+    defer { tearDown(hud) }
+
+    hud.showListening()
+    hud.updateProcessingStatus("Live unavailable. Using backup route.")
+    XCTAssertEqual(hud.currentHeaderText, "LISTENING")
+    hud.showProcessing()
+    XCTAssertEqual(hud.currentHeaderText, "LIVE UNAVAILABLE. USING BACKUP ROUTE.")
+
+    // A new turn clears any prior deferred status.
+    hud.showListening()
+    hud.showProcessing()
+    XCTAssertEqual(hud.currentHeaderText, "FINISHING")
   }
 }

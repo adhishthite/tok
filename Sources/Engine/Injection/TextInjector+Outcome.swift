@@ -12,5 +12,5 @@ import Network
 import SQLite3
 
 extension TextInjector {
-  enum Outcome { case dispatched, clipboardUnavailable, dispatchCancelled, failed }
+  enum Outcome { case dispatched, copied, clipboardUnavailable, dispatchCancelled, failed }
 }

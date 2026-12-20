@@ -15,94 +15,55 @@ import Foundation
 /// Each worker holds one persistent socket per arm, as the app holds one, and runs every
 /// clip on every arm back to back in a rotating order, so network contention falls on
 /// all arms alike. Audio is paced in real time, chunk by chunk, like the capture engine.
-final class DirectRunner {
+final class DirectRunner: BackgroundRunner {
   private let options: HarnessOptions
-  private let clips: [HarnessClip]
   private let arms: [HarnessArm]
   private let configurations: [String: EngineConfiguration]
   private let clipDirectory: URL
-  let runId: String
-  private let rows: FileHandle
-  private let lock = NSLock()
-  private var queue: [(index: Int, clip: HarnessClip, repeatIndex: Int)] = []
-  private var written = 0
-  private var stopRequested = false
+  private let queue: ClipQueue
+  private let log: HarnessRunLog
 
   private static let readyTimeout: TimeInterval = 20
   private static let resultTimeout: TimeInterval = 20
-  /// After the last word the capture engine keeps recording until the room is quiet;
-  /// real turns finish that in about 60 to 90 ms (capture_finalize_ms in history.db).
-  private static let postRollMs = 80.0
 
   init(
     options: HarnessOptions, clips: [HarnessClip], owner: [String: String], apiKey: String,
     vocabulary: String?, buildId: String
   ) throws {
     self.options = options
-    self.clips = clips
-    self.arms = options.arms.compactMap(HarnessArm.named)
-    var configurations: [String: EngineConfiguration] = [:]
-    for arm in arms {
-      configurations[arm.name] = HarnessSettings.configuration(
-        arm: arm, owner: owner, apiKey: apiKey, historyPath: "", buildId: buildId,
-        vocabulary: vocabulary)
-    }
-    self.configurations = configurations
+    arms = options.arms.compactMap(HarnessArm.named)
+    configurations = HarnessSettings.configurations(
+      arms: arms, owner: owner, apiKey: apiKey, buildId: buildId, vocabulary: vocabulary)
     clipDirectory = options.root.appendingPathComponent("build/harness/clips")
-    let runs = options.root.appendingPathComponent("build/harness/runs")
-    try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true)
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyyMMdd-HHmmss"
-    runId = "direct-" + formatter.string(from: Date())
-    let rowsURL = runs.appendingPathComponent("\(runId).jsonl")
-    FileManager.default.createFile(atPath: rowsURL.path, contents: nil)
-    rows = try FileHandle(forWritingTo: rowsURL)
-    var rng = SeededGenerator(seed: options.seed)
-    var items: [(index: Int, clip: HarnessClip, repeatIndex: Int)] = []
-    for repeatIndex in 0..<options.repeats {
-      for clip in clips.shuffled(using: &rng) {
-        items.append((items.count, clip, repeatIndex))
-      }
-    }
-    queue = items.reversed()
+    queue = ClipQueue(clips: clips, repeats: options.repeats, seed: options.seed)
+    log = try HarnessRunLog(root: options.root, prefix: "direct")
   }
 
-  func requestStop() {
-    lock.lock()
-    stopRequested = true
-    lock.unlock()
-  }
-
-  private func next() -> (index: Int, clip: HarnessClip, repeatIndex: Int)? {
-    lock.lock()
-    defer { lock.unlock() }
-    return stopRequested ? nil : queue.popLast()
-  }
+  func requestStop() { queue.stop() }
 
   func run() -> Int32 {
-    let total = queue.count
-    print(
-      "run \(runId): \(total) clips x \(arms.count) arms (\(arms.map(\.name).joined(separator: ", "))), \(options.workers) workers"
+    log.report(
+      "run \(log.runId): \(queue.count) clips x \(arms.count) arms (\(arms.map(\.name).joined(separator: ", "))), \(options.workers) workers"
     )
-    fflush(stdout)
     let group = DispatchGroup()
     for worker in 0..<options.workers {
       group.enter()
       Thread.detachNewThread { [self] in
-        work(worker: worker, total: total)
+        work(worker: worker)
         group.leave()
       }
     }
     group.wait()
-    try? rows.close()
-    print("finished: \(written) turns")
+    log.close()
+    log.report("finished: \(log.written) turns")
     return 0
   }
 
   // MARK: - Worker
 
-  private func work(worker: Int, total: Int) {
+  private func work(worker: Int) {
     var clients: [String: GeminiLiveClient] = [:]
+    var usages: [String: TrailingUsage] = [:]
     for arm in arms {
       guard let config = configurations[arm.name] else { continue }
       let client = GeminiLiveClient(
@@ -110,27 +71,35 @@ final class DirectRunner {
         smartTranscription: config.smartTranscription, languageCodes: config.languageCodes,
         customVocabulary: config.recognitionVocabulary, vadMode: config.vadMode,
         vadSilenceMs: config.vadSilenceMs, endpointAligned: config.wsEndpointAligned)
+      let usage = TrailingUsage()
+      client.onTrailingUsageUpdate = { usage.record(turn: $0, input: $1, output: $2) }
+      usages[arm.name] = usage
       client.connect(reason: "startup")
       clients[arm.name] = client
     }
     defer { for client in clients.values { client.shutdown() } }
     var rng = SeededGenerator(seed: options.seed &+ UInt64(worker) &* 7919)
-    while let item = next() {
+    while let item = queue.next() {
       guard let speech = try? DirectAudio.speech(url: url(for: item.clip)) else {
-        report("[\(item.clip.clipId)] cannot read clip audio")
+        log.report("[\(item.clip.clipId)] cannot read clip audio")
         continue
       }
       let lead = Double.random(in: 150...450, using: &rng)
       let offset = item.index % arms.count
       for arm in Array(arms[offset...] + arms[..<offset]) {
-        guard let client = clients[arm.name], let config = configurations[arm.name] else {
-          continue
-        }
+        guard let client = clients[arm.name], let usage = usages[arm.name],
+          let config = configurations[arm.name]
+        else { continue }
         var turnRng = SeededGenerator(seed: UInt64(item.index) &* 104_729 &+ 17)
         let row = turn(
-          client: client, config: config, arm: arm, item: item, speech: speech, leadMs: lead,
-          rng: &turnRng)
-        write(row, total: total)
+          client: client, usage: usage, config: config, arm: arm, item: item, speech: speech,
+          leadMs: lead, rng: &turnRng)
+        log.write(row, total: queue.count * arms.count)
+        if row.outcome != "success" {
+          log.report(
+            "[\(row.arm)] \(row.clipId) \(row.outcome ?? "-") \(row.failures.joined(separator: "; "))"
+          )
+        }
       }
     }
   }
@@ -140,28 +109,20 @@ final class DirectRunner {
   }
 
   private func turn(
-    client: GeminiLiveClient, config: EngineConfiguration, arm: HarnessArm,
-    item: (index: Int, clip: HarnessClip, repeatIndex: Int), speech: [Float], leadMs: Double,
-    rng: inout SeededGenerator
+    client: GeminiLiveClient, usage: TrailingUsage, config: EngineConfiguration, arm: HarnessArm,
+    item: ClipQueue.Item, speech: [Float], leadMs: Double, rng: inout SeededGenerator
   ) -> HarnessTurnRow {
-    let clip = item.clip
     var row = HarnessTurnRow(
-      runId: runId, startedAt: ISO8601DateFormatter().string(from: Date()), round: item.index,
-      arm: arm.name, turnIndex: item.index, turnInBlock: item.repeatIndex, clipId: clip.clipId,
-      phraseId: clip.phraseId, ttsModel: clip.ttsModel, voice: clip.voice, accent: clip.accent,
-      style: clip.style, language: clip.language ?? "en", codeSwitch: clip.codeSwitch,
-      clipSpeechS: clip.speechOffsetS - clip.speechOnsetS, plannedGapS: 0, actualGapS: 0,
-      leadMs: leadMs, tailMs: Self.postRollMs, captureStarted: true, failures: [],
-      keepMicWarm: config.keepMicrophoneWarm, micIdleTimeoutS: config.micIdleTimeoutSec,
-      endpointAligned: config.wsEndpointAligned, silenceFlushMs: config.silenceFlushMs,
-      ambientDb: DirectAudio.noiseDbfs, reference: clip.text)
-    row.mode = "direct"
+      streaming: item, arm: arm, config: config, runId: log.runId, mode: "direct",
+      model: config.geminiLiveModel, leadMs: leadMs, tailMs: options.tailMs)
+    row.vadMode = config.vadMode
 
     let readyBy = ProcessInfo.processInfo.systemUptime + Self.readyTimeout
     // Only a client with no socket at all needs a connect here. One that is mid-handshake
-    // (a post-turn session reset, or a scheduled reconnect) is already on its way to ready,
-    // and connecting again would cancel that handshake and open a second socket.
-    if client.socketStateAtKeydown.state == "closed" {
+    // (a post-turn session reset) is already on its way to ready, and connecting again would
+    // cancel that handshake and open a second socket. A reconnect still waiting out its backoff
+    // has no socket, so connecting here only replaces the wait.
+    if ["closed", "parked"].contains(client.socketStateAtKeydown.state) {
       client.connect(onlyWhenIdle: true, reason: "reconnect")
     }
     while !client.isReady, ProcessInfo.processInfo.systemUptime < readyBy {
@@ -169,19 +130,16 @@ final class DirectRunner {
     }
     guard client.isReady else {
       row.outcome = "not_ready"
+      row.socketStateAtKeydown = client.socketStateAtKeydown.state
       return row
     }
-    row.socketStateAtKeydown = "ready"
+    row.socketStateAtKeydown = client.socketStateAtKeydown.state
 
-    // Pre-roll arrives at once, as the capture engine's ring buffer does; the rest is
-    // paced in real time: lead-in, speech over room tone, then the post-roll.
-    var speechWithTone = speech
-    DirectAudio.addNoise(to: &speechWithTone, using: &rng)
-    let preRoll = DirectAudio.noise(milliseconds: Double(config.preRollMs), using: &rng)
-    let paced =
-      DirectAudio.noise(milliseconds: leadMs, using: &rng) + speechWithTone
-      + DirectAudio.noise(milliseconds: Self.postRollMs, using: &rng)
-    client.startNewTurn()
+    let (preRoll, paced) = DirectAudio.turn(
+      speech: speech, preRollMs: Double(config.preRollMs), leadMs: leadMs, tailMs: options.tailMs,
+      using: &rng)
+    let token = UUID()
+    client.startNewTurn(token: token)
     client.sendAudioChunk(DirectAudio.pcm16(preRoll))
     let chunk = max(1, Int(Double(config.chunkMs) * DirectAudio.sampleRate / 1000))
     let started = ProcessInfo.processInfo.systemUptime
@@ -230,11 +188,16 @@ final class DirectRunner {
     row.commitToTurnCompleteMs = split.turnCompleteMs
     switch outcome {
     case .success(let payload):
-      let text = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      row.outcome = text.isEmpty ? "empty" : "success"
       row.roundtripMs = roundtrip
-      row.hypothesis = text
-      row.accuracy = WordAccuracy(reference: clip.text, hypothesis: text)
+      row.applyTranscript(payload.text)
+      // The service can report usage after the transcript, so an unmetered turn waits out the
+      // window in which the replaced socket still listens for it.
+      let settled = client.lastTurnUsage
+      let late =
+        settled?.inputTokens != nil && settled?.outputTokens != nil
+        ? nil : usage.wait(for: token, timeout: GeminiLiveClient.retiredUsageGraceSeconds)
+      row.applyUsage(
+        input: late?.input ?? settled?.inputTokens, output: late?.output ?? settled?.outputTokens)
     case .failure(let error):
       row.outcome = "error"
       row.roundtripMs = roundtrip
@@ -244,33 +207,5 @@ final class DirectRunner {
       row.outcome = "timeout"
     }
     return row
-  }
-
-  // MARK: - Output
-
-  private func write(_ row: HarnessTurnRow, total: Int) {
-    let encoder = JSONEncoder()
-    encoder.keyEncodingStrategy = .convertToSnakeCase
-    encoder.outputFormatting = [.sortedKeys]
-    guard let data = try? encoder.encode(row) else { return }
-    lock.lock()
-    rows.write(data + Data("\n".utf8))
-    written += 1
-    let count = written
-    lock.unlock()
-    if count % 25 == 0 || count == total * arms.count {
-      report("\(count)/\(total * arms.count) turns")
-    }
-    if row.outcome != "success" {
-      report(
-        "[\(row.arm)] \(row.clipId) \(row.outcome ?? "-") \(row.failures.joined(separator: "; "))")
-    }
-  }
-
-  private func report(_ line: String) {
-    lock.lock()
-    print(line)
-    fflush(stdout)
-    lock.unlock()
   }
 }

@@ -117,7 +117,12 @@ targets:
   TokEngineTests:
     type: bundle.unit-test
     platform: macOS
-    sources: Tests/EngineTests
+    sources:
+      - Tests/EngineTests
+      - Tools/Harness/HarnessSettings.swift
+      - Tools/Harness/HarnessOptions.swift
+      - Tools/Harness/HarnessArm.swift
+      - Tools/Harness/HarnessError.swift
     dependencies:
       - target: TokEngine
       - sdk: libsqlite3.tbd

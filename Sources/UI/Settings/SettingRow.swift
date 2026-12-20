@@ -64,9 +64,29 @@ struct SettingRow: View {
       }
     case .text:
       LabeledContent(setting.title) {
-        TextField(setting.title, text: $textDraft, prompt: Text(setting.prompt ?? setting.title))
-          .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 280)
-          .focused($editing)
+        HStack {
+          TextField(setting.title, text: $textDraft, prompt: Text(setting.prompt ?? setting.title))
+            .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 280)
+            .focused($editing)
+          if let slot = ModelCatalog.slot(forSetting: setting.key) {
+            Menu {
+              ForEach(ModelCatalog.models(for: slot), id: \.self) { model in
+                Button(model) {
+                  textDraft = model
+                  store.settings.set(setting.key, model, syncCatalogPrices: true)
+                }
+              }
+            } label: {
+              Label("Catalog models", systemImage: "list.bullet")
+            }
+            .labelStyle(.iconOnly)
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(
+              "Choose a model. Prices that match the previous model's catalog rates update automatically."
+            )
+          }
+        }
       }
     case .microphone:
       MicrophonePicker(selection: stringBinding)

@@ -96,6 +96,29 @@ final class StatsViewStoreTests: XCTestCase {
     XCTAssertEqual(store.report.currentStreakDays, 2)
   }
 
+  func testSameDayWritesIncrementCacheAndRolloverReloadsIt() async throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    var now = Date(timeIntervalSince1970: 86_400)
+    let store = StatsViewStore(now: { now }, calendar: calendar)
+    store.configure(
+      directory: directory, enabled: true, trackWords: false, typingWordsPerMinute: 40)
+    store.record(turn("one two"))
+    await waitUntil { store.wordsToday == 2 }
+
+    let repository = try XCTUnwrap(store.repository)
+    try await repository.record(turn("external write"), trackWords: false, date: now)
+    store.record(turn("three"))
+    await waitUntil { store.wordsToday == 3 }
+    XCTAssertEqual(store.wordsToday, 3)
+
+    now = now.addingTimeInterval(86_400)
+    try await repository.record(turn("today baseline"), trackWords: false, date: now)
+    store.record(turn("four five"))
+    await waitUntil { store.wordsToday == 4 }
+    XCTAssertEqual(store.wordsToday, 4)
+  }
+
   func testFailedResetDoesNotLeaveRefreshDisabled() async throws {
     let store = StatsViewStore()
     store.configure(directory: directory, enabled: true, trackWords: true, typingWordsPerMinute: 40)

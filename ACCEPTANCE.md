@@ -75,6 +75,17 @@ slow turns without recording the exclusion and reason. Required: median below
 500 ms, with accuracy reported per language slice. Evaluate accuracy against the
 ground truth rather than treating Tok's output as correct.
 
+## Post-dictation microphone hold
+
+With Keep microphone ready off and the post-dictation hold at 0 seconds,
+check that the microphone indicator clears after dictation. Set the hold
+to 25 seconds and check that the indicator remains visible during the
+window and turns off when it expires. Repeat with a second dictation within
+the window, a cancelled turn, and a silent turn. Confirm that audio is kept
+in memory only between dictations and that a new dictation sends at most
+the configured pre-roll. Record cold and warm capture-start times and
+check idle battery impact before enabling the setting on a test device.
+
 ## Distribution and updates
 
 Follow [DISTRIBUTION.md](DISTRIBUTION.md). Record signatures and architecture,

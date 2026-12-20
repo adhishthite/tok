@@ -14,7 +14,7 @@ final class StatsViewStore {
   private(set) var report = StatsReport.empty(.week)
   private(set) var loading = false
   private(set) var error: String?
-  /// Words dictated today, for the menu-bar glance. Refreshed after every turn.
+  /// Words dictated today, for the menu-bar glance.
   private(set) var wordsToday = 0
   var visible = false
   @ObservationIgnored private(set) var repository: StatsRepository?
@@ -23,6 +23,8 @@ final class StatsViewStore {
   @ObservationIgnored private var typingWordsPerMinute = 40
   @ObservationIgnored private var reloadTask: Task<Void, Never>?
   @ObservationIgnored private var glanceTask: Task<Void, Never>?
+  @ObservationIgnored private var glanceDay: Date?
+  @ObservationIgnored private var glanceGeneration = 0
   @ObservationIgnored private let now: () -> Date
   @ObservationIgnored private let calendar: Calendar
 
@@ -46,6 +48,11 @@ final class StatsViewStore {
       repository?.url != url || isEnabled != enabled || self.trackWords != trackWords
       || self.typingWordsPerMinute != typingWordsPerMinute
     if repository?.url != url {
+      reloadTask?.cancel()
+      loading = false
+      glanceGeneration += 1
+      glanceDay = nil
+      wordsToday = 0
       repository = StatsRepository(directory: directory, calendar: calendar)
     }
     isEnabled = enabled
@@ -58,14 +65,20 @@ final class StatsViewStore {
   func record(_ turn: TurnRecord) {
     guard isEnabled, let repository else { return }
     let trackWords = self.trackWords
-    Task { [weak self] in
+    let date = now()
+    enqueueGlance { store in
       do {
-        try await repository.record(turn, trackWords: trackWords)
-        guard let self else { return }
-        self.refreshGlance()
-        self.reload()
+        let words = try await repository.record(turn, trackWords: trackWords, date: date)
+        guard store.repository === repository else { return }
+        let today = store.calendar.startOfDay(for: store.now())
+        if store.glanceDay != today {
+          await store.loadGlance(repository, day: today)
+        } else if store.calendar.startOfDay(for: date) == today {
+          store.wordsToday += words
+        }
+        store.reload()
       } catch {
-        self?.error = error.localizedDescription
+        if store.repository === repository { store.error = error.localizedDescription }
       }
     }
   }
@@ -96,26 +109,60 @@ final class StatsViewStore {
 
   func refreshGlance() {
     guard let repository else { return }
-    glanceTask?.cancel()
-    let start = calendar.startOfDay(for: now())
-    glanceTask = Task { [weak self] in
-      guard let words = try? await repository.words(since: start), !Task.isCancelled else { return }
-      self?.wordsToday = words
+    enqueueGlance { store in
+      guard store.repository === repository else { return }
+      await store.loadGlance(repository, day: store.calendar.startOfDay(for: store.now()))
     }
   }
 
   func clear() async {
     guard let repository else { return }
     reloadTask?.cancel()
-    glanceTask?.cancel()
-    do {
-      try await repository.clear()
-      wordsToday = 0
-      report = StatsReport.empty(range, typingWordsPerMinute: typingWordsPerMinute)
-      reload()
-    } catch {
-      loading = false
-      self.error = error.localizedDescription
+    let task = enqueueGlance { store in
+      do {
+        try await repository.clear()
+        guard store.repository === repository else { return }
+        store.loading = false
+        store.wordsToday = 0
+        store.glanceDay = store.calendar.startOfDay(for: store.now())
+        store.report = StatsReport.empty(
+          store.range, typingWordsPerMinute: store.typingWordsPerMinute)
+        store.reload()
+      } catch {
+        guard store.repository === repository else { return }
+        store.loading = false
+        store.error = error.localizedDescription
+      }
     }
+    await task.value
+  }
+
+  /// Orders refreshes, writes and clears so a refresh cannot count a turn that
+  /// will later increment the same total on completion.
+  @discardableResult
+  private func enqueueGlance(_ operation: @escaping @MainActor (StatsViewStore) async -> Void)
+    -> Task<Void, Never>
+  {
+    let previous = glanceTask
+    let task = Task { [weak self] in
+      await previous?.value
+      guard let self else { return }
+      await operation(self)
+    }
+    glanceTask = task
+    return task
+  }
+
+  private func loadGlance(_ repository: StatsRepository, day: Date) async {
+    if glanceDay != day {
+      wordsToday = 0
+      glanceDay = nil
+    }
+    let generation = glanceGeneration
+    guard let words = try? await repository.words(since: day), glanceGeneration == generation,
+      day == calendar.startOfDay(for: now())
+    else { return }
+    glanceDay = day
+    wordsToday = words
   }
 }

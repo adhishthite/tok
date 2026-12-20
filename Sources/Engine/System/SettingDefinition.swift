@@ -14,16 +14,17 @@ public struct SettingDefinition: Identifiable, Sendable {
   public let unit: SettingUnit?
   public let enabledWhen: SettingCondition?
   public let defaultValue: String
-  /// False for keys the app applies to a running engine, HUD, or store without rebuilding
-  /// the engine, tap, and live session (audit F30). Default true: rebuild.
-  public let restartsEngine: Bool
+  /// What a change to this key has to rebuild (audit F30). The default is everything.
+  public let reloadScope: SettingReloadScope
+  public var restartsEngine: Bool { reloadScope == .restartEngine }
   let apply: @Sendable (inout EngineConfiguration, String) -> Void
   public var id: String { key }
 
   init(
     key: String, title: String, help: String, group: SettingGroup, section: String,
     kind: SettingKind, prompt: String? = nil, unit: SettingUnit? = nil,
-    enabledWhen: SettingCondition? = nil, defaultValue: String, restartsEngine: Bool = true,
+    enabledWhen: SettingCondition? = nil, defaultValue: String,
+    reloadScope: SettingReloadScope = .restartEngine,
     apply: @escaping @Sendable (inout EngineConfiguration, String) -> Void
   ) {
     self.key = key
@@ -36,7 +37,7 @@ public struct SettingDefinition: Identifiable, Sendable {
     self.unit = unit
     self.enabledWhen = enabledWhen
     self.defaultValue = defaultValue
-    self.restartsEngine = restartsEngine
+    self.reloadScope = reloadScope
     self.apply = apply
   }
 }

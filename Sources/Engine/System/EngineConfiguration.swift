@@ -14,15 +14,15 @@ import SQLite3
 public struct EngineConfiguration: Sendable {
   public init() {}
   public var geminiApiKey: String = ""
-  public var geminiModel: String = "gemini-3.5-flash-lite"
-  public var geminiLiveModel: String = "gemini-3.5-transcribe-live"
+  public var geminiModel: String = ModelCatalog.recommendedRESTModel
+  public var geminiLiveModel: String = ModelCatalog.recommendedLiveModel
   public var smartTranscription: Bool = true
   public var postProcessEnabled = false
   public var postProcessAppContext = false
-  public var postProcessModel = "gemini-3.5-flash-lite"
+  public var postProcessModel = ModelCatalog.defaultCleanupModel
   public var postProcessTimeoutMs = 2500
-  public var postProcessInputPricePer1M = 0.30
-  public var postProcessOutputPricePer1M = 2.50
+  public var postProcessInputPricePer1M = 1.50
+  public var postProcessOutputPricePer1M = 7.50
   // Region-qualified BCP-47 codes, matching the live-transcribe language table (en-IN, mr-IN,
   // hi-IN, ...). Bare "en"/"mr" is not what the documented table lists.
   public var languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"]
@@ -124,17 +124,20 @@ public struct EngineConfiguration: Sendable {
   // Release the mic (status-bar indicator off) after this many seconds without a dictation;
   // the next key-down re-arms it. 0 = keep the mic always on (lowest latency, indicator lit).
   public var keepMicrophoneWarm: Bool = false
+  public var micWarmHoldSeconds: Int = 0
   public var micIdleTimeoutSec: Int = 300
   // Token pricing (USD per 1M tokens), used only for the per-dictation cost line in the
-  // diagnostics. Defaults match Aug 2026 public-preview pricing for the two default models.
-  public var liveInputPricePer1M: Double = 3.50  // gemini-3.5-transcribe-live audio input
-  public var liveOutputPricePer1M: Double = 21.00  // gemini-3.5-transcribe-live text output
-  public var restInputPricePer1M: Double = 0.30  // gemini-3.5-flash-lite input
-  public var restOutputPricePer1M: Double = 2.50  // gemini-3.5-flash-lite output
+  // diagnostics. Defaults match standard pricing for the default models.
+  public var liveInputPricePer1M: Double = 2.50
+  public var liveOutputPricePer1M: Double = 15.00
+  public var restInputPricePer1M: Double = 1.25
+  public var restOutputPricePer1M: Double = 7.50
   public var restoreClipboard: Bool = true
   // Append one trailing space to the injected/copied payload so back-to-back dictations
   // don't fuse ("...are you?Are you..."). Logs, HUD, and history keep the unpadded text.
   public var trailingSpace: Bool = true
+  /// Insert through Accessibility where the focused field supports it; paste everywhere else.
+  public var axInjectionEnabled: Bool = false
   public var logLevel: String = "verbose"
   // Local dictation history (SQLite). Every turn - success, empty, or error - becomes one row
   // so usage/latency/cost can be analyzed later. Plaintext on disk; disable with HISTORY=false.
@@ -153,8 +156,8 @@ public struct EngineConfiguration: Sendable {
   // Assigned by SettingsStore; never a user preference or imported .env setting.
   public var buildId: String = ""
   // Analyzer-only knobs (--analyze / make analyze). Analysis is rare and offline, so it
-  // can afford a stronger model than the REST fallback; empty falls back to GEMINI_MODEL.
-  public var analyzeModel: String = "gemini-3.7-flash"
+  // can use a stronger model than the REST fallback. An empty value uses the analyzer fallback.
+  public var analyzeModel: String = ModelCatalog.defaultAnalyzeModel
   // Free-text persona for the analysis prompt ("solutions architect at ...; daily terms:
   // GCP services, AI products") so the model can judge what a garbled phrase plausibly
   // meant. Also settable as "# context: ..." lines in the vocabulary file; the knob wins.

@@ -113,7 +113,10 @@ final class DiagnosticsTests: XCTestCase {
   func testDiagnosticsFileWritesTimestampedLines() {
     let directory = makeTempDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
-    let file = DiagnosticsFile(directory: directory)
+    let file = DiagnosticsFile(directory: directory) {
+      XCTAssertFalse(Thread.isMainThread)
+      return Date(timeIntervalSince1970: 0)
+    }
     file.write("[INFO] [APP] Session ready")
     file.write("[ERROR] [APP] Something failed")
     file.close()
@@ -124,7 +127,7 @@ final class DiagnosticsTests: XCTestCase {
     XCTAssertTrue(lines[0].hasSuffix("[INFO] [APP] Session ready"))
     XCTAssertTrue(lines[1].hasSuffix("[ERROR] [APP] Something failed"))
     // ISO 8601 timestamp prefix precedes the message on its own line.
-    XCTAssertTrue(lines[0].contains("T"), "expected an ISO 8601 timestamp prefix")
+    XCTAssertTrue(lines[0].hasPrefix("1970-01-01T00:00:00Z "))
   }
 
   func testDefaultRollThresholdCoversATwoWeekWindow() {

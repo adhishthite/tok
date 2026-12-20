@@ -15,21 +15,27 @@ final class MetricsStore {
   static let installIDCreatedKey = "TokMetricsInstallIDCreated"
   static let firstLaunchKey = "TokMetricsFirstLaunch"
   static let rotationDays = 90
-  static let queueLimit = 500
+  nonisolated static let queueLimit = 500
 
   private(set) var enabled = false
   private(set) var installID = ""
-  private(set) var queuedCount = 0
+  var queuedCount: Int { queuedPayloads.count }
+  private(set) var queuedPayloads: [String] = []
   private(set) var lastPayload: String?
   @ObservationIgnored private let defaults: UserDefaults
-  @ObservationIgnored private let queueURL: URL
+  @ObservationIgnored private let file: MetricsQueueFile
+  @ObservationIgnored private var queueGeneration = 0
   @ObservationIgnored private let now: () -> Date
 
   init(
-    defaults: UserDefaults = .standard, supportDirectory: URL, now: @escaping () -> Date = Date.init
+    defaults: UserDefaults = .standard, supportDirectory: URL,
+    ioQueue: DispatchQueue = DispatchQueue(
+      label: "com.adhishthite.tok.metrics-file", qos: .utility),
+    now: @escaping () -> Date = Date.init
   ) {
     self.defaults = defaults
-    self.queueURL = supportDirectory.appendingPathComponent("metrics-queue.jsonl")
+    self.file = MetricsQueueFile(
+      directory: supportDirectory, queue: ioQueue, limit: Self.queueLimit)
     self.now = now
   }
 
@@ -44,7 +50,7 @@ final class MetricsStore {
       defaults.set(now(), forKey: Self.firstLaunchKey)
     }
     installID = currentInstallID()
-    refreshQueueState()
+    submit(.load)
   }
 
   var daysSinceInstall: Int {
@@ -62,18 +68,10 @@ final class MetricsStore {
       osVersion: "\(os.majorVersion).\(os.minorVersion)", arch: Self.architecture, date: now())
   }
 
-  /// Appends one event. Events with keys outside the schema are refused.
-  ///
-  /// Audit F37: this used to read and rewrite the whole queue file on main for
-  /// every event. It now appends one line to the open file and tracks the count
-  /// in memory; a full read-trim-rewrite only happens once the queue actually
-  /// grows past the limit, not on every call.
+  /// Appends one documented event using the serial file queue.
   func record(_ event: MetricEvent) {
     guard enabled, event.undocumentedKeys.isEmpty, let data = try? event.json() else { return }
-    guard appendLine(data) else { return }
-    queuedCount += 1
-    lastPayload = Self.prettyJSON(String(decoding: data, as: UTF8.self))
-    if queuedCount > Self.queueLimit { trimQueue() }
+    submit(.append(data))
   }
 
   func resetInstallID() {
@@ -84,12 +82,23 @@ final class MetricsStore {
   }
 
   func deleteQueue() {
-    try? FileManager.default.removeItem(at: queueURL)
-    queuedCount = 0
+    queueGeneration += 1
+    queuedPayloads = []
     lastPayload = nil
+    submit(.delete)
   }
 
-  var queuedPayloads: [String] { queuedLines() }
+  /// Waits for earlier file work and its state updates.
+  func flush() async { await file.flush() }
+
+  private func submit(_ action: MetricsQueueFile.Action) {
+    let generation = queueGeneration
+    file.submit(action) { [weak self] lines, payload in
+      guard let self, self.queueGeneration == generation, self.enabled else { return }
+      self.queuedPayloads = lines
+      self.lastPayload = payload
+    }
+  }
 
   private func currentInstallID() -> String {
     let created = defaults.object(forKey: Self.installIDCreatedKey) as? Date
@@ -101,75 +110,6 @@ final class MetricsStore {
     defaults.set(id, forKey: Self.installIDKey)
     defaults.set(now(), forKey: Self.installIDCreatedKey)
     return id
-  }
-
-  private func queuedLines() -> [String] {
-    guard let text = try? String(contentsOf: queueURL, encoding: .utf8) else { return [] }
-    return text.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
-  }
-
-  /// Appends one JSON line to the queue file without reading it first, creating
-  /// the file (with the same permissions writeQueue uses) when it does not
-  /// exist yet. Returns false if the append could not be completed.
-  private func appendLine(_ data: Data) -> Bool {
-    let directory = queueURL.deletingLastPathComponent()
-    do {
-      try FileManager.default.createDirectory(
-        at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      if !FileManager.default.fileExists(atPath: queueURL.path) {
-        guard
-          FileManager.default.createFile(
-            atPath: queueURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { return false }
-      }
-      let handle = try FileHandle(forWritingTo: queueURL)
-      defer { try? handle.close() }
-      try handle.seekToEnd()
-      try handle.write(contentsOf: data + Data("\n".utf8))
-    } catch {
-      return false
-    }
-    return true
-  }
-
-  /// Reads the queue once, drops the oldest rows past the limit, and rewrites
-  /// it in one shot. Only called when the incrementally tracked count has
-  /// actually exceeded queueLimit, not on every recorded event.
-  private func trimQueue() {
-    var lines = queuedLines()
-    guard lines.count > Self.queueLimit else { return }
-    lines.removeFirst(lines.count - Self.queueLimit)
-    writeQueue(lines)
-  }
-
-  private func writeQueue(_ lines: [String]) {
-    let text = lines.joined(separator: "\n") + "\n"
-    do {
-      try FileManager.default.createDirectory(
-        at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      try text.write(to: queueURL, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes(
-        [.posixPermissions: 0o600], ofItemAtPath: queueURL.path)
-    } catch {
-      return
-    }
-    refreshQueueState()
-  }
-
-  private func refreshQueueState() {
-    let lines = queuedLines()
-    queuedCount = lines.count
-    lastPayload = lines.last.flatMap(Self.prettyJSON)
-  }
-
-  private static func prettyJSON(_ line: String) -> String? {
-    guard let data = line.data(using: .utf8),
-      let object = try? JSONSerialization.jsonObject(with: data),
-      let pretty = try? JSONSerialization.data(
-        withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-    else { return nil }
-    return String(decoding: pretty, as: UTF8.self)
   }
 
   private static var architecture: String {

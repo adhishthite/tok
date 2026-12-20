@@ -6,9 +6,9 @@ links to inspect local files and supporting details.
 
 ## What leaves your Mac
 
-- **Audio** goes to the Gemini API only while you hold the dictation shortcut,
-  and only to be transcribed. Tok keeps no audio. Google's handling of API
-  traffic is governed by the Gemini API terms for your key.
+- **Audio** goes to the Gemini API for transcription during a dictation,
+  including any pre-roll and trailing audio. Tok stores no audio on disk.
+  Google's handling of API traffic is governed by the Gemini API terms for your key.
 - **Your API key** is stored in the macOS Keychain and travels only in the
   request header to Google. Tok never logs it, copies it into diagnostics, or
   sends it anywhere else.
@@ -31,7 +31,30 @@ TypeSafe judgments through a third-party API. Build 16 removes that feature. On
 first launch it deletes any saved TypeSafe key from the Keychain and the
 judgment columns from the history database.
 
+### Gemini request storage
+
+Tok sends `"store": false` on Gemini REST (`generateContent`) requests to opt
+out of default request storage where supported. See [Google's logging documentation](https://aistudio.google.com/docs/logs-datasets).
+
+Google's Gemini API terms differ for Free and Paid tier keys. Google may use
+Free tier prompts and responses to improve its products, and human reviewers
+may review them under the applicable terms. Google does not use Paid tier
+prompts and responses to improve its products. See the
+[Gemini API terms](https://aistudio.google.com/docs/terms).
+
+Gemini 4 models, including Gemini Helium (`gemini-helium`), can store implicit
+cache prefixes of 4,096 tokens or more on encrypted SSD storage for up to 12
+hours. Tok sends `"cacheControl": {"mode": "OFF"}` on supported requests to
+opt out of new cache writes. Google documents that this setting takes effect
+on January 12, 2027. See [Google's caching documentation](https://aistudio.google.com/docs/caching?generate-content=true).
+
 ## What stays on your Mac
+
+- **Warm microphone audio** stays in memory between dictations. Tok releases
+  the microphone between dictations by default. The optional post-dictation
+  hold defaults to 0 seconds. When enabled, it keeps the microphone open
+  briefly after a spoken dictation, and macOS shows the microphone indicator.
+  Pre-roll can include audio from just before the next shortcut press.
 
 - **Dictation history** is a SQLite database in Tok's Application Support
   folder, or the path you set. Retention is controlled in Settings > Privacy.
@@ -131,7 +154,7 @@ One dictation finished, with or without text.
 | --- | --- | --- |
 | `outcome` | category | success, empty, error, delivery_failed, or other. |
 | `route` | category | live, fallback, or none. |
-| `delivery` | category | dispatched, copied, failed, or none. |
+| `delivery` | category | dispatched, copied, failed, other, or none. |
 | `finish` | category | release, lock_press, lock_limit, session_limit, input_interrupted, or other. |
 | `latency` | bucket | Release to delivery in milliseconds: <500, 500-1000, 1000-2000, 2000-4000, or 4000+. |
 | `audio` | bucket | Audio seconds: <2, 2-5, 5-15, 15-60, or 60+. |

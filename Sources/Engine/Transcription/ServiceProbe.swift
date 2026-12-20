@@ -8,7 +8,7 @@ public enum ServiceProbe {
   /// session and wait up to twelve seconds for setupComplete, which could not tell a bad key
   /// from a bad network and reported both with one message. This is the same endpoint the
   /// engine already warms, so a success here is the same access the engine needs.
-  static let probeURLString = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
+  static let probeURLString = GeminiEndpoint.modelListURL.absoluteString
   static let timeoutSeconds = 10.0
 
   /// models.get for one configured model: the cheapest call that fails for a mistyped,
@@ -17,43 +17,67 @@ public enum ServiceProbe {
   /// prefix or any other slash is refused: the runtime clients prepend "models/" themselves,
   /// so accepting it here would pass a name that fails at dictation time.
   static func modelURL(for model: String) -> URL? {
-    guard !model.isEmpty, model.allSatisfy({ $0.isLetter || $0.isNumber || "-._".contains($0) })
-    else { return nil }
-    return URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model)")
+    GeminiEndpoint.modelURL(for: model)
   }
 
   public static func validate(configuration: EngineConfiguration) async throws {
+    try await validate(configuration: configuration, requestStatus: status)
+  }
+
+  static func validate(
+    configuration: EngineConfiguration, requestStatus: (URL, String) async throws -> Int
+  ) async throws {
     guard !configuration.geminiApiKey.isEmpty else {
       throw NSError(
         domain: "Tok.Setup", code: 1,
         userInfo: [NSLocalizedDescriptionKey: "Enter an API key first."])
     }
-    guard let url = URL(string: probeURLString) else {
-      throw failure(code: 2, message: "Could not reach Gemini. Try again.")
-    }
     // Key first, so a bad key is reported as a bad key and not as a missing model.
-    let keyStatus = try await status(of: url, apiKey: configuration.geminiApiKey)
+    let keyStatus = try await requestStatus(GeminiEndpoint.modelListURL, configuration.geminiApiKey)
     if let problem = message(forStatus: keyStatus) {
       throw failure(code: keyStatus, message: problem)
     }
-    // Then each model the engine will actually call, in the order a dictation uses them. A
-    // REST-only configuration never opens a live session, so its live model is not checked.
+    // On-demand analysis validates its own model when the user requests it.
     for model in modelsToProbe(configuration) {
-      guard let modelURL = modelURL(for: model) else {
+      switch try await modelStatus(
+        for: model, apiKey: configuration.geminiApiKey, requestStatus: requestStatus)
+      {
+      case .available: break
+      case .invalidModelID:
         throw failure(code: 5, message: "The model name \"\(model)\" is not valid.")
-      }
-      let modelStatus = try await status(of: modelURL, apiKey: configuration.geminiApiKey)
-      if let problem = message(forModel: model, status: modelStatus) {
-        throw failure(code: modelStatus, message: problem)
+      case .missingAPIKey:
+        throw failure(code: 1, message: "Enter an API key first.")
+      case .unavailable(let status):
+        throw failure(
+          code: status, message: "The model \"\(model)\" is not available for this key.")
+      case .requestFailed(let status):
+        throw failure(
+          code: status, message: message(forStatus: status) ?? "Gemini is unavailable right now.")
       }
     }
+  }
+
+  /// Checks model availability through metadata only. Transport and cancellation errors throw.
+  public static func modelStatus(for model: String, apiKey: String) async throws -> ModelProbeStatus
+  {
+    try await modelStatus(for: model, apiKey: apiKey, requestStatus: status)
+  }
+
+  private static func modelStatus(
+    for model: String, apiKey: String, requestStatus: (URL, String) async throws -> Int
+  ) async throws -> ModelProbeStatus {
+    guard !apiKey.isEmpty else { return .missingAPIKey }
+    guard let url = modelURL(for: model) else { return .invalidModelID }
+    return ModelProbeStatus(httpStatus: try await requestStatus(url, apiKey))
   }
 
   static func modelsToProbe(_ configuration: EngineConfiguration) -> [String] {
     var models: [String] = []
     if configuration.enableLiveWebSocket { models.append(configuration.geminiLiveModel) }
     models.append(configuration.geminiModel)
-    return models.filter { !$0.isEmpty }
+    if configuration.postProcessEnabled { models.append(configuration.postProcessModel) }
+    var seen: Set<String> = []
+    return models.filter { !$0.isEmpty && seen.insert($0).inserted }
   }
 
   private static func status(of url: URL, apiKey: String) async throws -> Int {
@@ -65,7 +89,7 @@ public enum ServiceProbe {
     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     let response: URLResponse
     do {
-      (_, response) = try await URLSession.shared.data(for: request)
+      (_, response) = try await PostProcessingRedirectPolicy.session.data(for: request)
     } catch let error as URLError {
       try Task.checkCancellation()
       throw failure(code: 3, message: message(for: error))
@@ -77,21 +101,14 @@ public enum ServiceProbe {
     return http.statusCode
   }
 
-  /// nil means the model exists for this key. 403 and 404 name the model, because the key
-  /// itself already passed.
-  static func message(forModel model: String, status: Int) -> String? {
-    switch status {
-    case 200...299: return nil
-    case 403, 404: return "The model \"\(model)\" is not available for this key."
-    default: return message(forStatus: status)
-    }
-  }
-
   /// nil means the key works. Every other status maps to one short, actionable line.
   static func message(forStatus status: Int) -> String? {
     switch status {
     case 200...299: return nil
-    case 400, 401, 403: return "The API key was rejected. Check the key and try again."
+    case 401:
+      return
+        "The API key was rejected. New keys can take up to a minute to activate; wait a minute and try again."
+    case 400, 403: return "The API key was rejected. Check the key and try again."
     case 429: return "Rate limited. Try again in a minute."
     case 500...599: return "Gemini is unavailable right now."
     default: return "Gemini could not verify the key. Try again."

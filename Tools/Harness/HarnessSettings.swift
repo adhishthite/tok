@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import TokEngine
+
+@testable import TokEngine
 
 /// Builds the engine configuration for one arm: the owner's installed-app settings, read
 /// from its preferences domain, then the harness safety overrides, then the arm's own
@@ -110,7 +111,56 @@ enum HarnessSettings {
     values["GEMINI_API_KEY"] = apiKey
     var configuration = EngineConfiguration.load(values: values, vocabularyText: vocabulary)
     configuration.buildId = buildId
+    // Set directly as well: a settings catalog that does not list the arm's mode drops it, and
+    // the arm would then measure the baseline a second time under another name.
+    if let mode = arm.overrides["VAD_MODE"] { configuration.vadMode = mode }
     return configuration
+  }
+
+  /// Configurations by arm name for the runners that write no history.
+  static func configurations(
+    arms: [HarnessArm], owner: [String: String], apiKey: String, buildId: String,
+    vocabulary: String?
+  ) -> [String: EngineConfiguration] {
+    Dictionary(
+      uniqueKeysWithValues: arms.map {
+        (
+          $0.name,
+          configuration(
+            arm: $0, owner: owner, apiKey: apiKey, historyPath: "", buildId: buildId,
+            vocabulary: vocabulary)
+        )
+      })
+  }
+
+  /// Whether a path is the installed app's own history, or sits beside it. Benchmarks take a
+  /// fixture, never the owner's dictations.
+  static func isAppHistory(
+    _ path: String, owner: [String: String],
+    environmentPath: String? = ProcessInfo.processInfo.environment["HISTORY_DB"]
+  ) -> Bool {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Reject SQLite URI filenames outright: SQLite resolves file: URIs directly and can bypass
+    // filesystem path and inode checks.
+    if trimmed.isEmpty || trimmed.lowercased().hasPrefix("file:") { return true }
+    func resolved(_ path: String) -> URL {
+      URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        .standardizedFileURL.resolvingSymlinksInPath()
+    }
+    let file = resolved(trimmed)
+    let support = resolved("~/Library/Application Support/Tok")
+    if file.path.lowercased().hasPrefix(support.path.lowercased() + "/") { return true }
+    // Symlink resolution alone cannot distinguish a fixture from a hard link.
+    let identity = SQLiteFileIdentity(url: file)
+    let paths: [String?] = [
+      owner["HISTORY_DB"], environmentPath, support.appendingPathComponent("history.db").path,
+    ]
+    for path in paths.compactMap({ $0 }) where !path.isEmpty {
+      let appFile = resolved(path)
+      if appFile == file { return true }
+      if let identity, identity == SQLiteFileIdentity(url: appFile) { return true }
+    }
+    return false
   }
 
   /// The settings that differ between arms or matter for reading results, for the run log.

@@ -21,7 +21,8 @@ struct HistoryDetail: View {
           value: entry.delivery.isEmpty
             ? DeliveryLabel.outcome(entry.outcome) : DeliveryLabel.delivery(entry.delivery))
         LabeledContent(
-          costLabel, value: entry.cost.map { String(format: "$%.5f", $0) } ?? "Not reported")
+          HistoryCostLabel.total(metered: entry.metered),
+          value: entry.cost.map { String(format: "$%.5f", $0) } ?? "Not reported")
         LabeledContent("Status", value: DeliveryLabel.outcome(entry.outcome))
         if let metrics = entry.postProcessing {
           LabeledContent("Cleanup", value: metrics.displayStatus)
@@ -43,7 +44,7 @@ struct HistoryDetail: View {
             LabeledContent("First token", value: milliseconds(entry.firstTokenMs))
             LabeledContent("Transcription", value: milliseconds(entry.apiMs))
             LabeledContent(
-              "Transcription cost",
+              HistoryCostLabel.transcription(metered: entry.metered),
               value: entry.transcriptionCost.map {
                 String(format: "$%.5f", $0)
               } ?? "Not reported")
@@ -59,10 +60,6 @@ struct HistoryDetail: View {
         }
       }.padding(20)
     }.frame(minWidth: 260, idealWidth: 320, maxWidth: 400)
-  }
-  /// Says whether the cost came from reported token counts or from audio length.
-  private var costLabel: String {
-    entry.metered ? "Cost (metered)" : "Estimated cost (from audio length)"
   }
   private func milliseconds(_ value: Double?) -> String {
     value.map { String(format: "%.0f ms", $0) } ?? "Not measured"

@@ -45,9 +45,24 @@ extension AudioCaptureEngine {
       turnInterrupted = false
       recordingStartTime = ProcessInfo.processInfo.systemUptime - (silent ? 1 : 0.01)
       recordedPCMData = Data(count: silent ? 32000 : 320)
-      statSampleCount = silent ? 16000 : 0
-      turnMaxAbsSample = 0
-      frameDbValues = silent ? [-120] : []
+      analyzer = PCMAnalyzer(
+        peak: 0, frameLevels: silent ? [-120] : [], sampleCount: silent ? 16000 : 0)
+      lock.unlock()
+    }
+  }
+}
+extension AudioCaptureEngine {
+  /// A finished hold with enough speech energy to pass the silent-clip gate.
+  func fixtureSpokenCapture(seconds: Double) {
+    audioProcessingQueue.sync {
+      lock.lock()
+      isRecording = true
+      turnInterrupted = false
+      recordingStartTime = ProcessInfo.processInfo.systemUptime - seconds
+      recordedPCMData = Data(count: Int(seconds * 32000))
+      analyzer = PCMAnalyzer(
+        peak: 16000, frameLevels: Array(repeating: -20, count: Int(seconds * 50)),
+        sampleCount: Int(seconds * 16000))
       lock.unlock()
     }
   }

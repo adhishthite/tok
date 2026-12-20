@@ -394,6 +394,9 @@ make harness-smoke   # 2 turns per arm, about 2 minutes, to check the setup
 make harness         # default: baseline, warm90, and the end signal this Mac does not use; 60 turns each, about 4 hours
 make harness ARGS="--arms baseline,flush700 --turns-per-arm 80"
 make harness-direct ARGS="--arms baseline,aligned,flush700 --repeats 2"
+make harness-direct ARGS="--arms baseline,hybrid-vad --live-model gemini-transcribe-live-1 --tail-ms 1200"
+make harness-rest    # default: this Mac's REST model against gemini-transcribe-1
+make harness-analyze FIXTURE_DB=build/harness/history.db ARGS="--repeats 5"  # add --offline to send nothing
 make harness-report  # add ARGS="--min-turns 20" to drop smoke runs
 ```
 
@@ -407,11 +410,32 @@ make harness-report  # add ARGS="--min-turns 20" to drop smoke runs
   acoustic run. It reaches the internal client through `@testable import`, as
   `LiveIntegrationTests` does. Each `make harness*` run executes a copy of the
   binary under `build/harness/bin`, so a rebuild never replaces a running one.
+  It runs 2 workers by default: two arms then hold four sockets, inside the Free
+  tier's limit of 5 sessions, and the harness warns above that. A SMART turn's
+  replaced socket stays open for up to 0.75 s to report usage, so two workers can
+  briefly hold six. Use `--workers 1` if a Free tier key refuses connections.
+  `--tail-ms` sets the quiet after the last word.
+- **Hybrid arm.** `hybrid-vad` leaves server speech detection on and ends the turn
+  with `audioStreamEnd`. The service can then finalize text before the release. If
+  the client sent no speech after that final, the turn settles on release
+  (`settle_path` is `pre_release_final`). It gains nothing at the default 80 ms
+  tail, so compare it at 80 and at 1000 ms or more. Reject it if last-word misses
+  or lost turns rise.
+- **REST mode.** `--rest` sends each clip to `GeminiRestClient` alone, encoded as
+  the backup route encodes it. `roundtrip_ms` includes a rate-limit wait and retry;
+  `request_ms` is the last request only.
+- **Analyzer mode.** `--analyze` runs the vocabulary analyzer on a fixture history
+  with catalog defaults, and refuses this Mac's own history. The acoustic harness's
+  `build/harness/history.db` works as a fixture: it holds the clip phrases as the
+  microphone heard them, and the name of the frontmost app. Unless the run is
+  `--offline`, that text goes to Gemini. Rows hold counts and timings, never
+  suggestion text.
 
 - **Clips.** `Scripts/harness_clips.py` renders `Tools/Harness/phrases.json` with
   weighted accents (mostly Indian English), voices, and pacing styles, alternating
-  the two TTS models. Each clip is transcribed once over REST and regenerated when
-  the check misses more than 20% of words, so a TTS mistake is not scored as an
+  the two TTS models. Each clip is transcribed once over REST by `gemini-helium`
+  (`--validator-model` or `HARNESS_VALIDATOR_MODEL`, never `GEMINI_MODEL`) and
+  regenerated when the check misses more than 20% of words, so a TTS mistake is not scored as an
   engine mistake. The 3.8 TTS models speak plain-text instructions aloud and
   reject `systemInstruction`; direction goes in a leading bracketed tag.
 - **Design.** Each round draws a block of clips with idle gaps drawn from the

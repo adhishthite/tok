@@ -38,13 +38,13 @@ final class LifecycleTests: XCTestCase {
     func bit(_ type: CGEventType) -> CGEventMask { CGEventMask(1) << CGEventMask(type.rawValue) }
     let modifier = HotkeyManager(binding: .fn, mode: "push_to_talk")
     XCTAssertEqual(
-      modifier.eventMask, bit(.flagsChanged) | bit(.keyDown),
-      "chord and Escape detection add key-downs and still leave key-ups out")
-    modifier.detectsChords = false
+      modifier.eventMask, bit(.flagsChanged), "ordinary typing never wakes a modifier's tap")
     XCTAssertEqual(
-      modifier.eventMask, bit(.flagsChanged), "without chord detection a modifier needs flags only")
+      modifier.secondaryEventMask, bit(.keyDown),
+      "chord and Escape detection need key-downs, from a tap that is off while idle")
     let key = HotkeyManager(binding: .fKey(0x69), mode: "push_to_talk")
     XCTAssertEqual(
       key.eventMask, bit(.keyDown) | bit(.keyUp), "a key binding needs key-down and key-up only")
+    XCTAssertNil(key.secondaryEventMask, "its own tap already reports Escape")
   }
 }

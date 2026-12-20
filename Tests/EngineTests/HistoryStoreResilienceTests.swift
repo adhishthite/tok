@@ -88,6 +88,137 @@ final class HistoryStoreResilienceTests: XCTestCase {
     XCTAssertEqual(rowCount(config.historyDbPath), 1)
   }
 
+  func testLateUsageUpdatesMatchingRowAndTracksLRU() throws {
+    let store = try makeStore()
+    let retained = UUID()
+    let evicted = UUID()
+    store.record(Self.turn("retained"), token: retained)
+    store.record(Self.turn("evicted"), token: evicted)
+    for _ in 0..<62 { store.record(Self.turn("other"), token: UUID()) }
+    store.updateTurnUsage(token: retained, usage: Self.usage(1, nil))
+    XCTAssertEqual(
+      try store.fixtureUsage(text: "retained"),
+      [StoredUsage(input: 1, metered: false, totalCost: 0)],
+      "one count is neither metered nor priced")
+    store.record(Self.turn("new"), token: UUID())
+    store.updateTurnUsage(token: retained, usage: Self.usage(12, 4, cost: 0.125))
+    store.updateTurnUsage(token: evicted, usage: Self.usage(99, 99, cost: 1))
+    XCTAssertEqual(
+      try store.fixtureUsage(text: "retained"),
+      [StoredUsage(input: 12, output: 4, metered: true, transcriptionCost: 0.125, totalCost: 0.125)]
+    )
+    XCTAssertEqual(
+      try store.fixtureUsage(text: "evicted"), [StoredUsage(metered: false, totalCost: 0)])
+    try store.queue.sync {
+      let db = try XCTUnwrap(store.db)
+      var stmt: OpaquePointer?
+      defer { sqlite3_finalize(stmt) }
+      XCTAssertEqual(sqlite3_prepare_v2(db, "PRAGMA busy_timeout;", -1, &stmt, nil), SQLITE_OK)
+      XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+      XCTAssertEqual(sqlite3_column_int(stmt, 0), 2000)
+    }
+  }
+
+  func testUsageKeepsTheCleanupCostInBothArrivalOrders() throws {
+    let store = try makeStore()
+    let cases: [(cleanup: PostProcessingMetrics, total: Double?)] = [
+      (PostProcessingMetrics(status: "completed", costUSD: 0.25), 0.375),
+      (.off, 0.125),
+      // A cleanup with no known cost keeps the total unknown instead of understating it.
+      (PostProcessingMetrics(status: "timed_out"), nil),
+    ]
+    for (index, item) in cases.enumerated() {
+      var turn = Self.turn("turn \(index)")
+      turn.postProcessing = item.cleanup
+      turn.transcriptionCostUSD = 0.5
+      turn.costUSD = item.cleanup.costUSD.map { 0.5 + $0 }
+      let usage = Self.usage(12, 4, cost: 0.125)
+      let after = UUID()
+      store.record(turn, token: after)
+      store.updateTurnUsage(token: after, usage: usage)
+      let before = UUID()
+      store.updateTurnUsage(token: before, usage: usage)
+      store.record(turn, token: before)
+      let expected = StoredUsage(
+        input: 12, output: 4, metered: true, transcriptionCost: 0.125,
+        cleanupCost: item.cleanup.costUSD, totalCost: item.total)
+      XCTAssertEqual(try store.fixtureUsage(text: "turn \(index)"), [expected, expected])
+    }
+  }
+
+  func testAMissingCountKeepsTheEstimatedCostInBothArrivalOrders() throws {
+    let store = try makeStore()
+    var turn = Self.turn("partial")
+    turn.transcriptionCostUSD = 0.5
+    turn.costUSD = 0.5
+    let after = UUID()
+    store.record(turn, token: after)
+    store.updateTurnUsage(token: after, usage: Self.usage(40, nil))
+    let before = UUID()
+    store.updateTurnUsage(token: before, usage: Self.usage(40, nil))
+    store.record(turn, token: before)
+    let expected = StoredUsage(input: 40, metered: false, transcriptionCost: 0.5, totalCost: 0.5)
+    XCTAssertEqual(try store.fixtureUsage(text: "partial"), [expected, expected])
+  }
+
+  func testUsageNeverReachesARowTheLiveRouteDidNotSettle() throws {
+    let store = try makeStore()
+    for route in [false, nil] as [Bool?] {
+      let text = "route \(String(describing: route))"
+      var turn = Self.turn(text)
+      turn.isLiveRoute = route
+      turn.inputTokens = 7
+      turn.outputTokens = 3
+      turn.tokensMetered = true
+      turn.transcriptionCostUSD = 0.5
+      turn.costUSD = 0.5
+      let after = UUID()
+      store.record(turn, token: after)
+      store.updateTurnUsage(token: after, usage: Self.usage(12, 4, cost: 0.125))
+      let before = UUID()
+      store.updateTurnUsage(token: before, usage: Self.usage(12, 4, cost: 0.125))
+      store.record(turn, token: before)
+      let untouched = StoredUsage(
+        input: 7, output: 3, metered: true, transcriptionCost: 0.5, totalCost: 0.5)
+      XCTAssertEqual(try store.fixtureUsage(text: text), [untouched, untouched])
+    }
+  }
+
+  func testEarlyUsageIsBoundedAndTheLatestReportWins() throws {
+    let store = try makeStore()
+    let dropped = UUID()
+    let kept = UUID()
+    store.updateTurnUsage(token: dropped, usage: Self.usage(1, 1, cost: 1))
+    store.updateTurnUsage(token: kept, usage: Self.usage(2, 2, cost: 2))
+    for _ in 0..<62 { store.updateTurnUsage(token: UUID(), usage: Self.usage(3, 3, cost: 3)) }
+    store.updateTurnUsage(token: kept, usage: Self.usage(12, 4, cost: 0.125))
+    store.updateTurnUsage(token: UUID(), usage: Self.usage(3, 3, cost: 3))
+    store.record(Self.turn("dropped"), token: dropped)
+    store.record(Self.turn("kept"), token: kept)
+    XCTAssertEqual(
+      try store.fixtureUsage(text: "dropped"), [StoredUsage(metered: false, totalCost: 0)])
+    XCTAssertEqual(
+      try store.fixtureUsage(text: "kept"),
+      [StoredUsage(input: 12, output: 4, metered: true, transcriptionCost: 0.125, totalCost: 0.125)]
+    )
+  }
+
+  private func makeStore() throws -> HistoryStore {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var config = EngineConfiguration()
+    config.historyDbPath = directory.appendingPathComponent("history.db").path
+    let store = HistoryStore(config: config)
+    addTeardownBlock {
+      store.close()
+      try? FileManager.default.removeItem(at: directory)
+    }
+    return store
+  }
+
+  private static func usage(_ input: Int?, _ output: Int?, cost: Double? = nil) -> TurnUsage {
+    TurnUsage(inputTokens: input, outputTokens: output, transcriptionCostUSD: cost)
+  }
+
   // Holds the database's single write slot from a second connection, the way another
   // process browsing history would.
   private final class WriteLock {

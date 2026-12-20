@@ -17,6 +17,13 @@ import XCTest
 extension HotkeyManager {
   func fixturePress(_ pressed: Bool) {
     lastStateChangeTime = 0
-    updateKeyState(pressed: pressed)
+    updateKeyState(pressed: pressed, eventTime: ProcessInfo.processInfo.systemUptime)
+  }
+
+  /// A manager that reports to the caller in place instead of through the main queue.
+  static func fixture(_ binding: KeyBinding, mode: String = "push_to_talk") -> HotkeyManager {
+    let manager = HotkeyManager(binding: binding, mode: mode)
+    manager.deliver = { $0() }
+    return manager
   }
 }

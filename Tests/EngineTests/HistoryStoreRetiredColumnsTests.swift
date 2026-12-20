@@ -83,6 +83,7 @@ final class HistoryStoreRetiredColumnsTests: XCTestCase {
     execute(
       config.historyDbPath,
       [
+        "PRAGMA user_version = 0",
         "ALTER TABLE corrections ADD COLUMN genuineness REAL",
         "ALTER TABLE transcriptions ADD COLUMN jev_filler REAL",
         "ALTER TABLE transcriptions ADD COLUMN jev_plausibility REAL",

@@ -306,7 +306,7 @@ final class HarnessRunner {
       endpointAligned: configuration.wsEndpointAligned,
       silenceFlushMs: configuration.silenceFlushMs, ambientDb: ambientDb, reference: clip.text)
     row.playbackDelayMs = playbackDelayMs
-    if let record { row.apply(record) } else { row.outcome = "no_record" }
+    if let record { row.apply(record) } else { row.outcome = observer.missingRecordOutcome }
     if interrupted || (playbackDelayMs ?? 0) < -Self.earlyStopMs {
       // Reports count only "success" rows, so this keeps a partial clip out of the results.
       row.outcome = "playback_interrupted"

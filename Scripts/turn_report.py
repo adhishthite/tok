@@ -100,6 +100,7 @@ TRANSCRIPTIONS_ALLOWED_COLUMNS = (
     "noise_floor_db",
     "key_down_epoch",
     "key_up_epoch",
+    "tokens_metered",
 )
 
 # Every column the report may ever reference on connection_events.
@@ -157,6 +158,10 @@ TAIL_COLUMNS = (
 for _columns in (METRIC_COLUMNS, GROUP_COLUMNS, TAIL_COLUMNS):
     assert set(_columns) <= set(TRANSCRIPTIONS_ALLOWED_COLUMNS)
     assert DENIED_COLUMNS.isdisjoint(_columns)
+
+# Presses the engine refused before a turn began, as stored in the outcome column. Older
+# builds store no row for them.
+REFUSED_OUTCOMES = ("busy_press", "rejected_press")
 
 WARM_WINDOW_THRESHOLDS_S = (60, 90, 300)
 AUDIO_BUCKETS = ("<2s", "2-5s", "5-15s", "15+s")
@@ -307,6 +312,55 @@ def outcome_counts(
         for row in rows
     }
     return counts, []
+
+
+def compute_presses(
+    conn: sqlite3.Connection, available: set[str], args: argparse.Namespace
+) -> tuple[dict[str, object] | None, list[str]]:
+    """Denominators over every stored press that matches --build, --since and --tag, not only
+    the successful cohort the latency tables use."""
+    if "outcome" not in available:
+        return None, ["Note: 'outcome' column missing; cannot count presses."]
+    every = argparse.Namespace(**{**vars(args), "all_outcomes": True})
+    where_sql, params, _ = build_cohort_where(available, every)
+    counts, _ = outcome_counts(conn, available, where_sql, params)
+    total = sum(counts.values())
+    recorded = any(name in counts for name in REFUSED_OUTCOMES)
+    # Zero would claim that no press was refused, when the build may not record them.
+    refused = {
+        name: counts.get(name, 0) if recorded else None for name in REFUSED_OUTCOMES
+    }
+    success = counts.get("success", 0)
+    result: dict[str, object] = {
+        "presses": total,
+        **refused,
+        "accepted": total - sum(n or 0 for n in refused.values()),
+        "success": success,
+        "success_share": 100.0 * success / total if total else None,
+    }
+    notes = []
+    if total and not recorded:
+        notes.append("Note: no refused presses are stored; the press count excludes them.")
+    return result, notes
+
+
+def compute_token_metering(
+    conn: sqlite3.Connection,
+    available: set[str],
+    where_sql: str,
+    params: list[object],
+) -> tuple[dict[str, object] | None, list[str]]:
+    """Successful turns whose token counts came from the API, over all successful turns."""
+    if "tokens_metered" not in available:
+        return None, ["Note: 'tokens_metered' column missing; skipping token metering."]
+    success_sql = " AND outcome = 'success'" if "outcome" in available else ""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(tokens_metered = 1), 0) AS metered "
+        f"FROM transcriptions WHERE ({where_sql}){success_sql}",
+        params,
+    ).fetchone()
+    share = 100.0 * row["metered"] / row["n"] if row["n"] else None
+    return {"success": row["n"], "metered": row["metered"], "share": share}, []
 
 
 def compute_metrics(
@@ -586,6 +640,18 @@ def render_text(report: dict[str, object]) -> str:
             out.append(f"  {note}")
         out.append("")
 
+    if report.get("presses") is not None:
+        presses = report["presses"]
+        out.append("Presses (every outcome; build, date and tag filters apply):")
+        out.append(render_table(list(presses), [list(presses.values())]))
+
+    if report.get("token_metering") is not None:
+        metering = report["token_metering"]
+        out.append("Token metering (successful turns with API token counts):")
+        out.append(render_table(
+            ["success", "metered", "% metered"], [list(metering.values())]
+        ))
+
     out.append("Latency metrics:")
     headers = ["metric", "n", "median", "p95", "min", "max", "% < 500ms"]
     rows = []
@@ -673,6 +739,14 @@ def build_report(
         report["notes"].extend(extra_notes)
     else:
         report["outcome_counts"] = None
+
+    presses, extra_notes = compute_presses(conn, available, args)
+    report["presses"] = presses
+    report["notes"].extend(extra_notes)
+
+    metering, extra_notes = compute_token_metering(conn, available, where_sql, params)
+    report["token_metering"] = metering
+    report["notes"].extend(extra_notes)
 
     metrics, extra_notes = compute_metrics(conn, available, where_sql, params)
     report["metrics"] = metrics

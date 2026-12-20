@@ -9,6 +9,10 @@ struct DiagnosticsView: View {
     VStack(spacing: 0) {
       LatencySummaryView(snapshot: store.lastLatency)
       Divider()
+      if let detail = store.staleGrantDetail {
+        StaleGrantNotice(detail: detail).padding(.horizontal, 12).padding(.vertical, 8)
+        Divider()
+      }
       DiagnosticLogView(
         entries: store.diagnostics, clear: store.clearDiagnostics,
         saveReport: { Task { await store.saveDiagnosticsReport() } })

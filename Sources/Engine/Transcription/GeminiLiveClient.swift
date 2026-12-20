@@ -21,11 +21,26 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var connectedState = false
   var readyState = false
   var connectionID: UInt64 = 0
+  /// The connection epoch whose failure was already handled. One dead socket reports itself
+  /// through its error message, its send and receive callbacks, and its own cancellation, and
+  /// only the first of them counts. Under `lock`.
+  private var failedConnectionID: UInt64?
   var turnID: UInt64 = 0
   var turnOpen = false
   var turnHasAudioGap = false
   var rotateWhenIdle = false
   private var reconnectEnabled = true
+  /// True while the client sleeps with no socket: an idle session ended, the Mac slept, or the
+  /// screen locked. wakeIfParked() leaves this state, so an idle app opens no sockets.
+  private(set) var parked = false
+  /// The handshake in flight is leaving the parked state. A turn may commit behind it: the
+  /// turn's audio waits in pendingWrites until setupComplete.
+  private var wakingFromPark = false
+  /// Set at retirement or shutdown and never cleared. No connect creates a task afterwards.
+  private var isShutDown = false
+  /// Serializes task creation with the session invalidation in shutdown(), because URLSession
+  /// raises an exception for a task created on an invalidated session.
+  private let taskCreationLock = NSLock()
   let sendQueue = DispatchQueue(label: "com.adhishthite.tok.send", qos: .userInitiated)
   private var turnWrites = DispatchGroup()
 
@@ -46,10 +61,20 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private static let maxPendingWriteAge = 3.0
   /// The documented maximum for one live transcription session.
   static let sessionLimitSeconds = 600.0
-  /// Age at which an idle session is replaced so a turn never starts near the limit.
+  /// Age at which a session is given up so a turn never starts near the limit: parked when
+  /// idle, replaced after the turn when one is open.
   static let sessionRotationSeconds = 480.0
+  /// The service closes a session after at most 120 s without traffic. One that is still open
+  /// past that lost its close frame, so it is parked instead of failing the next turn.
+  static let idleParkSeconds = 130.0
+  /// How long a socket replaced after its turn keeps listening for trailing usageMetadata.
+  static let retiredUsageGraceSeconds = 0.75
   private var sessionEstablishedAt: TimeInterval = 0
   private var sessionRotationWorkItem: DispatchWorkItem?
+  private(set) var idleParkWorkItem: DispatchWorkItem?
+  var lastSocketActivityAt: TimeInterval = 0
+  /// Sockets in their usage grace window, by connection epoch. Under `lock`.
+  private var retiredSessions: [UInt64: RetiredSession] = [:]
   /// Why the in-flight connect attempt was started (startup, rotation, reconnect, wake,
   /// turn_reset).
   /// Read back once the handshake completes so the single "session ready" line can name
@@ -67,14 +92,16 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   }
   /// Connection readiness and session age at the instant of a key-down: "ready" with the
   /// socket's age when a session is established, "connecting" while a handshake is in
-  /// flight, "closed" otherwise. A brief lock scope; callers on main must never do more.
+  /// flight, "parked" while sleeping until the next turn, "closed" otherwise. A brief lock
+  /// scope; callers on main must never do more.
   var socketStateAtKeydown: (state: String, ageMs: Double?) {
     lock.lock()
     defer { lock.unlock() }
     if readyState {
       return ("ready", (ProcessInfo.processInfo.systemUptime - sessionEstablishedAt) * 1000.0)
     }
-    return (webSocketTask != nil ? "connecting" : "closed", nil)
+    if webSocketTask != nil { return ("connecting", nil) }
+    return (parked ? "parked" : "closed", nil)
   }
   // Whether the socket identity changed (a new connection was established) or was lost
   // while the current turn was open. Reset in startNewTurn; set in connect() and
@@ -111,7 +138,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   var canCommitTurn: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return readyState && turnOpen && !turnHasAudioGap
+    return canCommitLocked
+  }
+  /// Whether the open turn can still finish on this connection. A quick turn can end before the
+  /// handshake that its key-down started; the commit then waits behind the queued audio, and
+  /// the engine's fallback timeout bounds that wait. Caller holds `lock`.
+  private var canCommitLocked: Bool {
+    turnOpen && !turnHasAudioGap && (readyState || (wakingFromPark && !pendingWrites.isEmpty))
   }
 
   // SMART transcription keeps text context across the turns of one session: every finalized
@@ -138,6 +171,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   // segment; currentTurnText is always their merge.
   var committedTranscript: String = ""
   var interimTranscript: String = ""
+  /// The last finalized SMART transcription carried no text, which is how the service says the
+  /// spoken edit emptied the document ("Delete everything"). The turn then settles as empty
+  /// text. Any later non-empty transcription clears it.
+  private var authoritativeEmptyFinal = false
   private var firstTokenLatencyMs: Double = 0
   var turnCommitTime: CFAbsoluteTime = 0
   // When the turn's audio window opened, which is also when the manual activityStart goes
@@ -152,25 +189,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   // more content is still streaming in.
   private var lastPostCommitFinalTime: CFAbsoluteTime? = nil
 
-  // API-metered token usage. Server messages carry cumulative usageMetadata for the session,
-  // so per-turn usage is the delta from the counts snapshotted at startNewTurn. All under `lock`.
-  var lastSeenPromptTokens: Int = 0
-  var lastSeenResponseTokens: Int = 0
-  private var turnBaselinePromptTokens: Int = 0
-  private var turnBaselineResponseTokens: Int = 0
-  private var completedUsage: (inputTokens: Int, outputTokens: Int)?
-  // Set once a reported count comes back smaller than the previous one. A cumulative
-  // counter never shrinks, so from that point the reported value IS the turn's usage and
-  // the baseline diff would under-report it.
-  private var usageCountsArePerTurn = false
+  // API-metered token usage for the current session and turn. Under `lock`.
+  var usageMeter = LiveUsageMeter()
+  private var completedUsage: LiveTokenUsage?
+  /// The caller's identity for the current turn, and the same token once that turn delivered
+  /// live text. Usage that arrives later is reported under the second one only, so a turn that
+  /// was abandoned or settled by the backup route never claims Live tokens.
+  private var turnToken = UUID()
+  private var completedTurnToken: UUID?
 
   /// API-reported usage for the current/most recent turn, or nil if the server reported
   /// nothing new this turn (caller falls back to a duration-based estimate).
-  var lastTurnUsage: (inputTokens: Int, outputTokens: Int)? {
+  var lastTurnUsage: LiveTokenUsage? {
     lock.lock()
     defer { lock.unlock() }
-    if hasFiredTurnCompletion { return completedUsage }
-    return usageSnapshot()
+    return hasFiredTurnCompletion ? completedUsage : usageMeter.turnUsage
   }
 
   /// Milliseconds from turn start to the first transcript text of any kind, or nil when the
@@ -182,30 +215,32 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     return firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
   }
 
-  private func usageSnapshot() -> (inputTokens: Int, outputTokens: Int)? {
-    if usageCountsArePerTurn {
-      guard lastSeenPromptTokens > 0 || lastSeenResponseTokens > 0 else { return nil }
-      return (max(0, lastSeenPromptTokens), max(0, lastSeenResponseTokens))
-    }
-    let dp = lastSeenPromptTokens - turnBaselinePromptTokens
-    let dr = lastSeenResponseTokens - turnBaselineResponseTokens
-    guard dp > 0 || dr > 0 else { return nil }
-    return (max(0, dp), max(0, dr))
+  /// Records one usageMetadata payload. Usage can trail the turn it belongs to: while the
+  /// completed turn is still the latest one its record is refreshed, and the return value is
+  /// what the owner of that turn still has to be told. Caller holds `lock`.
+  private func recordUsageLocked(_ usage: [String: Any]) -> (token: UUID, usage: LiveTokenUsage)? {
+    usageMeter.record(usage)
+    guard hasFiredTurnCompletion, let refreshed = usageMeter.turnUsage, refreshed != completedUsage
+    else { return nil }
+    completedUsage = refreshed
+    return completedTurnToken.map { ($0, refreshed) }
   }
 
-  /// Records the latest reported counts. Caller holds `lock`.
-  private func applyUsageLocked(promptTokens: Int?, responseTokens: Int?) {
-    if let prompt = promptTokens {
-      if prompt < lastSeenPromptTokens { usageCountsArePerTurn = true }
-      lastSeenPromptTokens = prompt
-    }
-    if let response = responseTokens {
-      if response < lastSeenResponseTokens { usageCountsArePerTurn = true }
-      lastSeenResponseTokens = response
-    }
-    // Usage can trail the turn it belongs to. While the completed turn is still the latest
-    // one, refresh its record so a late message is not thrown away.
-    if hasFiredTurnCompletion, let refreshed = usageSnapshot() { completedUsage = refreshed }
+  /// The same for a socket in its grace window. Everything but usageMetadata is ignored, and
+  /// the count goes to the turn that socket served, whatever turn is open now. Caller holds
+  /// `lock`.
+  private func recordRetiredUsageLocked(_ message: [String: Any], epoch: UInt64) -> (
+    token: UUID, usage: LiveTokenUsage
+  )? {
+    guard var session = retiredSessions[epoch],
+      let usage = message["usageMetadata"] as? [String: Any]
+    else { return nil }
+    let before = session.usageMeter.turnUsage
+    session.usageMeter.record(usage)
+    retiredSessions[epoch] = session
+    guard let after = session.usageMeter.turnUsage, after != before else { return nil }
+    if session.turnToken == turnToken, hasFiredTurnCompletion { completedUsage = after }
+    return (session.turnToken, after)
   }
   // Which settlement rule ended the last turn - the mechanism WS_ENDPOINT_ALIGNED changes,
   // recorded per turn in history. Under `lock`; read via lastSettlePath after completion
@@ -219,6 +254,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   var commitWritesComplete = false
   var commitWritesCompletedAt: Double = 0
   private var serverCompletionReceived = false
+  /// commitTurn() was called for the open turn, possibly before beginCommit can run.
+  private var commitRequested = false
+  // Hybrid VAD only, all under `lock`. The service can finalize text while the key is still held.
+  /// What was sent this turn, to tell whether anything was said after a final.
+  private var speechTracker = LiveSpeechTracker()
+  /// Where in the sent audio the latest final arrived during the hold. Nil when none did, or
+  /// when interim text since then shows that speech continued.
+  private var holdFinalPosition: Int?
+  /// The service completed a turn of its own before it answered the commit, so the next final
+  /// opens a new one.
+  private var serverSegmentEnded = false
+  /// Decided once at commit: the text finalized during the hold already covers everything said.
+  private var holdFinalIsComplete = false
+  /// Decided once at commit: speech followed the latest final, or only interim text covers it, so
+  /// the text so far must not be pasted on its own.
+  private var speechAwaitsFinal = false
   var isCommitting: Bool = false
   var hasFiredTurnCompletion: Bool = false
   var turnCompletion:
@@ -226,6 +277,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   var onLiveTextUpdate: ((String) -> Void)?
   /// Called once when consecutive key rejections stop the reconnect loop.
   var onAuthRejected: (() -> Void)?
+  /// Called once when the service keeps refusing the session setup (model, languages or
+  /// vocabulary) and the client stops trying.
+  var onSetupRejected: (() -> Void)?
+  /// Usage that arrived after its turn already completed, possibly on a socket that has since
+  /// been replaced. Raw API counts, nil when not reported. Never called under `lock`.
+  var onTrailingUsageUpdate:
+    ((_ turnToken: UUID, _ inputTokens: Int?, _ outputTokens: Int?) -> Void)?
   /// Connection lifecycle telemetry: fired for a connect attempt, a lost
   /// connection, or an explicit close. Never called under `lock`. The receiver (History,
   /// through DictationEngine) writes asynchronously on its own queue, so this never blocks
@@ -242,13 +300,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   // transcribe models do so when VAD_MODE=manual. Either way the client must bracket each
   // turn with explicit activityStart/activityEnd signals.
   private var usesManualActivity: Bool {
-    !model.contains("transcribe") || vadMode == "manual"
+    !ModelCapabilities.isDedicatedSTT(model) || vadMode == "manual"
   }
+
+  /// Experimental arm (VAD_MODE=hybrid): server speech detection stays on, so text can be final
+  /// before the key is released, and the release is signalled with audioStreamEnd alone.
+  private var usesHybridVad: Bool { ModelCapabilities.isDedicatedSTT(model) && vadMode == "hybrid" }
+
+  /// Whether an explicit end signal owes this client an authoritative final, so that interim
+  /// text gets the longer wait before it is trusted.
+  private var expectsFinalAfterCommit: Bool { usesManualActivity || usesHybridVad }
 
   // Only the transcribe model in SMART mode carries text from one turn into the next.
   // VERBATIM finals cover the current segment alone, so those sessions are reused as before.
   private var usesSmartSessionContext: Bool {
-    model.contains("transcribe") && smartTranscription
+    ModelCapabilities.isDedicatedSTT(model) && smartTranscription
   }
 
   // Event-driven settlement timers for transcribe-model turn completion (see commitTurn/attemptSettle).
@@ -271,12 +337,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private var settleWorkItem: DispatchWorkItem?
   private var settleMaxWorkItem: DispatchWorkItem?  // fixed hard ceiling check
   private var reconnectWorkItem: DispatchWorkItem?
+  /// Whether a reconnect is waiting out its backoff. Caller holds `lock`.
+  var hasPendingReconnect: Bool { reconnectWorkItem != nil }
   private var reconnectAttempts: Int = 0
-  // An idle socket can be dropped by an intermediary without a close frame, and only a wake
-  // or the eight-minute rotation used to notice. A ping every minute proves the path while
-  // the app is idle, so a dead socket becomes a reconnect before the next key press needs it.
-  private static let keepaliveIntervalSeconds = 60.0
-  var keepaliveWorkItem: DispatchWorkItem?
   // A rejected key fails every attempt the same way, so retrying it forever only burns
   // battery. Count consecutive rejections and stop; an explicit connect() starts over.
   private static let maxAuthRejections = 3
@@ -285,10 +348,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// Category of the current socket's close-frame reason, from closeReasonCategory. Nil
   /// until a close frame arrives. Guarded by `lock`.
   private var lastCloseReasonCategory: String?
+  private var lastCloseCode: Int?
+  // A setup the service refuses fails the same way every time. One retry is allowed, without
+  // the custom vocabulary when some was sent; a second refusal stops the live route. An
+  // explicit connect() starts over.
+  private static let maxSetupRejections = 2
+  private var setupRejectionCount = 0
+  private var setupErrorReceived = false
+  private var vocabularyOmitted = false
 
   init(
     apiKey: String,
-    model: String = "gemini-3.5-transcribe-live",
+    model: String = ModelCatalog.defaultLiveModel,
     smartTranscription: Bool = true,
     languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"],
     customVocabulary: [String] = [],
@@ -323,19 +394,25 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       onlyWhenIdle: onlyWhenIdle, expectedConnection: expectedConnection)
     lock.unlock()
     guard mayProceed else { return }
-
-    let wsUrlString =
-      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-    guard let url = URL(string: wsUrlString) else {
-      Log.error("WS", "Invalid WebSocket URL.")
+    guard GeminiEndpoint.isValidModelID(model) else {
+      stopForInvalidModel()
       return
     }
 
-    var request = URLRequest(url: url)
+    var request = URLRequest(url: GeminiEndpoint.bidiGenerateContentURL)
     request.timeoutInterval = 10.0
     request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
+    taskCreationLock.lock()
+    lock.lock()
+    let shutDown = isShutDown
+    lock.unlock()
+    guard !shutDown else {
+      taskCreationLock.unlock()
+      return
+    }
     let task = urlSession.webSocketTask(with: request)
+    taskCreationLock.unlock()
     lock.lock()
     // The task was built off the lock, and connect() runs on main, settleQueue, and the
     // URLSession delegate queue, so the same checks are repeated before any state changes.
@@ -350,21 +427,40 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     reconnectWorkItem = nil
     sessionRotationWorkItem?.cancel()
     sessionRotationWorkItem = nil
-    keepaliveWorkItem?.cancel()
-    keepaliveWorkItem = nil
+    idleParkWorkItem?.cancel()
+    idleParkWorkItem = nil
+    let old = webSocketTask
+    // A planned replacement right after a delivered turn: let the old socket finish reporting
+    // that turn's usage while the new one connects.
+    var retiredEpoch: UInt64?
+    if reason == "turn_reset", readyState, let old, let token = completedTurnToken {
+      retiredSessions[connectionID] = RetiredSession(
+        task: old, turnToken: token, usageMeter: usageMeter)
+      retiredEpoch = connectionID
+    }
+    completedTurnToken = nil
     sessionEstablishedAt = 0
     lastCloseIndicatedRejection = false
     lastCloseReasonCategory = nil
-    // Only a caller-initiated connect clears the rejection streak. Clearing it on the
-    // reconnect path too would make the three-strike stop unreachable.
-    if expectedConnection == nil { authRejectionCount = 0 }
+    lastCloseCode = nil
+    setupErrorReceived = false
+    // Only a caller-initiated connect clears the rejection streaks. Clearing them on the
+    // reconnect path too would make the stops unreachable.
+    if expectedConnection == nil {
+      authRejectionCount = 0
+      setupRejectionCount = 0
+      vocabularyOmitted = false
+    }
     reconnectEnabled = true
+    if parked {
+      parked = false
+      wakingFromPark = true
+    }
     connectionID &+= 1
     // Only a connect during an open turn counts. A heuristic finish closes its turn, then
     // retires the socket here before the engine reads the flag in settle().
     if turnOpen { turnConnectionChanged = true }
     let epoch = connectionID
-    let old = webSocketTask
     self.webSocketTask = task
     readyState = false
     connectedState = false
@@ -377,7 +473,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     pendingConnectReason = reason
     let turnOpenAtConnect = turnOpen
     lock.unlock()
-    old?.cancel(with: .goingAway, reason: nil)
+    if let retiredEpoch {
+      settleQueue.asyncAfter(deadline: .now() + Self.retiredUsageGraceSeconds) { [weak self] in
+        self?.expireRetiredSession(epoch: retiredEpoch)
+      }
+    } else {
+      old?.cancel(with: .goingAway, reason: nil)
+    }
 
     // No per-attempt "connecting" line: the single "session ready" line logged once the
     // handshake completes (below) names this attempt's reason, so a planned rotation
@@ -393,11 +495,24 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     onConnectionEvent?(Self.connectionEventKind(forConnectReason: reason), turnOpenAtConnect, nil)
   }
 
+  /// The configured live model cannot name a Gemini model, so no socket is opened and turns use
+  /// the backup route. Stops like a refused setup: reported once, and tried again only after an
+  /// explicit connect() or a system wake.
+  private func stopForInvalidModel() {
+    lock.lock()
+    reconnectEnabled = false
+    parked = false
+    lock.unlock()
+    Log.error("WS", "The live model ID is not valid; not connecting. Check it in Settings.")
+    onSetupRejected?()
+  }
+
   /// Whether a connect attempt goes ahead. Caller holds `lock`. A scheduled attempt whose
   /// connection was already replaced, or that arrives after reconnects were stopped, is
   /// dropped. An idle-only attempt that finds a healthy open turn is deferred until that
-  /// turn completes, which is the only state this changes.
+  /// turn completes, which is the only state this changes. Nothing proceeds after shutdown().
   private func connectMayProceedLocked(onlyWhenIdle: Bool, expectedConnection: UInt64?) -> Bool {
+    guard !isShutDown else { return false }
     if let expected = expectedConnection, expected != connectionID || !reconnectEnabled {
       return false
     }
@@ -406,6 +521,25 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       return false
     }
     return true
+  }
+
+  /// Opens a connection if the client is parked. Called at key-down, so the handshake runs
+  /// alongside the microphone start, and again before a turn opens. A client that was
+  /// disconnected, stopped after rejections, or shut down stays as it is.
+  func wakeIfParked(reason: String = "wake") {
+    lock.lock()
+    let wake = parked && reconnectEnabled
+    let epoch = connectionID
+    lock.unlock()
+    if wake { connect(expectedConnection: epoch, reason: reason) }
+  }
+
+  /// Ends a socket's usage grace window.
+  func expireRetiredSession(epoch: UInt64) {
+    lock.lock()
+    let session = retiredSessions.removeValue(forKey: epoch)
+    lock.unlock()
+    session?.task.cancel(with: .goingAway, reason: nil)
   }
 
   /// A new or closed connection has no server-side transcript yet. Caller holds `lock`.
@@ -431,9 +565,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
   }
 
-  private func sendSetupMessage(task: URLSessionWebSocketTask, epoch: UInt64) {
-    let setupPayload: [String: Any]
-    if model.contains("transcribe") {
+  /// The session setup for the next handshake. Custom vocabulary is left out after the service
+  /// refused a setup that carried it.
+  func setupPayload() -> [String: Any] {
+    lock.lock()
+    let customVocabulary = vocabularyOmitted ? [] : self.customVocabulary
+    lock.unlock()
+    if ModelCapabilities.isDedicatedSTT(model) {
       // Dedicated STT Live Streaming Model. Documented setup shape (live-transcribe guide):
       // transcription options live in top-level setup.inputAudioTranscription - NOT inside
       // generationConfig - so mode/languages/vocabulary are actually honored by the server.
@@ -477,11 +615,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
         ]
       default:
-        // "auto": stock server-side VAD, no realtimeInputConfig sent.
+        // "auto" and "hybrid": stock server-side VAD, no realtimeInputConfig sent. Hybrid
+        // differs in how a turn ends, not in its setup.
         break
       }
 
-      setupPayload = ["setup": setup]
+      return ["setup": setup]
     } else {
       // Multimodal Conversational Audio Model with manual activity detection
       var instruction = """
@@ -502,13 +641,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           "\n\nCustom vocabulary and technical terms to recognize accurately: \(customVocabulary.joined(separator: ", "))"
       }
 
-      setupPayload = [
+      return [
         "setup": [
           "model": "models/\(model)",
           "generationConfig": [
             "responseModalities": ["AUDIO"],
             "thinkingConfig": [
-              "thinkingLevel": "minimal"
+              "thinkingLevel": "MINIMAL"
             ],
           ],
           "realtimeInputConfig": [
@@ -529,7 +668,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       ]
     }
 
-    guard let jsonData = try? JSONSerialization.data(withJSONObject: setupPayload),
+  }
+
+  private func sendSetupMessage(task: URLSessionWebSocketTask, epoch: UInt64) {
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: setupPayload()),
       let jsonString = String(data: jsonData, encoding: .utf8)
     else {
       Log.error("WS", "Failed to serialize setup message.")
@@ -541,23 +683,62 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
   }
 
-  /// `reason` only picks the connection_events kind this reports: a failed idle keepalive
-  /// ping ("keepalive") and the deliberate retirement of a SMART session that mixed earlier
-  /// turns into its text ("context_mismatch") are kept apart from every other cause, so a
-  /// planned retirement does not read as a lost connection. It changes no reconnect behavior.
+  /// Ends the current connection after a loss and decides what follows: an idle client parks, a
+  /// refused key or setup is retried a bounded number of times and then stops, and an open turn
+  /// reconnects with backoff. Every path retires the socket and its timers, and only the first
+  /// report of an epoch's loss is acted on.
+  ///
+  /// `reason` only picks the connection_events kind this reports: the deliberate retirement of a
+  /// SMART session that mixed earlier turns into its text ("context_mismatch") is kept apart
+  /// from every other cause, so a planned retirement does not read as a lost connection.
   func connectionFailed(epoch: UInt64, error: Error, reason: String = "error") {
     lock.lock()
-    guard epoch == connectionID else {
+    // A parked or failed connection is already over, whichever callback reports it next.
+    guard epoch == connectionID, epoch != failedConnectionID, !(parked && webSocketTask == nil)
+    else {
+      retiredSessions[epoch] = nil
       lock.unlock()
       return
     }
+    failedConnectionID = epoch
     let turnOpenAtFailure = turnOpen
     let socketAgeS =
       sessionEstablishedAt > 0 ? ProcessInfo.processInfo.systemUptime - sessionEstablishedAt : nil
+    let task = webSocketTask
+    let status = (task?.response as? HTTPURLResponse)?.statusCode
+    let closeCode = task?.closeCode.rawValue ?? 0
+    // The receive error can beat the delegate's close callback; the task has the frame by then.
+    if lastCloseReasonCategory == nil, let reason = task?.closeReason {
+      recordCloseLocked(code: closeCode, reason: reason)
+    }
+    let closeCategory = lastCloseReasonCategory
+
+    // An invalid key fails the upgrade with 400/401/403, or the server closes the socket and
+    // names the key. A successful upgrade (101) proves the key and clears the streak; a
+    // transport failure with no response leaves the streak alone.
+    let authRejected = Self.isAuthRejection(status: status) || lastCloseIndicatedRejection
+    if authRejected {
+      authRejectionCount += 1
+    } else if status != nil {
+      authRejectionCount = 0
+    }
+    let stopForKey = authRejectionCount >= Self.maxAuthRejections
+    let setupRejected =
+      !authRejected && isSetupRejectionLocked(closeCode: lastCloseCode ?? closeCode)
+    if setupRejected { setupRejectionCount += 1 }
+    let stopForSetup = setupRejected && setupRejectionCount >= Self.maxSetupRejections
+    let retrySetup = setupRejected && !stopForSetup
+    let retryWithoutVocabulary = retrySetup && !customVocabulary.isEmpty && !vocabularyOmitted
+    if retryWithoutVocabulary { vocabularyOmitted = true }
+    if stopForKey || stopForSetup { reconnectEnabled = false }
+
     turnConnectionChanged = true
     readyState = false
     connectedState = false
-    if turnOpen && turnSentAnyMessage {
+    // Audio that only queued survives for the next handshake, unless there will be none, or
+    // the turn is already waiting to finish: then the backup route is faster.
+    let audioLost = turnSentAnyMessage || isCommitting || stopForKey || stopForSetup
+    if turnOpen && (audioLost || (commitRequested && !retrySetup)) {
       turnHasAudioGap = true
       discardPendingWritesLocked()
     }
@@ -567,22 +748,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       hasFiredTurnCompletion = true
       isCommitting = false
     }
-    keepaliveWorkItem?.cancel()
-    keepaliveWorkItem = nil
-    // An invalid key fails the upgrade with 400/401/403, or the server closes the socket and
-    // names the key. A successful upgrade (101) proves the key and clears the streak; a
-    // transport failure with no response leaves the streak alone.
-    let status = (webSocketTask?.response as? HTTPURLResponse)?.statusCode
-    let closeCode = webSocketTask?.closeCode.rawValue ?? 0
-    let closeCategory = lastCloseReasonCategory
-    if Self.isAuthRejection(status: status) || lastCloseIndicatedRejection {
-      authRejectionCount += 1
-    } else if status != nil {
-      authRejectionCount = 0
-    }
-    let stopReconnecting = authRejectionCount >= Self.maxAuthRejections
-    if stopReconnecting { reconnectEnabled = false }
+    webSocketTask = nil
+    cancelConnectionTimersLocked()
+    if !retrySetup { wakingFromPark = false }
+    let park =
+      !turnOpen && !isCommitting && reconnectEnabled && !authRejected && !setupRejected
+    if park { enterParkedLocked() }
     lock.unlock()
+
+    task?.cancel(with: .goingAway, reason: nil)
     let kind = Self.lossEventKind(forFailureReason: reason)
     Log.info(
       "WS",
@@ -591,18 +765,69 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         socketAgeS: socketAgeS))
     onConnectionEvent?(kind, turnOpenAtFailure, socketAgeS)
     completion?(.failure(error))
-    if stopReconnecting {
+    if stopForKey {
       Log.error("WS", "API key rejected; not reconnecting.")
       onAuthRejected?()
-      return
+    } else if stopForSetup {
+      Log.error(
+        "WS",
+        "Live session setup rejected \(Self.maxSetupRejections) times; not reconnecting. Check the "
+          + "live model, languages and vocabulary in Settings.")
+      onSetupRejected?()
+    } else if retrySetup {
+      Log.warn(
+        "WS",
+        retryWithoutVocabulary
+          ? "Live session setup rejected; retrying once without custom vocabulary."
+          : "Live session setup rejected; retrying once.")
+      connect(expectedConnection: epoch, reason: "reconnect")
+    } else if park {
+      Log.debug("WS", "Idle live session ended; parked until the next dictation.")
+    } else {
+      scheduleReconnect(epoch: epoch)
     }
-    scheduleReconnect(epoch: epoch)
+  }
+
+  /// Whether the service refused this connection's setup, as opposed to the connection being
+  /// lost. Only a server verdict before setupComplete counts, and quota or timeout wording
+  /// does not: those clear on their own. Caller holds `lock`.
+  private func isSetupRejectionLocked(closeCode: Int) -> Bool {
+    guard sessionEstablishedAt == 0, reconnectEnabled else { return false }
+    if let category = lastCloseReasonCategory, category != "none", category != "other" {
+      return false
+    }
+    return closeCode == URLSessionWebSocketTask.CloseCode.invalidFramePayloadData.rawValue
+      || closeCode == URLSessionWebSocketTask.CloseCode.policyViolation.rawValue
+      || setupErrorReceived
+  }
+
+  /// Leaves the client asleep with no socket and no timers. Caller holds `lock` and cancels
+  /// the socket after releasing it.
+  private func enterParkedLocked() {
+    parked = true
+    wakingFromPark = false
+    webSocketTask = nil
+    readyState = false
+    connectedState = false
+    sessionEstablishedAt = 0
+    rotateWhenIdle = false
+    reconnectAttempts = 0
+    cancelConnectionTimersLocked()
+    resetSessionContextLocked()
+  }
+
+  private func cancelConnectionTimersLocked() {
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    sessionRotationWorkItem?.cancel()
+    sessionRotationWorkItem = nil
+    idleParkWorkItem?.cancel()
+    idleParkWorkItem = nil
   }
 
   /// Maps a connectionFailed `reason` to its connection_events kind.
   private static func lossEventKind(forFailureReason reason: String) -> String {
     switch reason {
-    case "keepalive": return "lost_keepalive"
     case "context_mismatch": return "lost_context_mismatch"
     default: return "lost_error"
     }
@@ -624,12 +849,20 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   static func closeReasonCategory(_ reason: String) -> String {
     let lowered = reason.lowercased()
     if lowered.isEmpty { return "none" }
-    if mentionsKeyRejection(lowered) { return "key" }
     if ["quota", "rate limit", "resource_exhausted", "resource exhausted"].contains(where: {
       lowered.contains($0)
     }) {
       return "quota"
     }
+    if lowered == "internal"
+      || ["unavailable", "overloaded", "internal error", "internal server"].contains(where: {
+        lowered.contains($0)
+      })
+    {
+      return "transient"
+    }
+    if mentionsKeyRejection(lowered) { return "key" }
+    if lowered.contains("inactiv") { return "inactivity" }
     if ["deadline", "timeout", "timed out", "idle"].contains(where: { lowered.contains($0) }) {
       return "timeout"
     }
@@ -648,19 +881,23 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
   ) {
-    let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-    // Close code 1008 alone is not a key verdict: services use it for quota and rate limits
-    // too. Only a reason that names the key or authentication counts.
-    let rejected = Self.mentionsKeyRejection(text)
-    let category = Self.closeReasonCategory(text)
     lock.lock()
     let current = webSocketTask === self.webSocketTask
-    if current {
-      lastCloseIndicatedRejection = rejected
-      lastCloseReasonCategory = category
-    }
+    if current { recordCloseLocked(code: closeCode.rawValue, reason: reason) }
+    let category = lastCloseReasonCategory ?? "none"
     lock.unlock()
     if current { Log.info("WS", "close frame code=\(closeCode.rawValue) reason=\(category)") }
+  }
+
+  /// Close code 1008 alone is not a key verdict: services use it for quota, rate limits and
+  /// inactivity too. Only a reason that names the key or authentication counts. Caller holds
+  /// `lock`.
+  private func recordCloseLocked(code: Int, reason: Data?) {
+    let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    lastCloseCode = code
+    let category = Self.closeReasonCategory(text)
+    lastCloseReasonCategory = category
+    lastCloseIndicatedRejection = category == "key"
   }
 
   private static func mentionsKeyRejection(_ reason: String) -> Bool {
@@ -676,9 +913,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       case .success(let message):
         self.handleIncomingMessage(message, epoch: epoch)
         self.lock.lock()
-        let current = self.connectionID == epoch
+        let listening =
+          self.webSocketTask === task || self.retiredSessions[epoch] != nil
         self.lock.unlock()
-        if current { self.listenForMessages(task: task, epoch: epoch) }
+        if listening { self.listenForMessages(task: task, epoch: epoch) }
       case .failure(let error): self.connectionFailed(epoch: epoch, error: error)
       }
     }
@@ -706,7 +944,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var serverErrorMessage: String? = nil
     var didCompleteSetup = false
     var connectReasonForLog = ""
-    var shouldScheduleReconnect = false
+    var shouldParkForGoAway = false
     var liveTextUpdate: (label: String, elapsedMs: Double, fullText: String, textCopy: String)? =
       nil
     var shouldCompleteServerTurn = false
@@ -720,15 +958,20 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     var sessionContextMismatch = false
     var usageTrace:
       (keys: String, prompt: Int?, response: Int?, afterTurnComplete: Bool, perTurn: Bool)? = nil
+    var trailingUsage: (token: UUID, usage: LiveTokenUsage)? = nil
 
     lock.lock()
 
-    guard epoch == connectionID else {
+    // A message still in flight from a failed socket must not bring its session back.
+    guard epoch == connectionID, epoch != failedConnectionID, !parked else {
+      trailingUsage = recordRetiredUsageLocked(json, epoch: epoch)
       lock.unlock()
+      if let trailing = trailingUsage { reportTrailingUsage(trailing) }
       return
     }
 
     messageTurn = turnID
+    lastSocketActivityAt = ProcessInfo.processInfo.systemUptime
 
     // Round-trip split: the first server message of any kind after this turn's
     // commit, whatever it carries.
@@ -738,24 +981,36 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     // 0. Server error handling
     if let errorObj = json["error"] as? [String: Any] {
-      serverErrorMessage = (errorObj["message"] as? String) ?? "Unknown server error"
+      let message = (errorObj["message"] as? String) ?? "Unknown server error"
+      serverErrorMessage = message
+      let code = errorObj["code"] as? Int ?? 0
+      let status = errorObj["status"] as? String ?? ""
+      let transient =
+        [408, 429].contains(code) || (500...599).contains(code)
+        || ["UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"].contains(status)
+      if transient {
+        lastCloseReasonCategory = "transient"
+      } else {
+        let category = Self.closeReasonCategory(message)
+        lastCloseReasonCategory = category
+        if category == "key" { lastCloseIndicatedRejection = true }
+        if sessionEstablishedAt == 0 {
+          setupErrorReceived = true
+        }
+      }
     }
 
     // 0b. Usage metadata can accompany any server message; keep the latest counts.
     if let usage = json["usageMetadata"] as? [String: Any] {
-      let prompt = usage["promptTokenCount"] as? Int
-      // Live and REST have used different names for the output count. Read both so a
-      // rename does not silently zero the metered total.
-      let response =
-        (usage["responseTokenCount"] as? Int) ?? (usage["candidatesTokenCount"] as? Int)
-      applyUsageLocked(promptTokens: prompt, responseTokens: response)
+      trailingUsage = recordUsageLocked(usage)
       // Field names and counts only, never transcript text. This line answers whether usage
       // arrives before or after turnComplete, which decides whether the settle-time read
       // can see it at all.
       usageTrace = (
-        keys: usage.keys.sorted().joined(separator: ","), prompt: prompt, response: response,
+        keys: usage.keys.sorted().joined(separator: ","),
+        prompt: usage["promptTokenCount"] as? Int, response: LiveUsageMeter.outputCount(in: usage),
         afterTurnComplete: serverCompletionReceived || hasFiredTurnCompletion,
-        perTurn: usageCountsArePerTurn
+        perTurn: usageMeter.countsArePerTurn
       )
     }
 
@@ -778,23 +1033,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       connectReasonForLog = pendingConnectReason
       self.sessionEstablishedAt = ProcessInfo.processInfo.systemUptime
       scheduleSessionRotationLocked(epoch: epoch)
-      scheduleKeepaliveLocked(epoch: epoch)
-      // The handshake completed, so this key works.
+      scheduleIdleParkLocked(epoch: epoch, after: Self.idleParkSeconds)
+      self.wakingFromPark = false
+      // The handshake completed, so this key and this setup work.
       self.authRejectionCount = 0
+      self.setupRejectionCount = 0
       self.lastCloseIndicatedRejection = false
       self.lastCloseReasonCategory = nil
       // Fresh session: server-side cumulative token counters restart from zero.
-      self.lastSeenPromptTokens = 0
-      self.lastSeenResponseTokens = 0
-      self.turnBaselinePromptTokens = 0
-      self.turnBaselineResponseTokens = 0
+      self.usageMeter.startSession()
       // Fresh session: the server holds no transcript from earlier turns.
       resetSessionContextLocked()
     }
     // 2. Server goAway notification (Server scheduled disconnect)
     else if json["goAway"] != nil {
       rotateWhenIdle = true
-      shouldScheduleReconnect = !turnOpen
+      shouldParkForGoAway = !turnOpen && !isCommitting
     }
     // 3. Server content (transcription streaming)
     else if turnOpen, let serverContent = json["serverContent"] as? [String: Any] {
@@ -805,7 +1059,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       // A whitespace-only payload counts as absent, so the next form in priority order is
       // read instead. Non-empty text reaches the accumulator exactly as sent: its joins
       // depend on the server's own spacing and line breaks.
-      // PRIORITY 1: Finalized inputTranscription (e.g. gemini-3.5-transcribe-live) -
+      // PRIORITY 1: Finalized inputTranscription (e.g. gemini-transcribe-live-1) -
       // closes the current speech segment; earlier segments must be preserved.
       let primaryFinal = Self.transcription(in: serverContent, key: "inputTranscription")
       // PRIORITY 2: Progressive Interim Transcription - rewrites only the live segment.
@@ -817,7 +1071,25 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         primaryFinal == nil && interim == nil
         ? Self.transcription(in: serverContent, key: "inputAudioTranscription") : nil
 
-      if let finalText = primaryFinal ?? alternateFinal {
+      if Self.isAuthoritativeEmptyFinal(serverContent), usesSmartSessionContext, !turnHasAudioGap {
+        // The spoken edit emptied the document. What was transcribed so far is the command
+        // itself, so it must neither stay on screen nor be pasted.
+        currentTurnText = ""
+        committedTranscript = ""
+        interimTranscript = ""
+        turnLastCumulativeServerFinal = ""
+        authoritativeEmptyFinal = true
+        isUserSpeech = true
+        if let text = interim {
+          // Speech that continued past the edit, carried by the same message.
+          applyInterimTranscription(text.raw)
+          authoritativeEmptyFinal = false
+        } else {
+          isFinalTranscription = true
+        }
+        updatedText = mergedTranscript()
+      } else if let finalText = primaryFinal ?? alternateFinal {
+        authoritativeEmptyFinal = false
         let outcome = consumeFinalTranscriptionLocked(finalText)
         if outcome.applied {
           updatedText = mergedTranscript()
@@ -832,6 +1104,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           sessionContextMismatch = true
         }
       } else if let text = interim {
+        authoritativeEmptyFinal = false
         applyInterimTranscription(text.raw)
         updatedText = mergedTranscript()
         isUserSpeech = true
@@ -847,12 +1120,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           }
         }
         if !delta.isEmpty {
+          authoritativeEmptyFinal = false
           committedTranscript += delta
           updatedText = mergedTranscript()
         }
       } else if let outputTranscription = serverContent["outputTranscription"] as? [String: Any],
         let text = outputTranscription["text"] as? String, !text.isEmpty
       {
+        authoritativeEmptyFinal = false
         committedTranscript += text
         updatedText = mergedTranscript()
       }
@@ -860,6 +1135,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       if let newText = updatedText {
         let now = ProcessInfo.processInfo.systemUptime
         self.lastTokenReceivedTime = now
+        if usesHybridVad {
+          if !isCommitting {
+            holdFinalPosition = isFinalTranscription ? speechTracker.position : nil
+          }
+          // Anything that arrives after the commit decides the turn under the ordinary rules.
+          holdFinalIsComplete = false
+          if isFinalTranscription { speechAwaitsFinal = false }
+        }
         if self.isCommitting {
           self.lastPostCommitTokenTime = now
           // Round-trip split: commit_to_final_ms is defined as the last
@@ -871,17 +1154,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           } else if isUserSpeech {
             // A speculative interim after a final means more content is still
             // streaming - the final we saw wasn't the last one.
+            if usesHybridVad && (!committedTranscript.isEmpty || lastPostCommitFinalTime != nil) {
+              speechAwaitsFinal = true
+            }
             self.lastPostCommitFinalTime = nil
           }
           quietRescheduleElapsedSinceCommit = now - self.turnCommitTime
           quietRescheduleIsFinal = isFinalTranscription
         }
-        if currentTurnText.isEmpty && firstTokenLatencyMs == 0 && turnCommitTime > 0 {
+        if currentTurnText.isEmpty && firstTokenLatencyMs == 0 && turnCommitTime > 0
+          && !newText.isEmpty
+        {
           firstTokenLatencyMs = (now - turnCommitTime) * 1000.0
         }
         // Separate measurement: how long the service took to produce anything at all,
         // counted from the turn's activityStart rather than from the key release.
-        if firstInterimLatencyMs == 0 && turnStartTime > 0 {
+        if firstInterimLatencyMs == 0 && turnStartTime > 0 && !newText.isEmpty {
           firstInterimLatencyMs = (now - turnStartTime) * 1000.0
         }
         currentTurnText = newText
@@ -900,8 +1188,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         (serverContent["generationComplete"] as? Bool)
         ?? (serverContent["generationComplete"] != nil)
 
+      // Under hybrid VAD a completion can belong to a segment that ended before the release,
+      // even when it arrives after it. Only one that follows a post-commit final answers the
+      // commit.
+      let answersCommit = !usesHybridVad || lastPostCommitFinalTime != nil
+      if isTurnComplete, !answersCommit { serverSegmentEnded = true }
       if (isTurnComplete || isGenComplete) && isCommitting && !turnHasAudioGap
-        && !hasFiredTurnCompletion
+        && !hasFiredTurnCompletion && answersCommit
       {
         serverCompletionReceived = true
         commitToTurnCompleteMs = (ProcessInfo.processInfo.systemUptime - turnCommitTime) * 1000.0
@@ -920,8 +1213,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           + "response=\(trace.response.map(String.init) ?? "none") "
           + "afterTurnComplete=\(trace.afterTurnComplete) perTurnCounts=\(trace.perTurn)")
     }
-    if let msg = serverErrorMessage {
-      _ = msg
+    if let trailing = trailingUsage { reportTrailingUsage(trailing) }
+    if serverErrorMessage != nil {
       connectionFailed(
         epoch: epoch,
         error: NSError(
@@ -952,9 +1245,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       // (non-verbose) diagnostics log still shows every connect and which model it used.
       Log.info("WS", "Live session ready (\(connectReasonForLog), \(model))")
     }
-    if shouldScheduleReconnect {
-      Log.warn("WS", "Server sent goAway signal. Preemptively scheduling reconnect...")
-      self.scheduleReconnect(epoch: epoch, onlyWhenIdle: true)
+    if shouldParkForGoAway {
+      Log.info("WS", "Server asked for a new session while idle; parking.")
+      closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch)
     }
     // Callbacks fire before any terminal write: stdout is unbuffered and a slow consumer
     // must never delay the HUD update or the turn's completion. The completion is invoked
@@ -980,7 +1273,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       if quietRescheduleIsFinal {
         delay = Self.settleFinalGrace + Self.settleTimerCushion
       } else {
-        let quiet = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+        let quiet =
+          expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
         delay =
           max(quiet, Self.settleMinPostCommitWait - elapsedSinceCommit) + Self.settleTimerCushion
       }
@@ -997,7 +1291,20 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
   }
 
+  private func reportTrailingUsage(_ trailing: (token: UUID, usage: LiveTokenUsage)) {
+    Log.debug("WS", "usageMetadata arrived after its turn completed.")
+    onTrailingUsageUpdate?(
+      trailing.token, trailing.usage.inputTokens, trailing.usage.outputTokens)
+  }
+
   // MARK: SMART session context
+
+  /// True when a payload carries a finalized transcription whose text is missing or empty. An
+  /// absent field says nothing, and whitespace is ignored as it always was.
+  private static func isAuthoritativeEmptyFinal(_ serverContent: [String: Any]) -> Bool {
+    guard let field = serverContent["inputTranscription"] as? [String: Any] else { return false }
+    return ((field["text"] as? String) ?? "").isEmpty
+  }
 
   /// One transcription field of a serverContent payload: the text as sent, and the same
   /// text trimmed. Nil when the field is absent or holds only whitespace.
@@ -1045,6 +1352,8 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       committedTranscript = ""
       interimTranscript = ""
       lastPostCommitFinalTime = nil
+      holdFinalPosition = nil
+      holdFinalIsComplete = false
       return (false, false)
     }
     applySmartFinalTranscriptionLocked(remainder)
@@ -1057,8 +1366,15 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// session-prefix rules, it replaces the turn's text wholesale, which drops no words.
   /// Anything else keeps the ordinary segment rules, since a final that covers only its own
   /// segment would lose earlier speech if it replaced the turn's text. Caller holds `lock`.
+  ///
+  /// After the service completed a turn of its own during a hybrid hold, the next final is the
+  /// whole updated document, so it replaces the text even where a spoken edit rewrote it.
   private func applySmartFinalTranscriptionLocked(_ text: String) {
-    if !committedTranscript.isEmpty,
+    if serverSegmentEnded {
+      serverSegmentEnded = false
+      committedTranscript = text
+      interimTranscript = ""
+    } else if !committedTranscript.isEmpty,
       Self.strippingSessionPrefix(text, committed: committedTranscript) != nil
     {
       committedTranscript = text
@@ -1234,7 +1550,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           userInfo: [NSLocalizedDescriptionKey: "Live connection missed part of the recording."]))
       return
     }
-    if serverCompletionReceived && !currentTurnText.isEmpty {
+    if serverCompletionReceived && hasResultLocked {
       lock.unlock()
       completeServerTurnIfReady(turn: turn)
       return
@@ -1242,6 +1558,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     let now = ProcessInfo.processInfo.systemUptime
     let elapsedCommit = now - commitWritesCompletedAt
     let text = currentTurnText
+    let hasResult = hasResultLocked
     let postCommitTokenTime = lastPostCommitTokenTime
     let postCommitFinalTime = lastPostCommitFinalTime
 
@@ -1251,18 +1568,24 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       // An authoritative final transcription landed: settle after only a short grace
       // (long enough for a trailing segment's final to displace this timer), with no
       // minimum-wait floor - waiting longer adds latency, not accuracy.
-      settleWithText = !text.isEmpty && (now - finalTime) >= Self.settleFinalGrace
+      settleWithText = hasResult && (now - finalTime) >= Self.settleFinalGrace
       firedRule = "final_grace"
     } else if let postTime = postCommitTokenTime {
-      // Only speculative interims so far. In manual-activity mode a final is expected,
+      // Only speculative interims so far. After an explicit end signal a final is expected,
       // so wait longer before pasting speculation; otherwise use the tight quiet window.
-      let quietWindow = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+      let quietWindow =
+        expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
       let quietSincePostToken = now - postTime
       settleWithText =
-        elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
+        !speechAwaitsFinal && elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
         && quietSincePostToken >= quietWindow
       firedRule = "quiet_window"
-    } else if !text.isEmpty && elapsedCommit >= Self.settleInitialWaitWithoutTokens {
+    } else if holdFinalIsComplete {
+      settleWithText = hasResult
+      firedRule = "pre_release_final"
+    } else if hasResult && !speechAwaitsFinal
+      && elapsedCommit >= Self.settleInitialWaitWithoutTokens
+    {
       settleWithText = true
       firedRule = "initial_wait"
     }
@@ -1272,8 +1595,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       lock.unlock()
       return
     }
+    if timedOut, speechAwaitsFinal {
+      // The words after the last final never came back. Failing hands the whole recording to
+      // the backup route instead of pasting a transcript known to be short.
+      let epoch = connectionID
+      lock.unlock()
+      connectionFailed(
+        epoch: epoch,
+        error: NSError(
+          domain: "Tok", code: -4,
+          userInfo: [NSLocalizedDescriptionKey: "Live transcription missed the end of the turn."]))
+      return
+    }
 
-    completedUsage = usageSnapshot()
+    completedUsage = usageMeter.turnUsage
+    completedTurnToken = hasResult ? turnToken : nil
     completedFirstInterimMs = firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
     hasFiredTurnCompletion = true
     isCommitting = false
@@ -1286,7 +1622,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     settleMaxWorkItem = nil
 
     let totalLatencyMs = (now - turnCommitTime) * 1000.0
-    if usesSmartSessionContext, !text.isEmpty, let cumulative = turnLastCumulativeServerFinal {
+    if usesSmartSessionContext, hasResult, let cumulative = turnLastCumulativeServerFinal {
       sessionCommittedTranscript = cumulative
     }
     currentTurnText = ""
@@ -1308,7 +1644,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
 
     // Completion before the terminal write, and directly on settleQueue - the consumer
     // re-dispatches onto sessionQueue itself, so the extra global-queue hop bought nothing.
-    if !text.isEmpty {
+    if hasResult {
       cb?(.success((text: text, firstTokenMs: firstToken, totalMs: totalLatencyMs)))
     } else {
       cb?(
@@ -1320,11 +1656,21 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     Log.endMeter()
   }
 
-  func startNewTurn() {
+  /// Whether the open turn has something to settle with: text, or the service's word that the
+  /// dictated text is empty. Caller holds `lock`.
+  private var hasResultLocked: Bool { !currentTurnText.isEmpty || authoritativeEmptyFinal }
+
+  /// Opens a turn. `token` is the caller's identity for it, handed back with any usage that
+  /// arrives after the turn completed.
+  func startNewTurn(token: UUID = UUID()) {
     lock.lock()
     let abandoned = turnOpen
     lock.unlock()
     if abandoned { abandonTurn() }
+    // Normally the key-down already woke a parked client. Waking before the turn opens keeps
+    // this connect from counting as a connection change during the turn. It is tagged like the
+    // reset below, because both put a fresh session under a starting turn.
+    wakeIfParked(reason: "turn_reset")
     // A SMART session an earlier turn used (its audio reached the socket, or a final came
     // back) can restate that turn's text in this turn's transcript, even when the earlier
     // turn settled on interim text alone, so the turn starts on a new connection instead.
@@ -1356,6 +1702,10 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     self.currentTurnText = ""
     self.committedTranscript = ""
     self.interimTranscript = ""
+    self.authoritativeEmptyFinal = false
+    self.commitRequested = false
+    self.turnToken = token
+    self.completedTurnToken = nil
     self.firstTokenLatencyMs = 0
     self.firstInterimLatencyMs = 0
     self.completedFirstInterimMs = nil
@@ -1370,35 +1720,29 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     // connect() only flags a change while a turn is open, and this one opened just after.
     self.turnConnectionChanged = rotatedAtStart
     self.turnLastCumulativeServerFinal = nil
+    self.speechTracker = LiveSpeechTracker()
+    self.holdFinalPosition = nil
+    self.serverSegmentEnded = false
+    self.holdFinalIsComplete = false
+    self.speechAwaitsFinal = false
     self.commitToLastSendMs = nil
     self.commitToFirstMsgMs = nil
     self.commitToFinalMs = nil
     self.commitToTurnCompleteMs = nil
-    if usageCountsArePerTurn {
-      // Per-turn counts do not carry over. Clearing them means a turn the server reports
-      // no usage for records none instead of repeating the previous turn's numbers.
-      self.lastSeenPromptTokens = 0
-      self.lastSeenResponseTokens = 0
-    }
-    self.turnBaselinePromptTokens = self.lastSeenPromptTokens
-    self.turnBaselineResponseTokens = self.lastSeenResponseTokens
+    self.usageMeter.startTurn()
     lock.unlock()
 
     // Dispatch manual activityStart: the key press IS the start of speech whenever
     // server VAD is disabled (conversational models always; transcribe in manual mode)
     if usesManualActivity {
-      let startPayload: [String: Any] = [
-        "realtimeInput": [
-          "activityStart": [:]
-        ]
-      ]
-      if let startJson = try? JSONSerialization.data(withJSONObject: startPayload),
-        let startStr = String(data: startJson, encoding: .utf8)
-      {
-        sendTurnMessage(startStr)
-      }
+      sendTurnMessage(Self.activityStartFrame)
     }
   }
+
+  private static let activityStartFrame = #"{"realtimeInput":{"activityStart":{}}}"#
+  private static let activityEndFrame = #"{"realtimeInput":{"activityEnd":{}}}"#
+  private static let audioStreamEndFrame = #"{"realtimeInput":{"audioStreamEnd":true}}"#
+  private static let turnCompleteFrame = #"{"clientContent":{"turnComplete":true}}"#
 
   // Base64's alphabet (A-Za-z0-9+/=) needs no JSON escaping, so the fixed-shape
   // envelope is built once and the payload is spliced in directly, skipping
@@ -1459,25 +1803,37 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       lock.unlock()
       return
     }
-    let now = ProcessInfo.processInfo.systemUptime
-    if text.utf8.count > Self.maxPendingWriteBytes - pendingWriteBytes
-      || pendingWrites.first.map({ now - $0.admittedAt >= Self.maxPendingWriteAge }) == true
-    {
-      turnHasAudioGap = true
-      discardPendingWritesLocked()
-      let epoch = connectionID
-      lock.unlock()
+    let admitted = admitWritesLocked([text])
+    let epoch = connectionID
+    lock.unlock()
+    guard admitted else {
       connectionFailed(epoch: epoch, error: Self.writeBacklogError())
       return
     }
-    nextWriteID &+= 1
-    turnWrites.enter()
-    pendingWrites.append(
-      PendingWrite(id: nextWriteID, text: text, admittedAt: now, writes: turnWrites))
-    pendingWriteBytes += text.utf8.count
-    if pendingWrites.count == 1 { armWriteDeadlineLocked() }
-    lock.unlock()
     pumpWrites()
+  }
+
+  /// Queues frames for the open turn, or marks the turn incomplete and drops its queue when
+  /// they do not fit the budget. Caller holds `lock`, and after a false return reports the
+  /// failure once it has released the lock.
+  private func admitWritesLocked(_ frames: [String]) -> Bool {
+    let now = ProcessInfo.processInfo.systemUptime
+    for text in frames {
+      if text.utf8.count > Self.maxPendingWriteBytes - pendingWriteBytes
+        || pendingWrites.first.map({ now - $0.admittedAt >= Self.maxPendingWriteAge }) == true
+      {
+        turnHasAudioGap = true
+        discardPendingWritesLocked()
+        return false
+      }
+      nextWriteID &+= 1
+      turnWrites.enter()
+      pendingWrites.append(
+        PendingWrite(id: nextWriteID, text: text, admittedAt: now, writes: turnWrites))
+      pendingWriteBytes += text.utf8.count
+      if pendingWrites.count == 1 { armWriteDeadlineLocked() }
+    }
+    return true
   }
 
   private func pumpWrites() {
@@ -1519,6 +1875,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self.pendingWrites.removeFirst()
         self.pendingWriteBytes -= write.text.utf8.count
         self.writeInFlight = false
+        self.lastSocketActivityAt = ProcessInfo.processInfo.systemUptime
         write.writes.leave()
         self.armWriteDeadlineLocked()
         self.lock.unlock()
@@ -1532,6 +1889,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   }
 
   func sendAudioChunk(_ pcmChunk: Data) {
+    if usesHybridVad {
+      let levels = LiveSpeechTracker.levels(pcm: pcmChunk)
+      lock.lock()
+      if turnOpen { speechTracker.append(levels) }
+      lock.unlock()
+    }
     sendTurnMessage(Self.audioChunkFrame(pcmChunk))
   }
 
@@ -1540,6 +1903,13 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       @escaping (Result<(text: String, firstTokenMs: Double, totalMs: Double), Error>) -> Void
   ) {
     lock.lock()
+    commitRequested = turnOpen
+    if turnOpen, !canCommitLocked {
+      // The connection was lost since the caller checked. Release the queued audio now, so the
+      // commit below fails at once instead of waiting for the write deadline.
+      turnHasAudioGap = true
+      discardPendingWritesLocked()
+    }
     let writes = turnWrites
     let expectedTurn = turnID
     lock.unlock()
@@ -1553,8 +1923,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     completion:
       @escaping (Result<(text: String, firstTokenMs: Double, totalMs: Double), Error>) -> Void
   ) {
+    let frames = terminalFrames
+    // One critical section validates the turn, marks it committing, and queues its end signals
+    // on the connection it validated. Releasing the lock in between would let an abandon and a
+    // quick re-press put this turn's end signals into the next turn.
     lock.lock()
-    guard expectedTurn == turnID, turnOpen, readyState, !turnHasAudioGap else {
+    guard expectedTurn == turnID, canCommitLocked else {
       lock.unlock()
       completion(
         .failure(
@@ -1564,6 +1938,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       )
       return
     }
+    let expectedEpoch = connectionID
     self.turnCommitTime = ProcessInfo.processInfo.systemUptime
     self.isCommitting = true
     commitWritesComplete = false
@@ -1572,84 +1947,50 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     self.lastPostCommitFinalTime = nil
     self.turnCompletion = completion
     self.hasFiredTurnCompletion = false
-    lock.unlock()
-
-    // End-of-turn signaling. Legacy (shipped) behavior sends all three of audioStreamEnd,
-    // activityEnd and clientContent.turnComplete. The dedicated transcribe docs show only
-    // ONE terminator per VAD mode (manual -> activityEnd; auto/tuned -> audioStreamEnd)
-    // and never clientContent.turnComplete - WS_ENDPOINT_ALIGNED opts into that shape for
-    // A/B testing. Conversational models are never aligned: clientContent.turnComplete is
-    // what triggers their generation.
-    let aligned = endpointAligned && model.contains("transcribe")
-
-    // 1. audioStreamEnd flushes the audio encoder pipeline (aligned manual mode omits it:
-    // the docs' manual recipe ends with activityEnd alone).
-    if !(aligned && usesManualActivity) {
-      let endAudioPayload: [String: Any] = [
-        "realtimeInput": [
-          "audioStreamEnd": true
-        ]
-      ]
-      if let endAudioJson = try? JSONSerialization.data(withJSONObject: endAudioPayload),
-        let endAudioStr = String(data: endAudioJson, encoding: .utf8)
-      {
-        sendTurnMessage(endAudioStr)
-      }
+    if let position = holdFinalPosition {
+      speechAwaitsFinal = speechTracker.hasSpeech(after: position)
+      holdFinalIsComplete = !speechAwaitsFinal
+    } else if usesHybridVad {
+      // Interim text still open at the release is a partial hypothesis of words no final has
+      // covered yet, so it must not settle the turn without an answer to the commit.
+      speechAwaitsFinal = !interimTranscript.isEmpty
     }
-
-    // 2. Dispatch manual activityEnd: the key release IS the end of speech whenever
-    // server VAD is disabled (in legacy mode after audioStreamEnd, so all buffered audio
-    // lands inside the activity window)
-    if usesManualActivity {
-      let endPayload: [String: Any] = [
-        "realtimeInput": [
-          "activityEnd": [:]
-        ]
-      ]
-      if let endJson = try? JSONSerialization.data(withJSONObject: endPayload),
-        let endStr = String(data: endJson, encoding: .utf8)
-      {
-        sendTurnMessage(endStr)
-      }
-    }
-
-    // 3. Dispatch turnComplete signal to finalize transcript (legacy only). NOTE for the
-    // A/B: the server may currently be echoing turnComplete back, which settles the turn
-    // immediately in handleIncomingMessage - aligned mode shifts settlement onto the
-    // attemptSettle timers, so compare latency in BOTH directions before adopting.
-    if !aligned {
-      let commitPayload: [String: Any] = [
-        "clientContent": [
-          "turnComplete": true
-        ]
-      ]
-
-      guard let jsonData = try? JSONSerialization.data(withJSONObject: commitPayload),
-        let jsonString = String(data: jsonData, encoding: .utf8)
-      else {
-        completion(
-          .failure(
-            NSError(
-              domain: "Tok", code: -1,
-              userInfo: [NSLocalizedDescriptionKey: "Failed to serialize commit payload."])))
-        return
-      }
-
-      sendTurnMessage(jsonString)
-    }
-
-    lock.lock()
+    let admitted = admitWritesLocked(frames)
     let terminalWrites = turnWrites
     lock.unlock()
+    guard admitted else {
+      connectionFailed(epoch: expectedEpoch, error: Self.writeBacklogError())
+      return
+    }
+    pumpWrites()
     terminalWrites.notify(queue: sendQueue) { [weak self] in
-      self?.finishCommitWrites(turn: expectedTurn)
+      self?.finishCommitWrites(turn: expectedTurn, epoch: expectedEpoch)
     }
   }
 
-  private func finishCommitWrites(turn expectedTurn: UInt64) {
+  /// End-of-turn signaling. Legacy (shipped) behavior sends all three of audioStreamEnd,
+  /// activityEnd and clientContent.turnComplete. The dedicated transcribe docs show only ONE
+  /// terminator per VAD mode (manual -> activityEnd; auto/tuned -> audioStreamEnd) and never
+  /// clientContent.turnComplete - WS_ENDPOINT_ALIGNED opts into that shape. Conversational
+  /// models are never aligned: clientContent.turnComplete is what triggers their generation.
+  /// The order matters: audioStreamEnd flushes the encoder first, so all buffered audio lands
+  /// inside the activity window that activityEnd closes.
+  /// Hybrid VAD always ends with audioStreamEnd alone: activity markers belong to sessions with
+  /// server detection turned off.
+  private var terminalFrames: [String] {
+    if usesHybridVad { return [Self.audioStreamEndFrame] }
+    let aligned = endpointAligned && ModelCapabilities.isDedicatedSTT(model)
+    var frames: [String] = []
+    if !(aligned && usesManualActivity) { frames.append(Self.audioStreamEndFrame) }
+    if usesManualActivity { frames.append(Self.activityEndFrame) }
+    if !aligned { frames.append(Self.turnCompleteFrame) }
+    return frames
+  }
+
+  private func finishCommitWrites(turn expectedTurn: UInt64, epoch expectedEpoch: UInt64) {
     lock.lock()
-    guard turnID == expectedTurn, isCommitting, !hasFiredTurnCompletion,
-      !turnHasAudioGap, readyState
+    guard turnID == expectedTurn, connectionID == expectedEpoch, isCommitting,
+      !hasFiredTurnCompletion, !turnHasAudioGap, readyState
     else {
       lock.unlock()
       return
@@ -1665,12 +2006,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     if let final = lastPostCommitFinalTime {
       initialDelay = max(0, Self.settleFinalGrace - (commitWritesCompletedAt - final))
     } else if let token = lastPostCommitTokenTime {
-      let quiet = usesManualActivity ? Self.settleInterimQuietManual : Self.settleQuietWindow
+      let quiet = expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
       initialDelay = max(Self.settleMinPostCommitWait, quiet - (commitWritesCompletedAt - token))
     }
     let initialItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
     let maxItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
-    if model.contains("transcribe") {
+    if ModelCapabilities.isDedicatedSTT(model) {
       settleWorkItem?.cancel()
       settleMaxWorkItem?.cancel()
       settleWorkItem = initialItem
@@ -1679,7 +2020,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     lock.unlock()
     // Preserve finals and server completion received before the send callbacks drained.
     completeServerTurnIfReady(turn: expectedTurn)
-    if model.contains("transcribe") {
+    if ModelCapabilities.isDedicatedSTT(model) {
       attemptSettle(turn: expectedTurn)
       settleQueue.asyncAfter(
         deadline: .now() + initialDelay + Self.settleTimerCushion, execute: initialItem)
@@ -1691,13 +2032,14 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private func completeServerTurnIfReady(turn expectedTurn: UInt64) {
     lock.lock()
     guard turnID == expectedTurn, isCommitting, commitWritesComplete, serverCompletionReceived,
-      !turnHasAudioGap, !currentTurnText.isEmpty, !hasFiredTurnCompletion
+      !turnHasAudioGap, hasResultLocked, !hasFiredTurnCompletion
     else {
       lock.unlock()
       return
     }
     turnOpen = false
-    completedUsage = usageSnapshot()
+    completedUsage = usageMeter.turnUsage
+    completedTurnToken = turnToken
     completedFirstInterimMs = firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
     hasFiredTurnCompletion = true
     isCommitting = false
@@ -1732,68 +2074,67 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         self?.connect(onlyWhenIdle: true, expectedConnection: epoch, reason: "turn_reset")
       }
     } else if rotate {
-      scheduleReconnect(epoch: epoch, onlyWhenIdle: true)
+      scheduleReconnect(epoch: epoch, onlyWhenIdle: true, reason: "rotation")
     }
     Log.endMeter()
   }
 
+  /// Whether the live route has transcribed anything this turn, including an edit that emptied
+  /// the text again.
   var hasReceivedTokens: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return !currentTurnText.isEmpty || firstTokenLatencyMs > 0
+    return hasResultLocked || firstTokenLatencyMs > 0
   }
 
-  /// Sessions are capped at ten minutes by the service. Replacing an idle session at
-  /// eight minutes means a turn never starts with only seconds left. A turn in progress
+  /// Sessions are capped at ten minutes by the service. Giving one up at eight minutes means a
+  /// turn never starts with only seconds left. An idle session parks; a turn in progress
   /// defers the swap until it completes. Caller holds `lock`.
   private func scheduleSessionRotationLocked(epoch: UInt64) {
     sessionRotationWorkItem?.cancel()
-    let item = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      self.lock.lock()
-      let current = self.connectionID == epoch && self.reconnectEnabled
-      self.sessionRotationWorkItem = nil
-      self.lock.unlock()
-      guard current else { return }
-      self.scheduleReconnect(epoch: epoch, onlyWhenIdle: true, reason: "rotation")
-    }
+    let item = DispatchWorkItem { [weak self] in self?.rotateAgedSession(epoch: epoch) }
     sessionRotationWorkItem = item
     settleQueue.asyncAfter(deadline: .now() + Self.sessionRotationSeconds, execute: item)
   }
 
-  /// Arms the next idle keepalive ping. Caller holds `lock`.
-  private func scheduleKeepaliveLocked(epoch: UInt64) {
-    keepaliveWorkItem?.cancel()
-    let item = DispatchWorkItem { [weak self] in self?.sendKeepalivePing(epoch: epoch) }
-    keepaliveWorkItem = item
-    settleQueue.asyncAfter(deadline: .now() + Self.keepaliveIntervalSeconds, execute: item)
-  }
-
-  private func sendKeepalivePing(epoch: UInt64) {
+  func rotateAgedSession(epoch: UInt64) {
     lock.lock()
-    keepaliveWorkItem = nil
-    guard epoch == connectionID, reconnectEnabled, readyState, let task = webSocketTask else {
+    guard epoch == connectionID else {
       lock.unlock()
       return
     }
-    // A turn in progress is its own proof of life, and an extra frame on that path buys
-    // nothing. The timer is re-armed either way.
+    sessionRotationWorkItem = nil
     let idle = !turnOpen && !isCommitting
-    // Snapshotted under the lock we already hold, not a new one: this ping only ever
-    // fires while idle (the guard below), so the failure line can say so plainly.
-    let socketAgeSeconds = ProcessInfo.processInfo.systemUptime - sessionEstablishedAt
-    scheduleKeepaliveLocked(epoch: epoch)
+    if !idle { rotateWhenIdle = true }
     lock.unlock()
-    guard idle else { return }
-    task.sendPing { [weak self] error in
-      guard let self, let error else { return }
-      // A failed ping means the socket is gone. Take the same path a receive error takes.
-      Log.warn(
-        "WS",
-        "Keepalive ping failed; treating the live connection as lost (idle, socket age "
-          + "\(String(format: "%.0f", socketAgeSeconds))s).")
-      self.connectionFailed(epoch: epoch, error: error, reason: "keepalive")
+    if idle { closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch) }
+  }
+
+  /// Arms the check that parks a session the service should already have closed. Caller holds
+  /// `lock`.
+  private func scheduleIdleParkLocked(epoch: UInt64, after delay: TimeInterval) {
+    idleParkWorkItem?.cancel()
+    let item = DispatchWorkItem { [weak self] in self?.parkIfIdleTooLong(epoch: epoch) }
+    idleParkWorkItem = item
+    settleQueue.asyncAfter(deadline: .now() + delay, execute: item)
+  }
+
+  func parkIfIdleTooLong(epoch: UInt64) {
+    lock.lock()
+    guard epoch == connectionID, readyState else {
+      lock.unlock()
+      return
     }
+    let quiet = ProcessInfo.processInfo.systemUptime - lastSocketActivityAt
+    let busy = turnOpen || isCommitting
+    if busy || quiet < Self.idleParkSeconds {
+      scheduleIdleParkLocked(
+        epoch: epoch, after: busy ? Self.idleParkSeconds : Self.idleParkSeconds - quiet)
+      lock.unlock()
+      return
+    }
+    lock.unlock()
+    closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch)
   }
 
   private func scheduleReconnect(
@@ -1837,47 +2178,79 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     turnCompletion = nil
     isCommitting = false
     hasFiredTurnCompletion = true
+    commitRequested = false
+    // Another route settled this turn, or nobody wants it: its Live usage has no owner.
+    completedTurnToken = nil
+    let ownerless = retiredSessions.filter { $0.value.turnToken == turnToken }
+    for epoch in ownerless.keys { retiredSessions[epoch] = nil }
     settleWorkItem?.cancel()
     settleMaxWorkItem?.cancel()
     let epoch = connectionID
     lock.unlock()
+    for session in ownerless.values { session.task.cancel(with: .goingAway, reason: nil) }
     // A planned reset, bound to this epoch: it never restarts a client that disconnect() or
     // the key-rejection stop turned off, and leaves the rejection streak alone.
     if needsRotation { connect(expectedConnection: epoch, reason: "turn_reset") }
   }
 
-  func disconnect() {
+  /// Closes the connection and stays closed until an explicit connect().
+  func disconnect() { closeConnection(parking: false) }
+
+  /// Puts an idle client to sleep, for example when the screen locks. A turn in progress, and a
+  /// client that is closed or stopped, are left alone.
+  func park() { closeConnection(parking: true, onlyWhenIdle: true) }
+
+  /// The Mac slept. A socket often survives that half-dead, accepting sends and never
+  /// answering, so it is dropped even with a turn open, and the next key-down connects again.
+  /// A wake also gives a client that stopped after rejections a fresh start.
+  func parkAfterSystemWake() { closeConnection(parking: true, clearingStops: true) }
+
+  private func closeConnection(
+    parking: Bool, onlyWhenIdle: Bool = false, clearingStops: Bool = false,
+    expectedConnection: UInt64? = nil
+  ) {
     lock.lock()
+    // A client waiting out a reconnect backoff has no socket, but it still has to go to sleep.
+    let closed = !reconnectEnabled || (webSocketTask == nil && reconnectWorkItem == nil)
+    let busyOrClosed = turnOpen || isCommitting || closed
+    guard !(parking && isShutDown), !(onlyWhenIdle && busyOrClosed),
+      expectedConnection == nil || expectedConnection == connectionID
+    else {
+      lock.unlock()
+      return
+    }
     connectionID &+= 1
     let hadConnection = webSocketTask != nil
     let socketAgeS =
       sessionEstablishedAt > 0 ? ProcessInfo.processInfo.systemUptime - sessionEstablishedAt : nil
     let turnOpenAtDisconnect = turnOpen
-    turnConnectionChanged = true
-    reconnectEnabled = false
-    sessionRotationWorkItem?.cancel()
-    sessionRotationWorkItem = nil
-    sessionEstablishedAt = 0
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    keepaliveWorkItem?.cancel()
-    keepaliveWorkItem = nil
+    if turnOpen || !parking { turnConnectionChanged = true }
+    if clearingStops {
+      reconnectEnabled = true
+      authRejectionCount = 0
+      setupRejectionCount = 0
+      vocabularyOmitted = false
+    }
     settleWorkItem?.cancel()
     settleWorkItem = nil
     settleMaxWorkItem?.cancel()
     settleMaxWorkItem = nil
     let task = webSocketTask
-    webSocketTask = nil
-    connectedState = false
-    readyState = false
-    resetSessionContextLocked()
+    enterParkedLocked()
+    var closing = [task].compactMap { $0 }
+    if !parking {
+      parked = false
+      reconnectEnabled = false
+      closing += retiredSessions.values.map(\.task)
+      retiredSessions.removeAll()
+    }
     if turnOpen { turnHasAudioGap = true }
     discardPendingWritesLocked()
     let completion = turnCompletion
     turnCompletion = nil
     isCommitting = false
     lock.unlock()
-    task?.cancel(with: .normalClosure, reason: nil)
+    for task in closing { task.cancel(with: .normalClosure, reason: nil) }
     if hadConnection { onConnectionEvent?("closed_by_client", turnOpenAtDisconnect, socketAgeS) }
     completion?(
       .failure(
@@ -1885,9 +2258,40 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           domain: "Tok", code: -4,
           userInfo: [NSLocalizedDescriptionKey: "Live connection closed."])))
   }
+
+  /// Called between turns when settings replace the client. Invalidate every live callback
+  /// immediately. Only completed turns may continue reporting usage until shutdown.
+  func retireForUsage() -> Bool {
+    lock.lock()
+    isShutDown = true
+    reconnectEnabled = false
+    cancelConnectionTimersLocked()
+    var unused = webSocketTask
+    if let task = webSocketTask, let token = completedTurnToken, readyState {
+      retiredSessions[connectionID] = RetiredSession(
+        task: task, turnToken: token, usageMeter: usageMeter)
+      unused = nil
+    }
+    connectionID &+= 1
+    webSocketTask = nil
+    readyState = false
+    connectedState = false
+    parked = false
+    let waiting = !retiredSessions.isEmpty
+    lock.unlock()
+    unused?.cancel(with: .goingAway, reason: nil)
+    return waiting
+  }
+
+  /// Ends the client for good. Every later connect or wake is ignored.
   func shutdown() {
+    lock.lock()
+    isShutDown = true
+    lock.unlock()
     disconnect()
+    taskCreationLock.lock()
     urlSession.invalidateAndCancel()
+    taskCreationLock.unlock()
   }
 
 }

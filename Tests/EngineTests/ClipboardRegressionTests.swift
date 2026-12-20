@@ -15,6 +15,71 @@ import XCTest
 @testable import TokEngine
 
 final class ClipboardRegressionTests: XCTestCase {
+  func testSyntheticPasteEventsCarryMarkerWithoutSuppressingLocalEvents() throws {
+    let source = try XCTUnwrap(CGEventSource(stateID: .hidSystemState))
+    source.localEventsSuppressionInterval = 0.25
+    let (down, up) = try XCTUnwrap(TextInjector.pasteEvents(source: source))
+    XCTAssertEqual(source.localEventsSuppressionInterval, 0)
+    XCTAssertEqual(down.type, .keyDown)
+    XCTAssertEqual(up.type, .keyUp)
+    for event in [down, up] {
+      XCTAssertEqual(event.flags, .maskCommand)
+      XCTAssertEqual(
+        event.getIntegerValueField(.eventSourceUserData), TextInjector.syntheticEventMarker)
+    }
+  }
+
+  func testDeliveryRevokedAfterClipboardWriteCancelsKeyPostAndKeepsDictation() {
+    let keyQueue = DispatchQueue(label: "tok.test.late-paste-cancellation")
+    let completed = expectation(description: "paste cancelled")
+    let restored = expectation(description: "clipboard restored")
+    restored.isInverted = true
+    let clipboard = ClipboardFixture()
+    let dispatcher = KeyPressDispatcher(
+      queue: keyQueue,
+      postKeyDown: {
+        XCTFail("Delivery was revoked before key-down")
+        return false
+      },
+      postKeyUp: { XCTFail("No key-down was posted") })
+
+    keyQueue.sync {
+      var allowed = true
+      let shouldDispatch = { allowed }
+      XCTAssertTrue(shouldDispatch())
+      let original = clipboard.read()
+      clipboard.lock.lock()
+      clipboard.payload = "dictation"
+      clipboard.revision += 1
+      let writtenVersion = clipboard.revision
+      clipboard.lock.unlock()
+
+      TextInjector.dispatchWrittenPaste(
+        payloadLength: 9, completionSound: false,
+        shouldDispatch: shouldDispatch,
+        clipboardMatches: { clipboard.version() == writtenVersion },
+        restore: {
+          clipboard.lock.lock()
+          XCTAssertEqual(clipboard.payload, "dictation")
+          clipboard.payload = original
+          clipboard.lock.unlock()
+          restored.fulfill()
+        },
+        dispatch: { shouldPost, finished in
+          dispatcher.dispatchPaste(shouldPost: shouldPost, completion: finished)
+        },
+        completion: { outcome in
+          XCTAssertEqual(outcome, .copied)
+          completed.fulfill()
+        })
+      allowed = false
+    }
+
+    wait(for: [completed], timeout: 2)
+    wait(for: [restored], timeout: 0.1)
+    XCTAssertEqual(clipboard.read(), "dictation")
+  }
+
   func testReferenceFixtures() throws {
     // These tests use an in-memory provider. They never read or write the system clipboard.
 
@@ -22,7 +87,7 @@ final class ClipboardRegressionTests: XCTestCase {
       let done = DispatchSemaphore(value: 0)
       var ready = false
       prep.awaitPrepared(timeout: timeout) { value in
-        ready = value
+        ready = value == .ready
         done.signal()
       }
       _ = done.wait(timeout: .now() + timeout + 1)
@@ -99,7 +164,7 @@ final class ClipboardRegressionTests: XCTestCase {
     let discardedDone = DispatchSemaphore(value: 0)
     var discardedReady = true
     clipboardPrep.awaitPrepared(timeout: 1) { value in
-      discardedReady = value
+      discardedReady = value == .ready
       discardedDone.signal()
     }
     clipboardPrep.discard()
@@ -118,7 +183,7 @@ final class ClipboardRegressionTests: XCTestCase {
     let changingDone = DispatchSemaphore(value: 0)
     var changingReady = false
     changingPrep.awaitPrepared(timeout: 1) { value in
-      changingReady = value
+      changingReady = value == .ready
       changingDone.signal()
     }
     changingFixture.lock.lock()

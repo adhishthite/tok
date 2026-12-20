@@ -59,6 +59,15 @@ final class LiveSessionResetTests: XCTestCase {
     return { gate.signal() }
   }
 
+  /// Three consecutive connections refused for their key, which stops the reconnect loop.
+  private func stopForRejectedKey(_ client: GeminiLiveClient) {
+    client.connect(reason: "startup")
+    for attempt in 1...3 {
+      if attempt > 1 { client.connect(expectedConnection: connectionID(client)) }
+      client.fixtureServerClose(code: .policyViolation, reason: "API key not valid")
+    }
+  }
+
   private func connectionID(_ client: GeminiLiveClient) -> UInt64 {
     client.lock.lock()
     defer { client.lock.unlock() }
@@ -266,18 +275,11 @@ final class LiveSessionResetTests: XCTestCase {
 
   func testTurnStartDoesNotReconnectAfterTheKeyRejectionStop() {
     let (client, kinds) = offlineClient()
-    client.recoveryFixture(LiveWriteProbe())
-    guard let task = client.webSocketTask else { return XCTFail("fixture has no task") }
-    client.urlSession(
-      client.urlSession, webSocketTask: task, didCloseWith: .policyViolation,
-      reason: Data("API key not valid".utf8))
     var rejections = 0
     client.onAuthRejected = { rejections += 1 }
+    stopForRejectedKey(client)
     let epoch = connectionID(client)
-    // Three consecutive rejections stop the reconnect loop.
-    for _ in 0..<3 {
-      client.connectionFailed(epoch: epoch, error: NSError(domain: "fixture", code: 1))
-    }
+    let eventsAtStop = kinds()
     XCTAssertEqual(rejections, 1)
     // Each turn after the stop opens and is abandoned, as a REST-settled turn is. Neither
     // the turn start nor the abandon may restart the client or clear the rejection streak.
@@ -288,41 +290,34 @@ final class LiveSessionResetTests: XCTestCase {
       client.abandonTurn()
       XCTAssertEqual(connectionID(client), epoch, "turn \(turn): the stop stays in force")
     }
-    XCTAssertFalse(
-      kinds().contains { $0.hasPrefix("connect_") }, "no connect after the stop: \(kinds())")
-    // The streak survived: one more rejection is reported at once rather than counted
-    // toward a fresh three-strike limit and retried.
+    // A late callback of the dead socket neither reports the key again nor reconnects.
     client.connectionFailed(epoch: epoch, error: NSError(domain: "fixture", code: 1))
-    XCTAssertEqual(rejections, 2)
+    XCTAssertEqual(rejections, 1)
     client.settleQueue.sync {}
-    XCTAssertFalse(kinds().contains { $0.hasPrefix("connect_") })
+    XCTAssertEqual(kinds(), eventsAtStop, "nothing follows the stop")
     XCTAssertEqual(connectionID(client), epoch)
     client.shutdown()
   }
 
   func testAHeuristicSettleDoesNotReconnectAfterTheKeyRejectionStop() {
     let (client, kinds) = offlineClient()
-    client.recoveryFixture(LiveWriteProbe())
-    guard let task = client.webSocketTask else { return XCTFail("fixture has no task") }
-    client.urlSession(
-      client.urlSession, webSocketTask: task, didCloseWith: .policyViolation,
-      reason: Data("API key not valid".utf8))
+    stopForRejectedKey(client)
     let epoch = connectionID(client)
-    for _ in 0..<3 {
-      client.connectionFailed(epoch: epoch, error: NSError(domain: "fixture", code: 1))
-    }
+    let eventsAtStop = kinds()
     client.startNewTurn()
     var delivered: String?
     client.fixtureCompletion { result in
       if case .success(let value) = result { delivered = value.text }
     }
-    client.fixtureMessage(["interimInputTranscription": ["text": "late words"]])
+    // The text a turn already had when the stop landed. The dead socket itself sends no more.
+    client.lock.lock()
+    client.currentTurnText = "late words"
+    client.lock.unlock()
     // The settle ceiling has passed: the turn settles on its interim text, and the reset
     // that follows a heuristic finish is dropped because reconnects are stopped.
     client.recoveryForceSettleAge()
     XCTAssertEqual(delivered, "late words")
-    XCTAssertFalse(
-      kinds().contains { $0.hasPrefix("connect_") }, "no connect after the stop: \(kinds())")
+    XCTAssertEqual(kinds(), eventsAtStop, "no connect after the stop")
     XCTAssertEqual(connectionID(client), epoch)
     client.shutdown()
   }

@@ -37,6 +37,7 @@ struct SetupStatusView: View {
             _ = CGRequestListenEventAccess()
             openPane("Privacy_ListenEvent")
           }
+          if let detail = store.staleGrantDetail { StaleGrantNotice(detail: detail) }
         } header: {
           Text("Allow dictation")
         } footer: {

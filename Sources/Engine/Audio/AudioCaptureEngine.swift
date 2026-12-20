@@ -20,7 +20,9 @@ final class AudioCaptureEngine {
   let audioProcessingQueue = DispatchQueue(
     label: "com.adhishthite.tok.audioProcessing", qos: .userInteractive)
 
-  let lock = NSLock()
+  // A condition, so the trailing-capture wait sleeps until new audio lands in the state this
+  // lock guards instead of polling it. Everyone else uses it as a plain lock.
+  let lock = NSCondition()
   var isRecording: Bool = false
   var isEngineRunning: Bool { lifecycle.healthy }
   private var tapInstalled = false
@@ -56,17 +58,17 @@ final class AudioCaptureEngine {
   private var chunkCount: Int = 0
   var recordingStartTime: CFAbsoluteTime = 0
   private var lastMeterUpdateTime: CFAbsoluteTime = 0
-  // Latest RMS level while recording, polled by stopRecording's adaptive trailing-capture
-  // wait; updated on every buffer (not just the 10Hz meter throttle) so the poll sees a
-  // fresh reading.
+  // Latest RMS level while recording, read by stopRecording's adaptive trailing-capture
+  // wait; updated and signaled on every buffer, not just at the 10Hz meter throttle.
   private var lastLevelDb: Double = -120.0
   private var lastLevelTime: CFAbsoluteTime = 0
+  // Under `lock`. Nobody wants the rest of this turn's trailing capture, so its wait must end.
+  private var trailingCaptureCancelled = false
 
-  // Pre-roll rolling ring buffer (default 400ms = 6400 samples @ 16kHz = 12800 bytes)
-  private var preRollRingBuffer = Data()
-  private let maxPreRollBytes: Int
+  // Pre-roll ring (default 400ms = 6400 samples @ 16kHz = 12800 bytes). Under `lock`.
+  var preRollRing: PreRollRing
   private var preRollBytesInTurn = 0
-  // Count of frameDbValues entries contributed by pre-roll audio at the start of this turn
+  // Count of analyzer frames contributed by pre-roll audio at the start of this turn
   // (onset_db excludes them). Set once, right after the pre-roll folds into the
   // stats accumulator in startRecordingOnQueue, under `lock` like preRollBytesInTurn.
   private var preRollFrameCountInTurn = 0
@@ -74,25 +76,24 @@ final class AudioCaptureEngine {
   // Streaming chunk accumulator (CHUNK_MS; default 100ms = 3200 bytes, the size the
   // dedicated transcribe model's docs suggest)
   private var pendingChunkBuffer = Data()
-  private let streamingChunkTargetBytes: Int
+  // Under `lock`, like silenceFlushBytes: a live settings change replaces both between turns.
+  private var streamingChunkTargetBytes: Int
 
   // Synthetic trailing silence appended at stopRecording (SILENCE_FLUSH_MS; 0 disables)
-  private let silenceFlushBytes: Int
+  private var silenceFlushBytes: Int
 
   // Silence-gate statistics, accumulated inline as audio arrives so stopRecording never
   // rescans the whole clip on the key-up critical path. Framing is continuous across
-  // chunks AND across the pre-roll/live boundary, matching the old whole-clip scan
-  // exactly. All under `lock`; per-frame dB values are classified against the caller's
-  // threshold at stopRecording time (the threshold is a stopRecording argument).
-  private static let speechFrameSamples = 320  // 20ms of 16kHz mono
-  // Post-roll poll step. 10ms, not 25ms: the old step quantized the exit of an
-  // already-banked turn to about 75ms against a 60ms floor (measured minimum 77ms).
-  private static let postRollPollSec: Double = 0.010
-  var turnMaxAbsSample: Int32 = 0
-  private var frameSumSquares: Double = 0
-  private var frameSampleCount: Int = 0
-  var frameDbValues: [Double] = []
-  var statSampleCount: Int = 0
+  // chunks AND across the pre-roll/live boundary, matching a whole-clip scan exactly. Under
+  // `lock`; per-frame dB values are classified against the caller's threshold at
+  // stopRecording time (the threshold is a stopRecording argument).
+  var analyzer = PCMAnalyzer()
+
+  /// The most recording storage an idle engine may keep. A longer turn gives its buffer back.
+  static let maxRetainedRecordingBytes = 1_048_576
+
+  // After this long without a buffer the last level says nothing about the room.
+  private static let levelStaleSec = 0.30
 
   var onAudioChunk: ((Data) -> Void)?
   var onAudioLevel: ((Double) -> Void)?
@@ -112,7 +113,7 @@ final class AudioCaptureEngine {
   // no post-pre-roll frames at all. Snapshot under `lock`, compute outside it.
   var onsetDbInTurn: Double? {
     lock.lock()
-    let frames = frameDbValues
+    let frames = analyzer.frameLevels
     let preRollFrames = preRollFrameCountInTurn
     lock.unlock()
     return Self.onsetDb(frames: frames, preRollFrameCount: preRollFrames)
@@ -127,10 +128,6 @@ final class AudioCaptureEngine {
     return frames[start..<end].max()
   }
 
-  /// Pure function backing CaptureFinalizeStats.noiseFloorDb, tested directly. 10th
-  /// percentile (linear interpolation between the two closest ranks) of every per-20ms-frame
-  /// dB value in the clip. nil if fewer than 10 frames exist - too little signal for a
-  /// percentile to mean anything.
   /// Speech keeps at least this much headroom above the adaptive quiet line.
   static let quietSpeechHeadroomDb = 12.0
 
@@ -146,29 +143,27 @@ final class AudioCaptureEngine {
   static func quietThresholdDb(frames: [Double], configuredDb: Double, marginDb: Double)
     -> Double
   {
-    guard marginDb > 0, frames.count >= 10 else { return configuredDb }
-    let sorted = frames.sorted()
-    let floor = percentile(sorted: sorted, 0.10)
-    let speech = percentile(sorted: sorted, 0.90)
+    quietThresholdDb(
+      levels: SortedLevels(frames), configuredDb: configuredDb, marginDb: marginDb)
+  }
+
+  static func quietThresholdDb(levels: SortedLevels, configuredDb: Double, marginDb: Double)
+    -> Double
+  {
+    guard marginDb > 0, levels.values.count >= 10 else { return configuredDb }
+    let floor = levels.percentile(0.10)
+    let speech = levels.percentile(0.90)
     return max(configuredDb, min(floor + marginDb, speech - quietSpeechHeadroomDb))
   }
 
-  private static func percentile(sorted: [Double], _ fraction: Double) -> Double {
-    let rank = fraction * Double(sorted.count - 1)
-    let lowerIndex = Int(rank)
-    let upperIndex = min(lowerIndex + 1, sorted.count - 1)
-    return sorted[lowerIndex] + (sorted[upperIndex] - sorted[lowerIndex])
-      * (rank - Double(lowerIndex))
-  }
+  /// Pure function backing CaptureFinalizeStats.noiseFloorDb, tested directly. 10th
+  /// percentile (linear interpolation between the two closest ranks) of every per-20ms-frame
+  /// dB value in the clip. nil if fewer than 10 frames exist - too little signal for a
+  /// percentile to mean anything.
+  static func noiseFloorDb(frames: [Double]) -> Double? { noiseFloorDb(SortedLevels(frames)) }
 
-  static func noiseFloorDb(frames: [Double]) -> Double? {
-    guard frames.count >= 10 else { return nil }
-    let sorted = frames.sorted()
-    let rank = 0.10 * Double(sorted.count - 1)
-    let lowerIndex = Int(rank)
-    let upperIndex = min(lowerIndex + 1, sorted.count - 1)
-    let fraction = rank - Double(lowerIndex)
-    return sorted[lowerIndex] + (sorted[upperIndex] - sorted[lowerIndex]) * fraction
+  static func noiseFloorDb(_ levels: SortedLevels) -> Double? {
+    levels.values.count >= 10 ? levels.percentile(0.10) : nil
   }
 
   /// Pure function classifying why the adaptive trailing-capture loop just broke
@@ -216,9 +211,20 @@ final class AudioCaptureEngine {
       interleaved: true
     )!
     // 16,000 samples/sec * 2 bytes/sample = 32 bytes per ms
-    self.maxPreRollBytes = max(0, preRollMs * 32)
-    self.streamingChunkTargetBytes = max(640, chunkMs * 32)
-    self.silenceFlushBytes = max(0, silenceFlushMs * 32)
+    self.preRollRing = PreRollRing(capacity: max(0, preRollMs * 16))
+    self.streamingChunkTargetBytes = Self.chunkBytes(milliseconds: chunkMs)
+    self.silenceFlushBytes = Self.silenceBytes(milliseconds: silenceFlushMs)
+  }
+
+  private static func chunkBytes(milliseconds: Int) -> Int { max(640, milliseconds * 32) }
+  private static func silenceBytes(milliseconds: Int) -> Int { max(0, milliseconds * 32) }
+
+  /// Replaces the streaming frame sizes without touching the hardware. Call it between turns.
+  func applyStreaming(chunkMs: Int, silenceFlushMs: Int) {
+    lock.lock()
+    streamingChunkTargetBytes = Self.chunkBytes(milliseconds: chunkMs)
+    silenceFlushBytes = Self.silenceBytes(milliseconds: silenceFlushMs)
+    lock.unlock()
   }
 
   func setup(startImmediately: Bool = true) -> Bool {
@@ -362,6 +368,7 @@ final class AudioCaptureEngine {
     if isRecording {
       turnInterrupted = true
       interruptionNotified = true
+      lock.broadcast()
     }
     lock.unlock()
     if notify { onCaptureInterrupted?(reason) }
@@ -376,7 +383,7 @@ final class AudioCaptureEngine {
     audioProcessingQueue.sync {
       lock.lock()
       bufferEpoch &+= 1
-      preRollRingBuffer.removeAll(keepingCapacity: true)
+      preRollRing.removeAll()
       lock.unlock()
       audioConverter = nil
     }
@@ -544,97 +551,89 @@ final class AudioCaptureEngine {
       return
     }
     if outputBuffer.frameLength > 0, let int16Pointer = outputBuffer.int16ChannelData?[0] {
-      let byteCount = Int(outputBuffer.frameLength) * 2
-      let chunkData = Data(bytes: int16Pointer, count: byteCount)
       healthDelivery.submit((generation, capturedAt))
-
-      lock.lock()
-      if turnInterrupted && isRecording {
-        lock.unlock()
-        return
-      }
-      let currentlyRecording = isRecording
-
-      if !currentlyRecording {
-        // Maintain 250ms pre-roll circular buffer while idle
-        preRollRingBuffer.append(chunkData)
-        if preRollRingBuffer.count > maxPreRollBytes {
-          preRollRingBuffer.removeFirst(preRollRingBuffer.count - maxPreRollBytes)
-        }
-        lock.unlock()
-        return
-      }
-
-      recordedPCMData.append(chunkData)
-      pendingChunkBuffer.append(chunkData)
-      chunkCount += 1
-      accumulateStats(samples: int16Pointer, count: Int(outputBuffer.frameLength))
-
-      // 10Hz meter throttle decision must happen under the lock since it mutates
-      // lastMeterUpdateTime; only snapshot the meter's inputs when actually needed.
-      let now = ProcessInfo.processInfo.systemUptime
-      var shouldUpdateMeter = false
-      var elapsed: Double = 0
-      var kbStreamed: Double = 0
-      var chunkCountSnapshot = 0
-      if (now - lastMeterUpdateTime) > 0.10 {
-        lastMeterUpdateTime = now
-        shouldUpdateMeter = true
-        elapsed = now - recordingStartTime
-        kbStreamed = Double(recordedPCMData.count) / 1024.0
-        chunkCountSnapshot = chunkCount
-      }
-
-      // Coalesce audio into CHUNK_MS frames (default 100 ms) before dispatching to WebSocket
-      var toStream: Data? = nil
-      if pendingChunkBuffer.count >= streamingChunkTargetBytes {
-        toStream = pendingChunkBuffer
-        pendingChunkBuffer.removeAll(keepingCapacity: true)
-      }
-      lock.unlock()
-
-      // Audio delivery leads everything else on this queue: stdout is unbuffered and the
-      // meter write below is a synchronous flush, so a slow or blocked terminal must
-      // never sit between a finished chunk and its trip to the WebSocket.
-      if let toStream = toStream {
-        onAudioChunk?(toStream)
-      }
-
-      // RMS math runs for every buffer while recording (not just the meter's 10Hz
-      // throttle) so stopRecording's adaptive trailing-capture poll always sees a fresh
-      // level. int16Pointer is still valid here - it points into outputBuffer, a local
-      // var alive for this call. Meter rendering and the onAudioLevel callback stay
-      // gated by shouldUpdateMeter as before.
-      var sumSquare: Double = 0.0
-      let sampleCount = Int(outputBuffer.frameLength)
-      for i in 0..<sampleCount {
-        let sample = Double(int16Pointer[i])
-        sumSquare += sample * sample
-      }
-      let rms = sqrt(sumSquare / Double(max(sampleCount, 1)))
-      let db = 20.0 * log10(max(rms, 1.0) / 32768.0)
-
-      lock.lock()
-      lastLevelDb = db
-      lastLevelTime = ProcessInfo.processInfo.systemUptime
-      lock.unlock()
-
-      // HUD level first, terminal meter last - the print is the only call here that can
-      // block on an external consumer.
-      if shouldUpdateMeter {
-        onAudioLevel?(db)
-        let meterBars = renderVolumeMeter(db: db)
-        Log.meter(
-          "🎙️  RECORDING [\(meterBars)] \(String(format: "%5.1f", db)) dB | \(String(format: "%.2fs", elapsed)) | \(String(format: "%.1f", kbStreamed)) KB streamed (#\(chunkCountSnapshot))"
-        )
-      }
+      // int16Pointer points into outputBuffer, a local alive for this call.
+      receive(UnsafeBufferPointer(start: int16Pointer, count: Int(outputBuffer.frameLength)))
     }
+  }
+
+  /// audioProcessingQueue-only. Takes in one converted buffer: into the pre-roll while idle, or
+  /// into the recording, its statistics, and the streaming frames while a key is held.
+  func receive(_ samples: UnsafeBufferPointer<Int16>) {
+    lock.lock()
+    if turnInterrupted && isRecording {
+      lock.unlock()
+      return
+    }
+    guard isRecording else {
+      preRollRing.append(samples)
+      lock.unlock()
+      return
+    }
+
+    let bytes = UnsafeRawBufferPointer(samples)
+    recordedPCMData.append(contentsOf: bytes)
+    pendingChunkBuffer.append(contentsOf: bytes)
+    chunkCount += 1
+    // One pass yields the clip statistics and this buffer's level, so the trailing-capture
+    // wait sees the level at the instant the samples are part of the recording.
+    let db = analyzer.append(samples)
+    let now = ProcessInfo.processInfo.systemUptime
+    lastLevelDb = db
+    lastLevelTime = now
+    lock.broadcast()
+
+    // 10Hz meter throttle decision must happen under the lock since it mutates
+    // lastMeterUpdateTime; only snapshot the meter's inputs when actually needed.
+    var shouldUpdateMeter = false
+    var elapsed: Double = 0
+    var kbStreamed: Double = 0
+    var chunkCountSnapshot = 0
+    if (now - lastMeterUpdateTime) > 0.10 {
+      lastMeterUpdateTime = now
+      shouldUpdateMeter = true
+      elapsed = now - recordingStartTime
+      kbStreamed = Double(recordedPCMData.count) / 1024.0
+      chunkCountSnapshot = chunkCount
+    }
+
+    // Coalesce audio into CHUNK_MS frames (default 100 ms) before dispatching to WebSocket
+    var toStream: Data? = nil
+    if pendingChunkBuffer.count >= streamingChunkTargetBytes {
+      toStream = pendingChunkBuffer
+      pendingChunkBuffer.removeAll(keepingCapacity: true)
+    }
+    lock.unlock()
+
+    // Audio delivery leads everything else on this queue: stdout is unbuffered and the
+    // meter write below is a synchronous flush, so a slow or blocked terminal must
+    // never sit between a finished chunk and its trip to the WebSocket.
+    if let toStream { streamCapturedAudio(toStream) }
+
+    // HUD level first, terminal meter last - the print is the only call here that can
+    // block on an external consumer.
+    if shouldUpdateMeter {
+      onAudioLevel?(db)
+      let meterBars = renderVolumeMeter(db: db)
+      Log.meter(
+        "🎙️  RECORDING [\(meterBars)] \(String(format: "%5.1f", db)) dB | \(String(format: "%.2fs", elapsed)) | \(String(format: "%.1f", kbStreamed)) KB streamed (#\(chunkCountSnapshot))"
+      )
+    }
+  }
+
+  func streamCapturedAudio(_ pcm: Data) {
+    // Discard zero-only frames from Live while retaining the recorded samples and health.
+    guard pcm.contains(where: { $0 != 0 }) else { return }
+    onAudioChunk?(pcm)
   }
 
   // A single conversion failure loses speech even when the following buffer is healthy.
   func discardFailedBuffer() {
     lock.lock()
-    if isRecording { turnInterrupted = true }
+    if isRecording {
+      turnInterrupted = true
+      lock.broadcast()
+    }
     let epoch = bufferEpoch
     lock.unlock()
     overloadDelivery.submit(epoch)
@@ -651,41 +650,17 @@ final class AudioCaptureEngine {
     return "\(filledStr)\(emptyStr)"
   }
 
-  // Assumes `lock` is held. Streams samples into the peak + 20ms-frame RMS accumulators.
-  // Pure math - no I/O or callbacks under the lock.
-  private func accumulateStats(samples: UnsafePointer<Int16>, count: Int) {
-    for i in 0..<count {
-      let s = Int32(samples[i])
-      let a = abs(s)
-      if a > turnMaxAbsSample { turnMaxAbsSample = a }
-      let norm = Double(s) / 32768.0
-      frameSumSquares += norm * norm
-      frameSampleCount += 1
-      if frameSampleCount == Self.speechFrameSamples {
-        let rms = (frameSumSquares / Double(Self.speechFrameSamples)).squareRoot()
-        frameDbValues.append(20 * log10(max(rms, 1e-9)))
-        frameSumSquares = 0
-        frameSampleCount = 0
-      }
+  /// Empties a recording for reuse. Storage above `maxRetainedRecordingBytes` is freed instead
+  /// of kept, so one long dictation does not set the engine's idle footprint. Returns whether
+  /// the storage was freed.
+  @discardableResult
+  static func recycleRecording(_ recording: inout Data) -> Bool {
+    guard recording.count <= maxRetainedRecordingBytes else {
+      recording = Data()
+      return true
     }
-    statSampleCount += count
-  }
-
-  // Assumes `lock` is held. Byte-pair assembly because Data's storage isn't guaranteed
-  // 2-byte aligned; only used for the pre-roll (≤400ms), live audio feeds the pointer
-  // variant directly.
-  private func accumulateStats(data: Data) {
-    let sampleCount = data.count / 2
-    guard sampleCount > 0 else { return }
-    var samples = [Int16](repeating: 0, count: sampleCount)
-    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-      for i in 0..<sampleCount {
-        samples[i] = Int16(bitPattern: UInt16(raw[2 * i]) | (UInt16(raw[2 * i + 1]) << 8))
-      }
-    }
-    samples.withUnsafeBufferPointer { buf in
-      accumulateStats(samples: buf.baseAddress!, count: buf.count)
-    }
+    recording.removeAll(keepingCapacity: true)
+    return false
   }
 
   @discardableResult func startRecording() -> Bool {
@@ -694,34 +669,34 @@ final class AudioCaptureEngine {
     return true
   }
 
-  private func startRecordingOnQueue() {
+  /// audioProcessingQueue-only.
+  func startRecordingOnQueue() {
     lock.lock()
     turnInterrupted = false
     interruptionNotified = false
-    recordedPCMData.removeAll(keepingCapacity: true)
+    trailingCaptureCancelled = false
+    Self.recycleRecording(&recordedPCMData)
     pendingChunkBuffer.removeAll(keepingCapacity: true)
-    turnMaxAbsSample = 0
-    frameSumSquares = 0
-    frameSampleCount = 0
-    frameDbValues.removeAll(keepingCapacity: true)
-    statSampleCount = 0
+    analyzer.reset()
 
     // Prepend rolling pre-roll buffer to prevent clipped first syllable
     preRollBytesInTurn = 0
     preRollFrameCountInTurn = 0
     var immediatePreRollChunk: Data? = nil
-    if !preRollRingBuffer.isEmpty {
-      preRollBytesInTurn = preRollRingBuffer.count
-      recordedPCMData.append(preRollRingBuffer)
-      immediatePreRollChunk = preRollRingBuffer
-      // Pre-roll bytes bypass the live accumulation below (they were captured while
-      // idle), so their stats are folded in once here - a ≤400ms scan, off the key-up
-      // path entirely.
-      accumulateStats(data: preRollRingBuffer)
+    let preRoll = preRollRing.samples
+    if !preRoll.isEmpty {
+      let chunk = preRoll.withUnsafeBytes { Data($0) }
+      preRollBytesInTurn = chunk.count
+      recordedPCMData.append(chunk)
+      immediatePreRollChunk = chunk
+      // Pre-roll was captured while idle, so its stats are folded in once here - a short
+      // scan, off the key-up path entirely.
+      preRoll.withUnsafeBufferPointer { _ = analyzer.append($0) }
       // Frames the pre-roll completed; onset_db starts reading after this many.
-      preRollFrameCountInTurn = frameDbValues.count
-      preRollRingBuffer.removeAll(keepingCapacity: true)
+      preRollFrameCountInTurn = analyzer.frameLevels.count
+      preRollRing.removeAll()
     }
+    let chunkTarget = streamingChunkTargetBytes
 
     chunkCount = 0
     recordingStartTime = ProcessInfo.processInfo.systemUptime
@@ -736,39 +711,65 @@ final class AudioCaptureEngine {
       var offset = chunk.startIndex
       while offset < chunk.endIndex {
         let end =
-          chunk.index(offset, offsetBy: streamingChunkTargetBytes, limitedBy: chunk.endIndex)
+          chunk.index(offset, offsetBy: chunkTarget, limitedBy: chunk.endIndex)
           ?? chunk.endIndex
-        onAudioChunk?(chunk.subdata(in: offset..<end))
+        streamCapturedAudio(chunk.subdata(in: offset..<end))
         offset = end
       }
     }
   }
 
-  /// How long the post-roll wait should sleep before it looks at the microphone again.
-  /// Zero means every condition is already met and the wait may end now.
+  /// How long the post-roll wait may sleep if no more audio arrives. Zero means every condition
+  /// is already met and the wait may end now. New audio wakes the wait earlier, so this only has
+  /// to name the next instant at which the passing of time alone changes the answer:
   ///
-  /// The grace window can still be pushed out by new speech, so while it is open the wait
-  /// polls. The minTrailSec floor cannot move, so once grace is satisfied the wait sleeps
-  /// straight to the floor instead of stepping toward it in poll-sized hops. That is what
-  /// removes the quantization: a turn that banked its quiet before key-up used to leave at
-  /// three 25ms polls (about 75ms) against a 60ms floor, and now leaves at the floor.
-  /// The semantics of graceSec, minTrailSec and maxTrailSec are unchanged; only the instant
-  /// the loop notices they are met moves. minTrailSec still exists so that even a fully
-  /// banked window keeps a sliver of post-release capture: a soft final fricative can sit
-  /// under the threshold and a hardware buffer's worth of it may still be in flight at
-  /// key-up.
+  /// - While quiet, the later of the end of the grace window and the minTrailSec floor.
+  ///   minTrailSec exists so that even a fully banked window keeps a sliver of post-release
+  ///   capture: a soft final fricative can sit under the threshold and a hardware buffer's
+  ///   worth of it may still be in flight at key-up.
+  /// - While speaking, the instant the last level reading goes stale and stops counting.
+  /// - Always at most the maxTrailSec cap.
   static func postRollWakeDelay(
     now: TimeInterval, entryTime: TimeInterval, quietStart: TimeInterval?, graceSec: Double,
-    minTrailSec: Double, maxTrailSec: Double, pollSec: Double = AudioCaptureEngine.postRollPollSec
+    minTrailSec: Double, maxTrailSec: Double, levelStaleAt: TimeInterval? = nil
   ) -> TimeInterval {
     let capRemaining = entryTime + maxTrailSec - now
     if capRemaining <= 0 { return 0 }
-    // Speaking: only the hard cap can end the wait, so poll for the next quiet frame.
-    guard let quietStart = quietStart else { return min(pollSec, capRemaining) }
-    if quietStart + graceSec - now > 0 { return min(pollSec, capRemaining) }
-    let floorRemaining = entryTime + minTrailSec - now
-    if floorRemaining <= 0 { return 0 }
-    return min(floorRemaining, capRemaining)
+    guard let quietStart = quietStart else {
+      guard let levelStaleAt, levelStaleAt > now else { return capRemaining }
+      return min(levelStaleAt - now, capRemaining)
+    }
+    let quietRemaining = max(quietStart + graceSec, entryTime + minTrailSec) - now
+    return min(max(0, quietRemaining), capRemaining)
+  }
+
+  /// The length of a post-roll that does not adapt to speech. A maximum of zero turns adaptation
+  /// off and leaves the quiet window as the whole wait; a maximum shorter than the window wins,
+  /// because it is the longest wait the setting promises.
+  static func fixedPostRollMs(gracePeriodMs: Int, maxTrailMs: Int) -> Int {
+    maxTrailMs > 0 ? min(gracePeriodMs, maxTrailMs) : gracePeriodMs
+  }
+
+  /// Ends the trailing-capture wait of the turn now finishing, or the one about to start
+  /// waiting. Any thread. The next recording clears it.
+  func cancelTrailingCapture() {
+    lock.lock()
+    trailingCaptureCancelled = true
+    lock.broadcast()
+    lock.unlock()
+  }
+
+  /// Why the wait must end regardless of the room, or nil. Caller holds `lock`.
+  private var trailingCaptureStopLocked: String? {
+    if trailingCaptureCancelled { return "cancelled" }
+    return turnInterrupted ? "interrupted" : nil
+  }
+
+  /// Caller holds `lock`. Sleeps until audio arrives, the capture stops, or `delay` passes.
+  /// May return early; the caller re-reads the monotonic clock.
+  private func waitForAudio(_ delay: TimeInterval) {
+    // A remainder below the timer's resolution must not spin the loop.
+    _ = lock.wait(until: Date(timeIntervalSinceNow: max(0.000_1, delay)))
   }
 
   /// Whether a post-release level reading is speech. A stale reading is quiet. While the
@@ -783,13 +784,12 @@ final class AudioCaptureEngine {
     return levelDb >= (bankedWindow ? configuredDb : adaptiveDb)
   }
 
+  /// Ends the recording after its trailing capture. Blocks for up to `maxTrailMs`, so the caller
+  /// must be on a queue nothing else depends on.
   func stopRecording(
     gracePeriodMs: Int, minTrailMs: Int, maxTrailMs: Int, silenceThresholdDb: Double,
     quietMarginDb: Double = 0
-  ) -> (
-    pcmData: Data, duration: Double, chunkCount: Int, capturedBytes: Int, peakDb: Double?,
-    speechFrames: Int, interrupted: Bool, finalize: CaptureFinalizeStats
-  ) {
+  ) -> CapturedAudio {
     // True hold duration is measured at entry, BEFORE the post-roll wait - otherwise the
     // grace period pads every tap past the caller's micro-click duration threshold.
     let stopRequestTime = ProcessInfo.processInfo.systemUptime
@@ -804,17 +804,44 @@ final class AudioCaptureEngine {
     var quietResets = 0
     var trailPeakDb: Double? = nil
     var quietThresholdDb: Double? = nil
+    // The frames already sorted for the quiet line, so the noise floor only adds the rest.
+    var sortedLevels = SortedLevels([])
+
+    // The waits below are bounded by the monotonic clock, but a condition's own timeout follows
+    // the wall clock, which can be set back while a wedged microphone signals nothing. This
+    // wake-up keeps the bound honest.
+    let backstop = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      self.lock.broadcast()
+      self.lock.unlock()
+    }
+    defer { backstop.cancel() }
 
     // 1. Trailing capture: keep streaming while speech energy persists. gracePeriodMs is the
     // required continuous-quiet window; maxTrailMs the hard cap. maxTrailMs <= gracePeriodMs
-    // degenerates to the old fixed post-roll. A stale level reading (engine stall) counts as
-    // quiet so a wedged tap can never hold the turn to the cap.
+    // degenerates to a fixed post-roll that still never exceeds the cap. A stale level
+    // reading (engine stall) counts as quiet so a wedged tap can never hold the turn to the cap.
     if gracePeriodMs <= 0 {
       // Adaptation and fixed post-roll both disabled - no wait.
       finalizeExit = "none"
     } else if maxTrailMs <= gracePeriodMs {
-      usleep(useconds_t(gracePeriodMs * 1000))
       finalizeExit = "fixed"
+      let wait =
+        Double(Self.fixedPostRollMs(gracePeriodMs: gracePeriodMs, maxTrailMs: maxTrailMs)) / 1000
+      DispatchQueue.global(qos: .userInteractive).asyncAfter(
+        deadline: .now() + wait, execute: backstop)
+      lock.lock()
+      while true {
+        if let stop = trailingCaptureStopLocked {
+          finalizeExit = stop
+          break
+        }
+        let remaining = stopRequestTime + wait - ProcessInfo.processInfo.systemUptime
+        if remaining <= 0 { break }
+        waitForAudio(remaining)
+      }
+      lock.unlock()
     } else {
       let graceSec = Double(gracePeriodMs) / 1000.0
       let maxTrailSec = Double(maxTrailMs) / 1000.0
@@ -830,12 +857,13 @@ final class AudioCaptureEngine {
       let drainStart = ProcessInfo.processInfo.systemUptime
       audioProcessingQueue.sync {}
       finalizeDrainMs = (ProcessInfo.processInfo.systemUptime - drainStart) * 1000.0
-      // Copy under the lock, sort after it (see finishRecording's noise floor).
+      // Copy under the lock, sort after it.
       lock.lock()
-      let turnFrames = frameDbValues
+      let turnFrames = analyzer.frameLevels
       lock.unlock()
+      sortedLevels = SortedLevels(turnFrames)
       let quietDb = Self.quietThresholdDb(
-        frames: turnFrames, configuredDb: silenceThresholdDb, marginDb: quietMarginDb)
+        levels: sortedLevels, configuredDb: silenceThresholdDb, marginDb: quietMarginDb)
       quietThresholdDb = quietDb
       // Quiet banked before release is judged against the configured threshold, not the
       // adaptive line: a soft final syllable under the raised line must not count as banked
@@ -856,15 +884,20 @@ final class AudioCaptureEngine {
       // Whether the iteration that will end up satisfying "quiet" was a stale level
       // reading, tracked as the loop runs so the classification below needs no re-derivation.
       var lastIterationStale = false
+      DispatchQueue.global(qos: .userInteractive).asyncAfter(
+        deadline: .now() + max(0, stopRequestTime + maxTrailSec - drainStart), execute: backstop)
+      lock.lock()
       while true {
+        if let stop = trailingCaptureStopLocked {
+          finalizeExit = stop
+          break
+        }
         let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
         let levelDb = lastLevelDb
-        let levelTime = lastLevelTime
-        lock.unlock()
+        let levelStaleAt = lastLevelTime + Self.levelStaleSec
 
         trailPeakDb = trailPeakDb.map { max($0, levelDb) } ?? levelDb
-        let stale = (now - levelTime) > 0.30
+        let stale = now >= levelStaleAt
         lastIterationStale = stale
         let speaking = Self.isTrailSpeaking(
           levelDb: levelDb, stale: stale, bankedWindow: bankedWindow,
@@ -879,7 +912,7 @@ final class AudioCaptureEngine {
 
         let delay = Self.postRollWakeDelay(
           now: now, entryTime: stopRequestTime, quietStart: quietStart, graceSec: graceSec,
-          minTrailSec: minTrailSec, maxTrailSec: maxTrailSec)
+          minTrailSec: minTrailSec, maxTrailSec: maxTrailSec, levelStaleAt: levelStaleAt)
         if delay <= 0 {
           finalizeExit = Self.trailExitReason(
             now: now, entryTime: stopRequestTime, quietStart: quietStart, graceSec: graceSec,
@@ -887,9 +920,9 @@ final class AudioCaptureEngine {
             quietIsStale: lastIterationStale)
           break
         }
-        // Round up so a sub-microsecond remainder cannot spin the loop.
-        usleep(useconds_t(max(1.0, (delay * 1_000_000).rounded(.up))))
+        waitForAudio(delay)
       }
+      lock.unlock()
 
       let totalWaitMs = (ProcessInfo.processInfo.systemUptime - stopRequestTime) * 1000.0
       if totalWaitMs > Double(gracePeriodMs) + 1.0 {
@@ -911,18 +944,15 @@ final class AudioCaptureEngine {
         stopRequestTime: stopRequestTime, silenceThresholdDb: silenceThresholdDb,
         finalizeExit: finalizeExit, finalizeDrainMs: finalizeDrainMs, trailWaitMs: trailWaitMs,
         bankedQuietMs: bankedQuietMs, quietResets: quietResets, trailPeakDb: trailPeakDb,
-        quietThresholdDb: quietThresholdDb)
+        quietThresholdDb: quietThresholdDb, sortedLevels: sortedLevels)
     }
   }
 
   private func finishRecording(
     stopRequestTime: CFAbsoluteTime, silenceThresholdDb: Double, finalizeExit: String,
     finalizeDrainMs: Double, trailWaitMs: Double, bankedQuietMs: Double, quietResets: Int,
-    trailPeakDb: Double?, quietThresholdDb: Double?
-  ) -> (
-    pcmData: Data, duration: Double, chunkCount: Int, capturedBytes: Int, peakDb: Double?,
-    speechFrames: Int, interrupted: Bool, finalize: CaptureFinalizeStats
-  ) {
+    trailPeakDb: Double?, quietThresholdDb: Double?, sortedLevels: SortedLevels
+  ) -> CapturedAudio {
     // The gate and final chunk delivery share the capture queue. A new hardware buffer
     // cannot send later audio ahead of the pre-roll or after the end-of-turn signal.
     lock.lock()
@@ -953,22 +983,20 @@ final class AudioCaptureEngine {
     let duration = stopRequestTime - recordingStartTime
     let chunks = chunkCount
 
-    // 6. Silence-gate stats from the running accumulators - no rescan of the clip. The
-    // silence flush above was appended AFTER accumulation stopped, so it can never mask
-    // genuine silence; nil peak means zero real (pre-roll + key-held) samples, which
-    // callers treat as "not silent", matching the old too-short-clip behavior.
-    let peakDb: Double? =
-      statSampleCount > 0 ? 20 * log10(max(Double(turnMaxAbsSample), 1.0) / 32768.0) : nil
-    var speechFrames = 0
-    for db in frameDbValues where db > silenceThresholdDb { speechFrames += 1 }
-    // Whole-clip noise floor, from the same frameDbValues population speechFrames just
-    // counted from. Copy the array under lock (cheap: value-type retain, no element copy
-    // until something mutates it) and sort it after unlock - a long clip can carry
-    // thousands of frames, and sorting them is not the kind of pure O(n) pass the rest of
-    // this lock scope does, so it should not add latency to the audio tap's next write.
-    let noiseFloorFrames = frameDbValues
+    // Treat an absent measured peak like an all-zero clip so the commit gate fails closed.
+    let maxSample = analyzer.sampleCount > 0 ? analyzer.peak : 0
+    let peakDb = 20 * log10(max(Double(maxSample), 1.0) / 32768.0)
+    let frameLevels = analyzer.frameLevels
     lock.unlock()
-    let noiseFloorDb = Self.noiseFloorDb(frames: noiseFloorFrames)
+    // Outside the lock: a long clip carries thousands of frames, and the audio tap's next
+    // write should not wait for them.
+    var speechFrames = 0
+    for db in frameLevels where db > silenceThresholdDb { speechFrames += 1 }
+    // Whole-clip noise floor, from the same frames speechFrames just counted. The frames up to
+    // the release were sorted for the quiet line; only the trailing ones are new.
+    var levels = sortedLevels
+    levels.merge(frameLevels[levels.values.count...])
+    let noiseFloorDb = Self.noiseFloorDb(levels)
 
     let finalize = CaptureFinalizeStats(
       exit: finalizeExit, drainMs: finalizeDrainMs, trailWaitMs: trailWaitMs,
@@ -978,17 +1006,20 @@ final class AudioCaptureEngine {
     // 7. Fire chunk callbacks outside the lock. Ordering preserved: trailing real audio first, then silence.
 
     if !interrupted, let trailing = trailingChunk {
-      onAudioChunk?(trailing)
+      streamCapturedAudio(trailing)
     }
-    if !interrupted, !silenceData.isEmpty {
+    if !interrupted, maxSample > 0, !silenceData.isEmpty {
       onAudioChunk?(silenceData)
     }
 
     Log.endMeter()
-    return (data, duration, chunks, capturedBytes, peakDb, speechFrames, interrupted, finalize)
+    return CapturedAudio(
+      pcmData: data, duration: duration, chunkCount: chunks, capturedBytes: capturedBytes,
+      peakDb: peakDb, speechFrames: speechFrames, interrupted: interrupted, finalize: finalize)
   }
 
   func stopEngine() {
+    cancelTrailingCapture()
     // Keep the AVAudioEngine owner alive until queued hardware shutdown completes.
     lifecycle.suspend { [self] in withExtendedLifetime(self) {} }
   }

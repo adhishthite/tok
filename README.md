@@ -83,8 +83,9 @@ make check    # Run tests, lint, and reference checks
 stays in `build/`. Run `make format` before `make check`.
 
 For local development, `make run` can seed settings from an ignored `.env` and
-store its API key in Keychain. It preserves the current history path and retention
-choice. Never commit credentials.
+store its API key in Keychain. Change consent, privacy, and storage settings in Tok.
+See [the configuration template](.env.example) for keys the import skips.
+Never commit credentials.
 
 | Task | Guide |
 | --- | --- |
@@ -129,8 +130,9 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | Locked recording limit | <code>LOCK_LIMIT</code> | <code>120.0</code> | 0.0 to 600.0 | Maximum seconds for hands-free recording. Zero removes the limit. Every dictation still ends before the 10 minute live session limit. |
 | Play dictation sounds | <code>SOUND_FEEDBACK</code> | <code>false</code> | true, false | Quiet cues when recording starts, finishes, locks, or fails. |
 | Play a release cue | <code>RELEASE_SOUND</code> | <code>false</code> | true, false | An additional short cue when you release the shortcut. |
-| Restore clipboard | <code>RESTORE_CLIPBOARD</code> | <code>true</code> | true, false | Put your previous clipboard back after pasting, unless you copied something new. |
+| Restore clipboard | <code>RESTORE_CLIPBOARD</code> | <code>true</code> | true, false | Restore the clipboard unless you copied something new. Tok skips the paste if it can’t save the clipboard, including file promises and items over 5 MiB. |
 | Add a trailing space | <code>TRAILING_SPACE</code> | <code>true</code> | true, false | Keep consecutive dictations separated. |
+| Insert directly when supported | <code>AX_INJECTION_ENABLED</code> | <code>false</code> | true, false | Insert text through Accessibility in apps that support it, without using the clipboard. Other apps still get a normal paste. |
 | Typing speed | <code>TYPING_WPM</code> | <code>40</code> | 10 to 200 | Your typing speed. Stats uses it to estimate the time dictation saves. |
 
 ### Transcription
@@ -148,6 +150,7 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | --- | --- | --- | --- | --- |
 | Microphone | <code>INPUT_DEVICE</code> | (empty) | System Default, Automatic, or a connected microphone | System Default follows your Mac’s sound settings. Automatic uses the built-in microphone with the lid open and an external microphone with it closed. |
 | Keep microphone ready | <code>KEEP_MICROPHONE_WARM</code> | <code>false</code> | true, false | Keep capturing between dictations for pre-roll. macOS will show microphone use while idle. |
+| Keep microphone ready after dictation | <code>MIC_WARM_HOLD_SECONDS</code> | <code>0</code> | 0 to 300 | Set a time such as 25 seconds to keep the microphone ready briefly after a spoken dictation so the next one starts faster. macOS shows the microphone indicator during that time. Audio stays in memory between dictations. Zero turns this off. |
 | Release an idle microphone | <code>MIC_IDLE_TIMEOUT</code> | <code>300</code> | 0 to 7200 | Seconds before releasing warm capture. Zero keeps it open. Applies only when “Keep microphone ready” is on. |
 | Lower other audio while dictating | <code>DUCK_AUDIO</code> | <code>false</code> | true, false | Restore the volume after capture. Your manual volume changes take priority. |
 | Background volume fraction | <code>DUCK_FRACTION</code> | <code>0.2</code> | 0.0 to 1.0 | How much output volume to keep while dictating, from zero to one. |
@@ -186,10 +189,10 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 
 | Setting | Key | Default | Values | Description |
 | --- | --- | --- | --- | --- |
-| Live model | <code>GEMINI_LIVE_MODEL</code> | <code>gemini-3.5-transcribe-live</code> | Text | Used for streaming transcription. |
-| Fallback model | <code>GEMINI_MODEL</code> | <code>gemini-3.5-flash-lite</code> | Text | Used when the live connection cannot finish a dictation. |
-| Vocabulary analysis model | <code>ANALYZE_MODEL</code> | <code>gemini-3.7-flash</code> | Text | Used only when you request suggestions from history. |
-| Cleanup model | <code>POST_PROCESS_MODEL</code> | <code>gemini-3.5-flash-lite</code> | Text | Default: Gemini 3.5 Flash-Lite. Update cleanup token prices if you choose another model. |
+| Live model | <code>GEMINI_LIVE_MODEL</code> | <code>gemini-transcribe-live-1</code> | Text | Used for streaming transcription. |
+| Fallback model | <code>GEMINI_MODEL</code> | <code>gemini-transcribe-1</code> | Text | Used when the live connection cannot finish a dictation. |
+| Vocabulary analysis model | <code>ANALYZE_MODEL</code> | <code>gemini-helium</code> | Text | Used only when you request suggestions from history. |
+| Cleanup model | <code>POST_PROCESS_MODEL</code> | <code>gemini-helium</code> | Text | Uses Gemini Helium by default. Check the cleanup token prices if you change models. |
 | Maximum cleanup wait | <code>POST_PROCESS_TIMEOUT_MS</code> | <code>2500</code> | 500 to 10000 | Milliseconds before using the original transcript. Failed cleanup never blocks delivery indefinitely. |
 | Stream while speaking | <code>ENABLE_LIVE_WEBSOCKET</code> | <code>true</code> | true, false | Use the live connection for lower settlement latency. |
 | Fallback delay | <code>REST_FALLBACK_TIMEOUT</code> | <code>4.0</code> | 0.1 to 30.0 | Seconds to wait before also trying the fallback route. |
@@ -202,14 +205,14 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | Maximum trailing capture | <code>POST_ROLL_MAX_MS</code> | <code>1500</code> | 0 to 5000 | Milliseconds to wait for speech after release, at most. |
 | Quiet threshold | <code>TRAIL_SILENCE_DB</code> | <code>-40.0</code> | -80.0 to -10.0 | Audio below this level in dBFS counts as quiet. |
 | Noisy-room margin | <code>QUIET_MARGIN_DB</code> | <code>8</code> | 0.0 to 20.0 | In a noisy room, audio this many dB above the room's own level still counts as quiet. 0 uses the quiet threshold alone. |
-| Speech boundary detection | <code>VAD_MODE</code> | <code>manual</code> | <code>manual</code>, <code>tuned</code>, <code>auto</code> | Manual uses the shortcut. Tuned and automatic use server speech detection. |
+| Speech boundary detection | <code>VAD_MODE</code> | <code>manual</code> | <code>manual</code>, <code>tuned</code>, <code>auto</code>, <code>hybrid</code> | Manual uses the shortcut. Tuned and automatic use server speech detection. Hybrid tests experimental pre-release endpointing. |
 | Server quiet window | <code>VAD_SILENCE_MS</code> | <code>1500</code> | 200 to 5000 | Milliseconds of silence before the tuned server mode finishes speech. |
-| Live input price | <code>LIVE_INPUT_PRICE_PER_1M</code> | <code>3.50</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
-| Live output price | <code>LIVE_OUTPUT_PRICE_PER_1M</code> | <code>21.00</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
-| REST input price | <code>REST_INPUT_PRICE_PER_1M</code> | <code>0.30</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
-| REST output price | <code>REST_OUTPUT_PRICE_PER_1M</code> | <code>2.50</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
-| Cleanup input price | <code>POST_PROCESS_INPUT_PRICE_PER_1M</code> | <code>0.30</code> | 0.0 to 1000.0 | USD per million input tokens, for cost estimates. Default matches Gemini 3.5 Flash-Lite standard pricing. |
-| Cleanup output price | <code>POST_PROCESS_OUTPUT_PRICE_PER_1M</code> | <code>2.50</code> | 0.0 to 1000.0 | USD per million output tokens, including reported thinking tokens. Costs remain unknown when usage is not reported. |
+| Live input price | <code>LIVE_INPUT_PRICE_PER_1M</code> | <code>2.50</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
+| Live output price | <code>LIVE_OUTPUT_PRICE_PER_1M</code> | <code>15.00</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
+| REST input price | <code>REST_INPUT_PRICE_PER_1M</code> | <code>1.25</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
+| REST output price | <code>REST_OUTPUT_PRICE_PER_1M</code> | <code>7.50</code> | 0.0 to 1000.0 | US dollars per million tokens, used for cost estimates. |
+| Cleanup input price | <code>POST_PROCESS_INPUT_PRICE_PER_1M</code> | <code>1.50</code> | 0.0 to 1000.0 | US dollars per million input tokens, used for cleanup cost estimates. |
+| Cleanup output price | <code>POST_PROCESS_OUTPUT_PRICE_PER_1M</code> | <code>7.50</code> | 0.0 to 1000.0 | USD per million output tokens, including reported thinking tokens. Costs remain unknown when usage is not reported. |
 | History database path | <code>HISTORY_DB</code> | (empty) | Text | Empty uses Tok’s Application Support folder. |
 | Diagnostic detail | <code>LOG_LEVEL</code> | <code>normal</code> | <code>normal</code>, <code>verbose</code> | Normal records essential events. Verbose includes additional engineering detail. |
 | Experiment label | <code>EXPERIMENT_TAG</code> | (empty) | Text | Stored with each dictation so measurements can be grouped. Leave empty normally. |

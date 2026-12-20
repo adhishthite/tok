@@ -20,6 +20,7 @@ final class DiagnosticsFile: @unchecked Sendable {
   private let rolledURL: URL
   private let rollThreshold: Int
   private let formatter = ISO8601DateFormatter()
+  private let now: @Sendable () -> Date
   private var handle: FileHandle?
   private var currentSize = 0
   /// Set once a write fails (missing volume, permissions); further writes are
@@ -27,18 +28,22 @@ final class DiagnosticsFile: @unchecked Sendable {
   /// dictation path.
   private var failed = false
 
-  init(directory: URL, rollThreshold: Int = DiagnosticsFile.defaultRollThreshold) {
+  init(
+    directory: URL, rollThreshold: Int = DiagnosticsFile.defaultRollThreshold,
+    now: @escaping @Sendable () -> Date = { Date() }
+  ) {
     self.fileURL = directory.appendingPathComponent("diagnostics.log")
     self.rolledURL = directory.appendingPathComponent("diagnostics.1.log")
     self.rollThreshold = rollThreshold
+    self.now = now
   }
 
   /// Appends one timestamped line. Runs off the caller's thread; failures are
   /// swallowed after being latched so a broken disk cannot spam retries.
   func write(_ line: String) {
-    let timestamp = formatter.string(from: Date())
     queue.async { [self] in
       guard !failed else { return }
+      let timestamp = formatter.string(from: now())
       if handle == nil { openHandle() }
       guard let handle else {
         failed = true
