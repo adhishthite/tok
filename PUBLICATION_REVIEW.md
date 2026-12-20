@@ -449,3 +449,54 @@ Source checks: CI and Lint passed on `17e5ed5`. Full `make check` passed locally
 `17e5ed5` (208 XCTests with 3 skipped and 0 failures, and 67 Python tests). A security review
 of `e8bc6cc..17e5ed5` found no finding at confidence 5 or higher. An installed Sparkle update
 from build 17 and a fresh-Mac install have not been observed yet.
+
+# Publication review: Tok 1.0.0, build 19
+
+Published on 2026-12-20 at 10:37:24Z as the latest release in `adhishthite/tok-releases`, tag
+`v1.0.0`, targeting hosting commit `ae0693c5c045bb57ecaf785edd283c10a50a1cb8`.
+App source: `783c2569a97a` (merge of pull requests 35, 36, 37, and 38). It ships the Tok v2
+Gemini model defaults (`gemini-transcribe-live-1`, `gemini-transcribe-1`, `gemini-helium`),
+single-pass Metal SDF HUD renderer, non-blocking paste dispatch with fail-closed focus and
+clipboard revalidation, optional direct Accessibility insertion, lock-free SPSC audio tap ring
+with zero-allocation wakeups, optional post-dictation warm microphone hold, and the Sparkle
+2.9.6 relaunch-postponement delegate fix. The owner approved the exact assets below before
+upload.
+
+| Upload asset | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Tok.dmg | 3533390 | 80af2d1e8ccfbf5a4c734b570dad72157a0f88ca28cb5eacb65a4f63e5d1180b |
+| Tok.zip | 3585884 | 591fcb3d548f92f83a8882e62fb6cc48cd113a7fa4cf7235421de58ecbd6efd3 |
+| appcast.xml | 1177 | 5901d0030d2d36a09fd624888e0084506abe82d187a1a83dccda21a48a44d7c6 |
+| checksums.txt | 226 | 59c9c768db007c482c86575759efc2828ddaa8f7a41c4ccad59ed2772106a15a |
+
+Exact files: `build/release-assets/`. Only the four files above were uploaded. The local
+manifest is not uploaded. The published notes are kept at `build/release-notes-19.md`.
+
+## Verification
+
+An initial notarization attempt failed before upload because the `TokNotary` Keychain profile
+was absent; its `upload-started` state was preserved as a `.credential-failure.json` file
+before configuring `TokNotary` and submitting once. Apple accepted the app ZIP
+(`3cf74463-40b9-4e6b-89ca-8debca7a891c`) and the final DMG
+(`17c5f1ea-3d0d-46ff-a63c-be16c2af9782`). Each was uploaded once and resumed from its saved
+ID. Both were stapled and validated, and `spctl` reported `Notarized Developer ID` on both
+`Tok.app` and `Tok.dmg`. The app is version 1.0.0, build 19, `x86_64 arm64`, with
+`LSMinimumSystemVersion` 15.0, and the feed entry carries `sparkle:minimumSystemVersion` 15.0.
+`stage-assets` verified the binary, the team identifier (`ATQ45ZSG3M`), and the ZIP contents
+before signing the feed with the Keychain Sparkle key. Server-reported digests of all four
+assets matched the staged hashes on the draft, and the public tag `v1.0.0` resolves to
+`ae0693c5c045bb57ecaf785edd283c10a50a1cb8`. Anonymous HTTPS downloads through both the
+versioned and the latest URLs matched the staged bytes. The downloaded feed and archive
+passed `sign_update --verify` and `verify_signature.swift`; an archive with one appended byte
+was rejected. The downloaded DMG and the app on a read-only mount of the downloaded DMG
+passed `stapler validate`, and the mounted app passed `spctl`. Files remain in
+`build/anonymous-release-verification/v1.0.0/`.
+
+Source checks: PRs 36 (`c0a5efe`), 37 (`1ff561b`), and 38 (`55dab63`) passed required Lint
+and macOS CI checks; Lint passed on `main` `783c256`. Full `make check` and `make test-tsan`
+passed locally (88 AppTests, 541 EngineTests with 3 live skipped, 33 HUDTests, 90 Python
+ScriptTests, and 0 Thread Sanitizer reports). Independent pre-merge reviews on PR 36
+completed with 0 P0 and 0 P1 findings. Note: post-merge CI run `50610930595` on `2afeaa4`
+recorded one test-only async `.diagnostic` log-ordering flake in `TurnArbiterTests.swift:479`.
+An installed Sparkle update from build 18, live runtime checks, and a fresh-Mac install have
+not been observed yet.
