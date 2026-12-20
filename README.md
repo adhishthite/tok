@@ -28,6 +28,8 @@ microphone between dictations.
 
 - **Dictate where you write.** Use push-to-talk, toggle recording, or hold-to-lock
   for longer dictations. A small overlay shows recording and processing state.
+  Optionally insert directly through Accessibility in supported apps without using
+  the clipboard (**Settings → General → Insert directly when supported**).
 - **Find past dictations.** Search, copy, and manage transcripts in History.
 - **Add your vocabulary.** Save names, technical terms, and text replacements.
   Import a UTF-8 text file, or request suggestions from saved dictations.

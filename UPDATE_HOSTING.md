@@ -66,7 +66,7 @@ may include source revision identifiers and artifact hashes, but no private
 source contents. Public notes must distinguish binary architecture support
 from OS and architecture combinations actually tested.
 
-`Sources/Store/UpdateStore.swift` accepts a credential-free HTTPS bundle feed
+`Sources/Store/SystemStores.swift` (`UpdateStore`) accepts a credential-free HTTPS bundle feed
 in release builds. `Config/Info.plist` enables `SURequireSignedFeed` and
 `SUVerifyUpdateBeforeExtraction`. Keep these checks. Do not add runtime tokens
 or weaken HTTPS for acceptance. Generate final feeds with the existing

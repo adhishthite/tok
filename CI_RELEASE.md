@@ -1,9 +1,9 @@
 # GitHub automation and local releases
 
-The application source remains private in `adhishthite/tok`. The owner approved
-`adhishthite/tok-releases` as the public binary destination on 2026-09-07. Its
-current main tree contains only a README and Tok/Sparkle license notices. No
-release tags or assets are published. Publication needs approval of exact assets.
+The application source is public in `adhishthite/tok` (Apache-2.0). The owner
+approved `adhishthite/tok-releases` as the separate public binary destination on
+2026-09-07. Binary releases and signed Sparkle feeds are published there only
+after owner approval of exact assets.
 
 ## Continuous integration
 
@@ -42,7 +42,7 @@ Before local staging, set these nonsecret inputs:
 export GITHUB_REPOSITORY=adhishthite/tok
 export TOK_RELEASE_REPOSITORY=adhishthite/tok-releases
 export TOK_RELEASE_HOSTING_COMMIT=EXACT_PUBLIC_MAIN_COMMIT
-export TOK_RELEASE_TAG=v0.1.2
+export TOK_RELEASE_TAG=v1.0.0
 export NOTARY_PROFILE=TokNotary
 ```
 

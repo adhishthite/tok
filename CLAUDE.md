@@ -10,7 +10,7 @@ as a signed menu-bar app. Tok is not a Google product and carries no Google bran
   Engine and HUD may stay in Swift 5 mode until audited.
 - App Sandbox is OFF by design (global event tap, AX, synthesized paste,
   IOKit). Hardened runtime ON. Distribution is Developer ID + notarization.
-- Sparkle is integrated. Hosted updates and an actual installed update remain unverified.
+- Sparkle 2.9.6 is integrated with signed feeds hosted at `adhishthite/tok-releases`.
   Other dependencies require a concrete engineering benefit.
 
 ## Layering

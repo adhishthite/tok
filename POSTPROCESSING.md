@@ -6,12 +6,12 @@ cleanup request after transcription. It defaults to off. The separate
 cleanup is enabled. The existing live-model cleanup option is separate and does
 not add a second request.
 
-The default model is `gemini-3.5-flash-lite`, with minimal thinking. Advanced
+The default model is `gemini-helium`, with minimal thinking (`MINIMAL`). Advanced
 settings expose the model, maximum wait, and token prices. Default cost estimates
-use $0.30 per million input tokens and $2.50 per million output tokens, including
-reported thinking tokens. These are standard rates checked on 2026-09-06, not an
+use $1.50 per million input tokens and $7.50 per million output tokens, including
+reported thinking tokens. These are reference rates from `ModelCatalog`, not an
 invoice or a determination of the account's billing tier. Update the rates if
-changing models. [Google model documentation](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite),
+changing models. [Google model documentation](https://ai.google.dev/gemini-api/docs/models),
 [pricing](https://ai.google.dev/gemini-api/docs/pricing),
 [thinking controls](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
 
@@ -42,10 +42,12 @@ an individual field or browser tab.
 ## Limits and data handling
 
 - Requests use a fixed Google HTTPS endpoint with the key in `x-goog-api-key`.
-  Redirects are refused. The ephemeral session has no URL cache or cookie store.
-- Inputs over 20,000 UTF-16 units skip cleanup. Generation is capped at 8,192
-  output tokens. Responses over 256 KiB are rejected by the decoder; output must
-  be nonempty, completed with STOP, and within the output-size budget.
+  Redirects are refused. The shared ephemeral session has no URL cache or cookie store.
+  Requests send `"store": false` and, on Gemini 4 models, `"cacheControl": {"mode": "OFF"}`.
+- Inputs over 20,000 UTF-16 units skip cleanup. Generation is capped at 32,768
+  output tokens on Gemini 4 models (8,192 on older models). Responses over 256 KiB
+  are rejected by the decoder; output must be nonempty, completed with STOP, and
+  within the output-size budget.
 - The transcript and app identity are not written into diagnostic messages.
   Provider error bodies are not copied into logs. History keeps the delivered
   text under the existing history preference; no additional original-text copy
@@ -85,8 +87,8 @@ mixed language, and a terminal-context question. It records timing and usage in
 `build/post-processing-live-check.json` without transcript text or credentials.
 It does not change the installed app's settings, record audio, or paste text.
 
-The initial five fixtures completed in 891–984 ms; the final run completed in
-815–1,025 ms. These are additional cleanup
-stage durations, not end-to-end dictation latency or an accuracy-parity result.
-The feature remains off by default; compare enabled and disabled dictations as
-separate cohorts when assessing the overall performance target.
+The initial five fixtures (measured on the earlier `gemini-3.5-flash-lite` baseline)
+completed in 891 to 984 ms; the final run on that baseline completed in 815 to 1,025 ms.
+These are additional cleanup stage durations, not end-to-end dictation latency or an
+accuracy-parity result. The feature remains off by default; compare enabled and disabled
+dictations as separate cohorts when assessing the overall performance target.
