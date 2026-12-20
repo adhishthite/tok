@@ -143,4 +143,65 @@ final class HistoryStoreRetiredColumnsTests: XCTestCase {
     }
     return result
   }
+
+  func testDroppedJudgmentsLeaveNoBytesInTheDatabaseOrItsJournal() throws {
+    let marker = "retired-judgment-marker-7f3a"
+    let cleanups: [(String, (EngineConfiguration) -> Any?)] = [
+      (
+        "open",
+        { config in
+          let store = HistoryStore(config: config)
+          store.recordConnectionEvent(kind: "open", turnOpen: false, socketAgeS: nil)
+          store.queue.sync {}
+          return store  // Kept open, so closing cannot hide an unfinished checkpoint.
+        }
+      ),
+      (
+        "launch",
+        { config in
+          HistoryRetiredColumns.removeIfPresent(configuration: config)
+          return nil
+        }
+      ),
+    ]
+    for (name, clean) in cleanups {
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+        UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      var config = EngineConfiguration()
+      config.historyDbPath = directory.appendingPathComponent("history.db").path
+      makeBuild15Database(config)
+      execute(config.historyDbPath, ["UPDATE transcriptions SET jev_model = '\(marker)'"])
+      let database = URL(fileURLWithPath: config.historyDbPath)
+      XCTAssertNotNil(try Data(contentsOf: database).range(of: Data(marker.utf8)), name)
+
+      let open = clean(config)
+      for suffix in ["", "-wal"] {
+        let bytes = try? Data(contentsOf: URL(fileURLWithPath: config.historyDbPath + suffix))
+        XCTAssertNil(bytes?.range(of: Data(marker.utf8)), "\(name)\(suffix)")
+      }
+      (open as? HistoryStore)?.close()
+    }
+  }
+
+  func testACheckpointBlockedByAReaderReportsFailure() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var config = EngineConfiguration()
+    config.historyDbPath = directory.appendingPathComponent("history.db").path
+    makeBuild15Database(config)
+    var (reader, writer): (OpaquePointer?, OpaquePointer?)
+    XCTAssertEqual(sqlite3_open(config.historyDbPath, &reader), SQLITE_OK)
+    XCTAssertEqual(sqlite3_open(config.historyDbPath, &writer), SQLITE_OK)
+    defer {
+      sqlite3_close(reader)
+      sqlite3_close(writer)
+    }
+    sqlite3_exec(reader, "BEGIN; SELECT count(*) FROM transcriptions", nil, nil, nil)
+    sqlite3_exec(writer, "UPDATE transcriptions SET text = 'changed'", nil, nil, nil)
+    let database = try XCTUnwrap(writer)
+    XCTAssertFalse(SQLiteConnection.checkpoint(database))
+    sqlite3_exec(reader, "COMMIT", nil, nil, nil)
+    XCTAssertTrue(SQLiteConnection.checkpoint(database))
+  }
 }

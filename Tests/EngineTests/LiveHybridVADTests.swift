@@ -185,6 +185,7 @@ final class LiveHybridVADTests: XCTestCase {
       XCTAssertEqual(
         text(commit.outcome()), "Ship the report.", "smart=\(smart): settles with the end signal")
       wait(for: [commit.done], timeout: 2)
+      client.settleQueue.sync {}
       XCTAssertEqual(client.lastSettlePath, "pre_release_final")
       XCTAssertNotEqual(
         client.fixtureConnectionID, before, "a late reply cannot reach the next turn")
@@ -480,5 +481,35 @@ final class LiveHybridVADTests: XCTestCase {
     wait(for: [commit.done], timeout: 2)
     XCTAssertEqual(text(commit.outcome()), "")
     client.shutdown()
+  }
+
+  func testSendAudioChunkUsesPrecomputedLevelsAndDropsDigitalZeroFloor() {
+    let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
+    client.startNewTurn()
+    // Precomputed silent/floor levels must override loud PCM without rescanning it.
+    let loudPCM = audio(milliseconds: 600, speech: true)
+    client.sendAudioChunk(loudPCM, frameLevels: [-170.0, -180.0, -.infinity])
+    client.fixtureMessage(["inputTranscription": ["text": "Earlier."], "turnComplete": true])
+    // Trailing floor values after the final must not register as speech.
+    client.sendAudioChunk(loudPCM, frameLevels: [-170.0, -200.0])
+    let firstCommit = commit(client)
+    wait(for: [firstCommit.done], timeout: 2)
+    XCTAssertEqual(text(firstCommit.outcome()), "Earlier.")
+    XCTAssertEqual(client.lastSettlePath, "pre_release_final")
+    client.shutdown()
+
+    // Non-floor precomputed levels must register as trailing speech even for silent PCM.
+    let second = readyClient(LiveWriteProbe(), vadMode: "hybrid")
+    second.startNewTurn()
+    let silentPCM = Data(count: 600 * 32)
+    second.sendAudioChunk(silentPCM, frameLevels: Array(repeating: -65.0, count: 40))
+    second.fixtureMessage(["inputTranscription": ["text": "Earlier."], "turnComplete": true])
+    second.sendAudioChunk(silentPCM, frameLevels: [-20.0, -20.0, -20.0])
+    let secondCommit = commit(second)
+    XCTAssertNil(secondCommit.outcome(), "precomputed speech levels wait for the final")
+    second.fixtureMessage(["inputTranscription": ["text": "Earlier, more."], "turnComplete": true])
+    wait(for: [secondCommit.done], timeout: 2)
+    XCTAssertEqual(text(secondCommit.outcome()), "Earlier, more.")
+    second.shutdown()
   }
 }

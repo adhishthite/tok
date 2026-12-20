@@ -10,9 +10,16 @@ final class FrontmostAppCacheTests: XCTestCase {
   private let editor = FrontmostApp(
     processIdentifier: 41, name: "Editor", bundleIdentifier: "fixture.editor")
 
+  private func makeCache(
+    center: NotificationCenter = NotificationCenter(), focused: pid_t?
+  ) -> FrontmostAppCache {
+    FrontmostAppCache(
+      center: center, initial: editor, focusedProcess: { focused }, workspaceProcess: { 41 })
+  }
+
   func testAnActivationReplacesTheCachedApp() {
     let center = NotificationCenter()
-    let cache = FrontmostAppCache(center: center, initial: editor)
+    let cache = makeCache(center: center, focused: nil)
     XCTAssertEqual(cache.current, editor)
     center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
     XCTAssertEqual(cache.current, editor, "a notification without an app changes nothing")
@@ -20,6 +27,30 @@ final class FrontmostAppCacheTests: XCTestCase {
       name: NSWorkspace.didActivateApplicationNotification, object: nil,
       userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current])
     XCTAssertEqual(cache.current, FrontmostApp(.current))
+  }
+
+  func testAccessoryPanelOverTheActiveEditorFailsClosed() {
+    // A launcher can take keyboard focus without changing the workspace's frontmost app.
+    let cache = makeCache(focused: 42)
+    XCTAssertEqual(cache.current, editor)
+    XCTAssertNil(cache.verifiedProcessIdentifier())
+  }
+
+  func testMissingAXFocusFailsClosed() {
+    XCTAssertNil(makeCache(focused: nil).verifiedProcessIdentifier())
+    XCTAssertNil(makeCache(focused: 0).verifiedProcessIdentifier())
+    XCTAssertNil(makeCache(focused: 41).verifiedProcessIdentifier(timeout: 0))
+  }
+
+  func testLateFocusReplyFailsClosed() {
+    let cache = FrontmostAppCache(
+      center: NotificationCenter(), initial: editor,
+      focusedProcess: {
+        Thread.sleep(forTimeInterval: 0.005)
+        return 41
+      }, workspaceProcess: { 41 })
+    XCTAssertNil(cache.verifiedProcessIdentifier(timeout: 0.001))
+    XCTAssertEqual(FrontmostAppCache.queryTimeout, 0.05)
   }
 
   func testRequiresAgreementWithTheLiveKeyboardFocus() {
@@ -51,12 +82,12 @@ final class FrontmostAppCacheTests: XCTestCase {
   }
 
   func testTheAnswerDoesNotNeedMain() {
-    let focus = FrontmostAppCache(
+    let cache = FrontmostAppCache(
       center: NotificationCenter(), initial: editor, focusedProcess: { 42 },
       workspaceProcess: { 42 })
     let answered = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-      if focus.verifiedProcessIdentifier() == 42 { answered.signal() }
+      if cache.verifiedProcessIdentifier() == 42, cache.current != nil { answered.signal() }
     }
     // Main is blocked here for the whole query.
     XCTAssertEqual(answered.wait(timeout: .now() + 5), .success)

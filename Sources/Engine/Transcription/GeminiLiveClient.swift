@@ -1,293 +1,166 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
-import AVFoundation
-import AppKit
-import AudioToolbox
-import Carbon
-import CoreAudio
 import Foundation
-import IOKit
-import Network
-import SQLite3
 
 final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
+  typealias Socket = URLSessionWebSocketTask
+  typealias Transcript = (text: String, firstTokenMs: Double, totalMs: Double)
+  typealias Completion = (Result<Transcript, Error>) -> Void
+  struct PendingWrite {
+    let id: UInt64
+    let text: String
+    var admittedAt: Double
+    var inFlight = false
+  }
+  /// Socket replaced right after its turn completed, held briefly for trailing usageMetadata.
+  struct RetiredSession {
+    let task: Socket
+    let turnToken: UUID
+    var usageMeter: LiveUsageMeter
+  }
+  /// Pre-connected replacement socket for back-to-back SMART turns. Failures are only logged and
+  /// never affect the primary connection, backoff, rejection counts, or connection events.
+  struct StandbySession {
+    let id: UInt64
+    let task: Socket
+    let dialedAt: TimeInterval
+    var ready = false
+    var establishedAt: TimeInterval = 0
+    var lastActivityAt: TimeInterval = 0
+    var rotationWorkItem: DispatchWorkItem?
+    var idleParkWorkItem: DispatchWorkItem?
+    /// A live handshake is worth adopting too. Dialing again would add a third socket.
+    func canReplacePrimary(at now: TimeInterval) -> Bool {
+      ready
+        ? now - establishedAt < GeminiLiveClient.sessionRotationSeconds
+        : now - dialedAt < GeminiLiveClient.handshakeTimeoutSeconds
+    }
+  }
   let apiKey: String
   private let model: String
-  var webSocketTask: URLSessionWebSocketTask?
+  private let dedicated: Bool
+  var webSocketTask: Socket?
   var urlSession: URLSession!
-
   let lock = NSLock()
   private var connectedState = false
   var readyState = false
   var connectionID: UInt64 = 0
-  /// The connection epoch whose failure was already handled. One dead socket reports itself
-  /// through its error message, its send and receive callbacks, and its own cancellation, and
-  /// only the first of them counts. Under `lock`.
+  /// Epoch whose failure was already handled so duplicate callbacks count only once.
   private var failedConnectionID: UInt64?
   var turnID: UInt64 = 0
   var turnOpen = false
   var turnHasAudioGap = false
   var rotateWhenIdle = false
   private var reconnectEnabled = true
-  /// True while the client sleeps with no socket: an idle session ended, the Mac slept, or the
-  /// screen locked. wakeIfParked() leaves this state, so an idle app opens no sockets.
   private(set) var parked = false
-  /// The handshake in flight is leaving the parked state. A turn may commit behind it: the
-  /// turn's audio waits in pendingWrites until setupComplete.
+  /// The current handshake replaces nothing the turn has used, so a commit may queue behind it.
   private var wakingFromPark = false
   /// Set at retirement or shutdown and never cleared. No connect creates a task afterwards.
   private var isShutDown = false
-  /// Serializes task creation with the session invalidation in shutdown(), because URLSession
-  /// raises an exception for a task created on an invalidated session.
+  /// Serializes URLSession task creation with shutdown() invalidation.
   private let taskCreationLock = NSLock()
   let sendQueue = DispatchQueue(label: "com.adhishthite.tok.send", qos: .userInitiated)
-  private var turnWrites = DispatchGroup()
-
+  let settleQueue = DispatchQueue(label: "com.adhishthite.tok.settle", qos: .userInteractive)
   var pendingWrites: [PendingWrite] = []
   private var pendingWriteBytes = 0
   private var nextWriteID: UInt64 = 0
-  var writeTransport: (URLSessionWebSocketTask, String, @escaping (Error?) -> Void) -> Void = {
-    task, text, completion in
-    task.send(.string(text), completionHandler: completion)
-  }
-  private var writeInFlight = false
-  private var turnSentAnyMessage = false
   var writeDeadline: DispatchWorkItem?
-  /// Test seam: when set, connect() hands the new task and its epoch here instead of
-  /// resuming the task, sending setup, and listening, so a connect opens no socket.
-  var connectTransport: ((URLSessionWebSocketTask, UInt64) -> Void)?
+  /// Identifies the armed deadline. A timer that already fired must not clear its successor.
+  private(set) var writeDeadlineToken: UInt64 = 0
+  var writeTransport: (Socket, String, @escaping (Error?) -> Void) -> Void = {
+    task, text, completion in task.send(.string(text), completionHandler: completion)
+  }
+  /// Test seam: intercepts connect() and standby pre-connect before opening any network socket.
+  var connectTransport: ((Socket, UInt64) -> Void)?
   private static let maxPendingWriteBytes = 256 * 1024
   private static let maxPendingWriteAge = 3.0
-  /// The documented maximum for one live transcription session.
   static let sessionLimitSeconds = 600.0
-  /// Age at which a session is given up so a turn never starts near the limit: parked when
-  /// idle, replaced after the turn when one is open.
   static let sessionRotationSeconds = 480.0
-  /// The service closes a session after at most 120 s without traffic. One that is still open
-  /// past that lost its close frame, so it is parked instead of failing the next turn.
   static let idleParkSeconds = 130.0
-  /// How long a socket replaced after its turn keeps listening for trailing usageMetadata.
   static let retiredUsageGraceSeconds = 0.75
+  static let handshakeTimeoutSeconds = 10.0
+  private static let standbyEpochBit: UInt64 = 1 << 63
   private var sessionEstablishedAt: TimeInterval = 0
   private var sessionRotationWorkItem: DispatchWorkItem?
   private(set) var idleParkWorkItem: DispatchWorkItem?
   var lastSocketActivityAt: TimeInterval = 0
-  /// Sockets in their usage grace window, by connection epoch. Under `lock`.
   private var retiredSessions: [UInt64: RetiredSession] = [:]
-  /// Why the in-flight connect attempt was started (startup, rotation, reconnect, wake,
-  /// turn_reset).
-  /// Read back once the handshake completes so the single "session ready" line can name
-  /// it, instead of a separate "connecting" line logged per attempt.
+  private(set) var standby: StandbySession?
+  private var nextStandbyID: UInt64 = 0
   var pendingConnectReason = "startup"
-  var isConnected: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return connectedState
-  }
-  var isReady: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return readyState
-  }
-  /// Connection readiness and session age at the instant of a key-down: "ready" with the
-  /// socket's age when a session is established, "connecting" while a handshake is in
-  /// flight, "parked" while sleeping until the next turn, "closed" otherwise. A brief lock
-  /// scope; callers on main must never do more.
+  // Reusable audio-frame UTF-8 buffer (guards per-chunk Base64 encoding).
+  private let audioEncodeLock = NSLock()
+  private var audioFrameBuffer: [UInt8] = []
+  var isConnected: Bool { lock.withLock { connectedState } }
+  var isReady: Bool { lock.withLock { readyState } }
   var socketStateAtKeydown: (state: String, ageMs: Double?) {
-    lock.lock()
-    defer { lock.unlock() }
-    if readyState {
-      return ("ready", (ProcessInfo.processInfo.systemUptime - sessionEstablishedAt) * 1000.0)
+    lock.withLock {
+      if readyState { return ("ready", (uptime - sessionEstablishedAt) * 1000.0) }
+      if webSocketTask != nil { return ("connecting", nil) }
+      return (parked ? "parked" : "closed", nil)
     }
-    if webSocketTask != nil { return ("connecting", nil) }
-    return (parked ? "parked" : "closed", nil)
   }
-  // Whether the socket identity changed (a new connection was established) or was lost
-  // while the current turn was open. Reset in startNewTurn; set in connect() and
-  // connectionFailed(), both already under `lock`. Read via lastConnectionChangedDuringTurn
-  // after settle, the same pattern as lastSettlePath.
-  private var turnConnectionChanged = false
-  var lastConnectionChangedDuringTurn: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return turnConnectionChanged
-  }
-  // Round-trip split from commit to each network milestone the turn passes, all ms. Each is
-  // set at most once per turn, at the moment the event lands, under `lock`; startNewTurn
-  // resets them. Read via lastRoundTrip after settle, the same pattern as lastSettlePath.
-  private var commitToLastSendMs: Double?
-  private var commitToFirstMsgMs: Double?
-  private var commitToFinalMs: Double?
-  private var commitToTurnCompleteMs: Double?
+  var lastConnectionChangedDuringTurn: Bool { lock.withLock { state.changed } }
   var lastRoundTrip:
     (lastSendMs: Double?, firstMsgMs: Double?, finalMs: Double?, turnCompleteMs: Double?)
-  {
-    lock.lock()
-    defer { lock.unlock() }
-    return (commitToLastSendMs, commitToFirstMsgMs, commitToFinalMs, commitToTurnCompleteMs)
-  }
-  /// Seconds left before the current session reaches the documented limit, or nil when
-  /// no session is established.
+  { lock.withLock { (state.lastSend, state.firstMessage, state.final, state.complete) } }
   var sessionRemainingSeconds: Double? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard readyState, sessionEstablishedAt > 0 else { return nil }
-    return Self.sessionLimitSeconds - (ProcessInfo.processInfo.systemUptime - sessionEstablishedAt)
+    lock.withLock {
+      guard readyState, sessionEstablishedAt > 0 else { return nil }
+      return Self.sessionLimitSeconds - (uptime - sessionEstablishedAt)
+    }
   }
-  var canCommitTurn: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return canCommitLocked
-  }
-  /// Whether the open turn can still finish on this connection. A quick turn can end before the
-  /// handshake that its key-down started; the commit then waits behind the queued audio, and
-  /// the engine's fallback timeout bounds that wait. Caller holds `lock`.
+  var canCommitTurn: Bool { lock.withLock { canCommitLocked } }
   private var canCommitLocked: Bool {
     turnOpen && !turnHasAudioGap && (readyState || (wakingFromPark && !pendingWrites.isEmpty))
   }
-
-  // SMART transcription keeps text context across the turns of one session: every finalized
-  // transcription restates the whole session so far, not only the current turn, and only a
-  // new connection clears it. These three track that context per connection, under `lock`,
-  // and matter only when usesSmartSessionContext is true.
-  /// True once a SMART turn has used the current connection: a write of that turn's audio
-  /// or activity reached this socket, or the socket delivered a non-empty finalized
-  /// transcription, whether or not a turn was open to consume it. Either way the server may
-  /// now hold text it would restate in the next turn's finals.
+  // SMART transcription carries session context across turns; only a new connection clears it.
   var sessionUsedBySmartTurn = false
-  /// The server's cumulative text as of the last turn that completed on this connection.
   var sessionCommittedTranscript = ""
-  /// The last finalized text of the current turn as the server sent it, trimmed, before any
-  /// earlier-turn prefix is removed.
   var turnLastCumulativeServerFinal: String?
-
-  var currentTurnText: String = ""
-  // Multi-segment transcript accumulator. The server's VAD closes a speech segment at every
-  // pause: the finished segment arrives as a finalized transcription, then the NEXT segment's
-  // interim text starts empty - so treating any single message as "the whole turn so far"
-  // wipes every earlier segment (pause mid-utterance -> first sentence lost). Finalized
-  // segments accumulate in committedTranscript; interimTranscript holds only the in-progress
-  // segment; currentTurnText is always their merge.
-  var committedTranscript: String = ""
-  var interimTranscript: String = ""
-  /// The last finalized SMART transcription carried no text, which is how the service says the
-  /// spoken edit emptied the document ("Delete everything"). The turn then settles as empty
-  /// text. Any later non-empty transcription clears it.
-  private var authoritativeEmptyFinal = false
-  private var firstTokenLatencyMs: Double = 0
+  var currentTurnText = ""
+  var committedTranscript = ""
+  var interimTranscript = ""
   var turnCommitTime: CFAbsoluteTime = 0
-  // When the turn's audio window opened, which is also when the manual activityStart goes
-  // out. firstTokenLatencyMs is measured from COMMIT and stays 0 whenever text arrived
-  // during the hold, so it cannot answer how fast the service started transcribing.
-  private var turnStartTime: CFAbsoluteTime = 0
-  private var firstInterimLatencyMs: Double = 0
-  private var completedFirstInterimMs: Double?
-  private var lastTokenReceivedTime: CFAbsoluteTime = 0
-  private var lastPostCommitTokenTime: CFAbsoluteTime? = nil
-  // Set when a FINAL transcription arrives post-commit; cleared if a later interim shows
-  // more content is still streaming in.
-  private var lastPostCommitFinalTime: CFAbsoluteTime? = nil
-
-  // API-metered token usage for the current session and turn. Under `lock`.
   var usageMeter = LiveUsageMeter()
-  private var completedUsage: LiveTokenUsage?
-  /// The caller's identity for the current turn, and the same token once that turn delivered
-  /// live text. Usage that arrives later is reported under the second one only, so a turn that
-  /// was abandoned or settled by the backup route never claims Live tokens.
-  private var turnToken = UUID()
-  private var completedTurnToken: UUID?
-
-  /// API-reported usage for the current/most recent turn, or nil if the server reported
-  /// nothing new this turn (caller falls back to a duration-based estimate).
   var lastTurnUsage: LiveTokenUsage? {
-    lock.lock()
-    defer { lock.unlock() }
-    return hasFiredTurnCompletion ? completedUsage : usageMeter.turnUsage
+    lock.withLock { hasFiredTurnCompletion ? state.completedUsage : usageMeter.turnUsage }
   }
-
-  /// Milliseconds from turn start to the first transcript text of any kind, or nil when the
-  /// service sent none. Read after the turn completes, the same way as lastTurnUsage.
   var lastTurnFirstInterimMs: Double? {
-    lock.lock()
-    defer { lock.unlock() }
-    if hasFiredTurnCompletion { return completedFirstInterimMs }
-    return firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
+    lock.withLock {
+      if hasFiredTurnCompletion { return state.completedInterim }
+      return state.firstInterim > 0 ? state.firstInterim : nil
+    }
   }
-
-  /// Records one usageMetadata payload. Usage can trail the turn it belongs to: while the
-  /// completed turn is still the latest one its record is refreshed, and the return value is
-  /// what the owner of that turn still has to be told. Caller holds `lock`.
-  private func recordUsageLocked(_ usage: [String: Any]) -> (token: UUID, usage: LiveTokenUsage)? {
-    usageMeter.record(usage)
-    guard hasFiredTurnCompletion, let refreshed = usageMeter.turnUsage, refreshed != completedUsage
-    else { return nil }
-    completedUsage = refreshed
-    return completedTurnToken.map { ($0, refreshed) }
-  }
-
-  /// The same for a socket in its grace window. Everything but usageMetadata is ignored, and
-  /// the count goes to the turn that socket served, whatever turn is open now. Caller holds
-  /// `lock`.
-  private func recordRetiredUsageLocked(_ message: [String: Any], epoch: UInt64) -> (
-    token: UUID, usage: LiveTokenUsage
-  )? {
-    guard var session = retiredSessions[epoch],
-      let usage = message["usageMetadata"] as? [String: Any]
-    else { return nil }
-    let before = session.usageMeter.turnUsage
-    session.usageMeter.record(usage)
-    retiredSessions[epoch] = session
-    guard let after = session.usageMeter.turnUsage, after != before else { return nil }
-    if session.turnToken == turnToken, hasFiredTurnCompletion { completedUsage = after }
-    return (session.turnToken, after)
-  }
-  // Which settlement rule ended the last turn - the mechanism WS_ENDPOINT_ALIGNED changes,
-  // recorded per turn in history. Under `lock`; read via lastSettlePath after completion
-  // (same pattern as lastTurnUsage).
-  private var settlePathValue: String?
-  var lastSettlePath: String? {
-    lock.lock()
-    defer { lock.unlock() }
-    return settlePathValue
-  }
+  var lastSettlePath: String? { lock.withLock { state.path } }
   var commitWritesComplete = false
   var commitWritesCompletedAt: Double = 0
-  private var serverCompletionReceived = false
-  /// commitTurn() was called for the open turn, possibly before beginCommit can run.
-  private var commitRequested = false
-  // Hybrid VAD only, all under `lock`. The service can finalize text while the key is still held.
-  /// What was sent this turn, to tell whether anything was said after a final.
-  private var speechTracker = LiveSpeechTracker()
-  /// Where in the sent audio the latest final arrived during the hold. Nil when none did, or
-  /// when interim text since then shows that speech continued.
-  private var holdFinalPosition: Int?
-  /// The service completed a turn of its own before it answered the commit, so the next final
-  /// opens a new one.
-  private var serverSegmentEnded = false
-  /// Decided once at commit: the text finalized during the hold already covers everything said.
-  private var holdFinalIsComplete = false
-  /// Decided once at commit: speech followed the latest final, or only interim text covers it, so
-  /// the text so far must not be pasted on its own.
-  private var speechAwaitsFinal = false
-  var isCommitting: Bool = false
-  var hasFiredTurnCompletion: Bool = false
-  var turnCompletion:
-    ((Result<(text: String, firstTokenMs: Double, totalMs: Double), Error>) -> Void)?
+  // Connection replacement preserves a turn still in flight. Only startNewTurn resets this state.
+  private struct State {
+    var token = UUID()
+    var started = 0.0
+    var changed = false, sent = false, emptyFinal = false
+    var lastSend, firstMessage, final, complete: Double?
+    var firstToken = 0.0, firstInterim = 0.0
+    var completedInterim, postToken, postFinal: Double?
+    var completedUsage: LiveTokenUsage?
+    var completedToken: UUID?
+    var path: String?
+    var serverComplete = false, commitRequested = false
+    var speech = LiveSpeechTracker()
+    var holdPosition: Int?
+    var segmentEnded = false, holdComplete = false, awaitsFinal = false
+  }
+  private var state = State()
+  var isCommitting = false
+  var hasFiredTurnCompletion = false
+  var turnCompletion: Completion?
   var onLiveTextUpdate: ((String) -> Void)?
-  /// Called once when consecutive key rejections stop the reconnect loop.
   var onAuthRejected: (() -> Void)?
-  /// Called once when the service keeps refusing the session setup (model, languages or
-  /// vocabulary) and the client stops trying.
   var onSetupRejected: (() -> Void)?
-  /// Usage that arrived after its turn already completed, possibly on a socket that has since
-  /// been replaced. Raw API counts, nil when not reported. Never called under `lock`.
   var onTrailingUsageUpdate:
     ((_ turnToken: UUID, _ inputTokens: Int?, _ outputTokens: Int?) -> Void)?
-  /// Connection lifecycle telemetry: fired for a connect attempt, a lost
-  /// connection, or an explicit close. Never called under `lock`. The receiver (History,
-  /// through DictationEngine) writes asynchronously on its own queue, so this never blocks
-  /// whichever thread the event happened on.
   var onConnectionEvent: ((_ kind: String, _ turnOpen: Bool, _ socketAgeS: Double?) -> Void)?
   private let smartTranscription: Bool
   let languageCodes: [String]
@@ -295,432 +168,331 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private let vadMode: String
   private let vadSilenceMs: Int
   let endpointAligned: Bool
-
-  // Conversational models always run with server VAD disabled (their setup hard-codes it);
-  // transcribe models do so when VAD_MODE=manual. Either way the client must bracket each
-  // turn with explicit activityStart/activityEnd signals.
-  private var usesManualActivity: Bool {
-    !ModelCapabilities.isDedicatedSTT(model) || vadMode == "manual"
-  }
-
-  /// Experimental arm (VAD_MODE=hybrid): server speech detection stays on, so text can be final
-  /// before the key is released, and the release is signalled with audioStreamEnd alone.
-  private var usesHybridVad: Bool { ModelCapabilities.isDedicatedSTT(model) && vadMode == "hybrid" }
-
-  /// Whether an explicit end signal owes this client an authoritative final, so that interim
-  /// text gets the longer wait before it is trusted.
+  private var usesManualActivity: Bool { !dedicated || vadMode == "manual" }
+  private var usesHybridVad: Bool { dedicated && vadMode == "hybrid" }
   private var expectsFinalAfterCommit: Bool { usesManualActivity || usesHybridVad }
-
-  // Only the transcribe model in SMART mode carries text from one turn into the next.
-  // VERBATIM finals cover the current segment alone, so those sessions are reused as before.
-  private var usesSmartSessionContext: Bool {
-    ModelCapabilities.isDedicatedSTT(model) && smartTranscription
-  }
-
-  // Event-driven settlement timers for transcribe-model turn completion (see commitTurn/attemptSettle).
-
+  private var usesSmartSessionContext: Bool { dedicated && smartTranscription }
   private static let settleMinPostCommitWait: Double = 0.35
-  private static let settleQuietWindow: Double = 0.25
-  // With manual activity signaling the server owes an authoritative FINAL inputTranscription
-  // after activityEnd. Interims are documented as "speculative partial hypotheses", so in
-  // manual mode the interim-quiet fallback waits longer (don't paste speculation while the
-  // final is still processing), and an observed final settles after only a short grace in
-  // case a second segment's final is right behind it.
   private static let settleFinalGrace: Double = 0.15
-  private static let settleInterimQuietManual: Double = 0.60
   private static let settleInitialWaitWithoutTokens: Double = 0.90
   private static let settleMaxWait: Double = 2.20
-  // Settlement and deadlines use monotonic time; keep the existing scheduling allowance.
   private static let settleTimerCushion: Double = 0.01
-  let settleQueue = DispatchQueue(label: "com.adhishthite.tok.settle")
-  // reschedulable: initial-wait-without-tokens, then quiet-window checks
-  private var settleWorkItem: DispatchWorkItem?
-  private var settleMaxWorkItem: DispatchWorkItem?  // fixed hard ceiling check
-  private var reconnectWorkItem: DispatchWorkItem?
-  /// Whether a reconnect is waiting out its backoff. Caller holds `lock`.
-  var hasPendingReconnect: Bool { reconnectWorkItem != nil }
-  private var reconnectAttempts: Int = 0
-  // A rejected key fails every attempt the same way, so retrying it forever only burns
-  // battery. Count consecutive rejections and stop; an explicit connect() starts over.
   private static let maxAuthRejections = 3
+  private static let maxSetupRejections = 2
+  private var settleWorkItem: DispatchWorkItem?
+  private var settleMaxWorkItem: DispatchWorkItem?
+  private var reconnectWorkItem: DispatchWorkItem?
+  var hasPendingReconnect: Bool { reconnectWorkItem != nil }
+  private var reconnectAttempts = 0
   private var authRejectionCount = 0
   private var lastCloseIndicatedRejection = false
-  /// Category of the current socket's close-frame reason, from closeReasonCategory. Nil
-  /// until a close frame arrives. Guarded by `lock`.
   private var lastCloseReasonCategory: String?
   private var lastCloseCode: Int?
-  // A setup the service refuses fails the same way every time. One retry is allowed, without
-  // the custom vocabulary when some was sent; a second refusal stops the live route. An
-  // explicit connect() starts over.
-  private static let maxSetupRejections = 2
   private var setupRejectionCount = 0
   private var setupErrorReceived = false
   private var vocabularyOmitted = false
-
+  private static let activityStartFrame = #"{"realtimeInput":{"activityStart":{}}}"#
+  private static let activityEndFrame = #"{"realtimeInput":{"activityEnd":{}}}"#
+  private static let audioStreamEndFrame = #"{"realtimeInput":{"audioStreamEnd":true}}"#
+  private static let turnCompleteFrame = #"{"clientContent":{"turnComplete":true}}"#
+  private static let audioChunkJSONPrefixBytes = Array(
+    "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"".utf8)
+  private static let audioChunkJSONSuffixBytes = Array("\"}}}".utf8)
+  private static let base64Alphabet: [UInt8] = Array(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+  private static let sessionBoundaryPunctuation: Set<Character> = [
+    ".", "!", "?", ",", ";", ":", "\u{2026}", "\u{0964}",
+  ]
   init(
-    apiKey: String,
-    model: String = ModelCatalog.defaultLiveModel,
-    smartTranscription: Bool = true,
-    languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"],
-    customVocabulary: [String] = [],
-    vadMode: String = "manual",
-    vadSilenceMs: Int = 1500,
-    endpointAligned: Bool = true
+    apiKey: String, model: String = ModelCatalog.defaultLiveModel, smartTranscription: Bool = true,
+    languageCodes: [String] = ["en-IN", "hi-IN", "mr-IN"], customVocabulary: [String] = [],
+    vadMode: String = "manual", vadSilenceMs: Int = 1500, endpointAligned: Bool = true
   ) {
-    self.apiKey = apiKey
-    self.model = model
-    self.smartTranscription = smartTranscription
-    self.languageCodes = languageCodes
-    self.customVocabulary = customVocabulary
-    self.vadMode = vadMode
-    self.vadSilenceMs = vadSilenceMs
-    self.endpointAligned = endpointAligned
+    dedicated = ModelCapabilities.isDedicatedSTT(model)
+    (self.apiKey, self.model, self.smartTranscription) = (apiKey, model, smartTranscription)
+    (self.languageCodes, self.customVocabulary) = (languageCodes, customVocabulary)
+    (self.vadMode, self.vadSilenceMs, self.endpointAligned) = (
+      vadMode, vadSilenceMs, endpointAligned
+    )
     super.init()
     let config = URLSessionConfiguration.default
     config.waitsForConnectivity = true
-    config.timeoutIntervalForRequest = 10.0
+    config.timeoutIntervalForRequest = Self.handshakeTimeoutSeconds
     self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
   }
-
+  private var ageLocked: Double? { sessionEstablishedAt > 0 ? uptime - sessionEstablishedAt : nil }
+  private var uptime: Double { ProcessInfo.processInfo.systemUptime }
+  private func after(
+    _ delay: Double, on queue: DispatchQueue? = nil, _ action: @escaping (GeminiLiveClient) -> Void
+  ) -> DispatchWorkItem {
+    let item = DispatchWorkItem { [weak self] in if let self { action(self) } }
+    (queue ?? settleQueue).asyncAfter(deadline: .now() + max(0, delay), execute: item)
+    return item
+  }
+  // MARK: Connection lifecycle
   func connect(
     onlyWhenIdle: Bool = false, expectedConnection: UInt64? = nil, reason: String = "reconnect"
   ) {
     guard !apiKey.isEmpty else { return }
-
-    // A stale or deferred attempt is decided before any task exists, so it never allocates
-    // one only to cancel it.
-    lock.lock()
-    let mayProceed = connectMayProceedLocked(
-      onlyWhenIdle: onlyWhenIdle, expectedConnection: expectedConnection)
-    lock.unlock()
-    guard mayProceed else { return }
-    guard GeminiEndpoint.isValidModelID(model) else {
-      stopForInvalidModel()
-      return
+    func allowed() -> Bool {
+      guard !isShutDown else { return false }
+      if let expectedConnection, expectedConnection != connectionID || !reconnectEnabled {
+        return false
+      }
+      if onlyWhenIdle && turnOpen && readyState {
+        rotateWhenIdle = true
+        return false
+      }
+      return true
     }
-
-    var request = URLRequest(url: GeminiEndpoint.bidiGenerateContentURL)
-    request.timeoutInterval = 10.0
-    request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-
-    taskCreationLock.lock()
     lock.lock()
-    let shutDown = isShutDown
-    lock.unlock()
-    guard !shutDown else {
-      taskCreationLock.unlock()
-      return
-    }
-    let task = urlSession.webSocketTask(with: request)
-    taskCreationLock.unlock()
-    lock.lock()
-    // The task was built off the lock, and connect() runs on main, settleQueue, and the
-    // URLSession delegate queue, so the same checks are repeated before any state changes.
-    guard
-      connectMayProceedLocked(onlyWhenIdle: onlyWhenIdle, expectedConnection: expectedConnection)
-    else {
+    guard allowed() else { return lock.unlock() }
+    var discarded: Socket?
+    let task: Socket
+    let candidate = reason == "turn_reset" ? takeStandbyLocked() : nil
+    let promoted = candidate.flatMap { $0.canReplacePrimary(at: uptime) ? $0 : nil }
+    let fresh = promoted?.ready == true
+    if let promoted {
+      task = promoted.task
+      sessionEstablishedAt = promoted.establishedAt
+      lastSocketActivityAt = promoted.lastActivityAt
+      wakingFromPark = !fresh
+      if fresh { reconnectAttempts = 0 }
+    } else {
+      discarded = candidate?.task
       lock.unlock()
-      task.cancel(with: .goingAway, reason: nil)
-      return
+      discarded?.cancel(with: .goingAway, reason: nil)
+      guard GeminiEndpoint.isValidModelID(model) else {
+        lock.withLock { (reconnectEnabled, parked) = (false, false) }
+        Log.error("WS", "The live model ID is not valid; not connecting. Check it in Settings.")
+        onSetupRejected?()
+        return
+      }
+      guard let created = makeWebSocketTask() else { return }
+      lock.lock()
+      guard allowed() else {
+        lock.unlock()
+        return created.cancel(with: .goingAway, reason: nil)
+      }
+      task = created
+      discarded = takeStandbyLocked()?.task
+      sessionEstablishedAt = 0
+      if parked { wakingFromPark = true }
     }
-    reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
-    sessionRotationWorkItem?.cancel()
-    sessionRotationWorkItem = nil
-    idleParkWorkItem?.cancel()
-    idleParkWorkItem = nil
-    let old = webSocketTask
-    // A planned replacement right after a delivered turn: let the old socket finish reporting
-    // that turn's usage while the new one connects.
-    var retiredEpoch: UInt64?
-    if reason == "turn_reset", readyState, let old, let token = completedTurnToken {
-      retiredSessions[connectionID] = RetiredSession(
-        task: old, turnToken: token, usageMeter: usageMeter)
-      retiredEpoch = connectionID
+    cancelConnectionTimersLocked()
+    let (old, previous, open) = (webSocketTask, connectionID, turnOpen)
+    let retire = reason == "turn_reset" && readyState && state.completedToken != nil
+    if retire, let old, let token = state.completedToken {
+      retiredSessions[previous] = .init(task: old, turnToken: token, usageMeter: usageMeter)
     }
-    completedTurnToken = nil
-    sessionEstablishedAt = 0
-    lastCloseIndicatedRejection = false
-    lastCloseReasonCategory = nil
-    lastCloseCode = nil
-    setupErrorReceived = false
-    // Only a caller-initiated connect clears the rejection streaks. Clearing them on the
-    // reconnect path too would make the stops unreachable.
+    state.completedToken = nil
+    (lastCloseIndicatedRejection, setupErrorReceived) = (false, false)
+    (lastCloseReasonCategory, lastCloseCode) = (nil, nil)
     if expectedConnection == nil {
-      authRejectionCount = 0
-      setupRejectionCount = 0
-      vocabularyOmitted = false
+      (authRejectionCount, setupRejectionCount, vocabularyOmitted) = (0, 0, false)
     }
-    reconnectEnabled = true
-    if parked {
-      parked = false
-      wakingFromPark = true
-    }
+    (reconnectEnabled, parked, rotateWhenIdle) = (true, false, false)
     connectionID &+= 1
-    // Only a connect during an open turn counts. A heuristic finish closes its turn, then
-    // retires the socket here before the engine reads the flag in settle().
-    if turnOpen { turnConnectionChanged = true }
     let epoch = connectionID
-    self.webSocketTask = task
-    readyState = false
-    connectedState = false
-    if turnOpen && turnSentAnyMessage {
-      turnHasAudioGap = true
-      discardPendingWritesLocked()
-    }
-    rotateWhenIdle = false
+    (webSocketTask, readyState, connectedState) = (task, fresh, fresh)
+    if open { state.changed = true }
+    if open && state.sent { markGapLocked() }
     resetSessionContextLocked()
     pendingConnectReason = reason
-    let turnOpenAtConnect = turnOpen
+    if fresh {
+      usageMeter.startSession()
+      armSessionLocked(epoch)
+    }
     lock.unlock()
-    if let retiredEpoch {
+    discarded?.cancel(with: .goingAway, reason: nil)
+    if retire, old != nil {
       settleQueue.asyncAfter(deadline: .now() + Self.retiredUsageGraceSeconds) { [weak self] in
-        self?.expireRetiredSession(epoch: retiredEpoch)
+        self?.expireRetiredSession(epoch: previous)
       }
     } else {
       old?.cancel(with: .goingAway, reason: nil)
     }
-
-    // No per-attempt "connecting" line: the single "session ready" line logged once the
-    // handshake completes (below) names this attempt's reason, so a planned rotation
-    // costs one persisted line instead of two.
-    Log.debug("WS", "Connecting to Gemini Live WebSockets (\(model), reason=\(reason))...")
-    if let transport = connectTransport {
-      transport(task, epoch)
+    if fresh {
+      pumpWrites()
+      Log.info("WS", "Live session ready (\(reason), \(model), standby=true)")
+    } else if promoted != nil {
+      Log.debug("WS", "Adopted the standby handshake already in flight (\(model)).")
     } else {
-      task.resume()
-      sendSetupMessage(task: task, epoch: epoch)
-      listenForMessages(task: task, epoch: epoch)
+      Log.debug("WS", "Connecting to Gemini Live WebSockets (\(model), reason=\(reason))...")
+      func isOwned() -> Bool { lock.withLock { ownedEpochLocked(of: task) != nil } }
+      guard isOwned() else { return task.cancel(with: .goingAway, reason: nil) }
+      openSocket(task, epoch)
+      if !isOwned() { task.cancel(with: .goingAway, reason: nil) }
     }
-    onConnectionEvent?(Self.connectionEventKind(forConnectReason: reason), turnOpenAtConnect, nil)
+    let kind =
+      ["startup", "rotation", "wake", "turn_reset"].contains(reason) ? reason : "reconnect"
+    onConnectionEvent?("connect_\(kind)", open, nil)
   }
-
-  /// The configured live model cannot name a Gemini model, so no socket is opened and turns use
-  /// the backup route. Stops like a refused setup: reported once, and tried again only after an
-  /// explicit connect() or a system wake.
-  private func stopForInvalidModel() {
-    lock.lock()
-    reconnectEnabled = false
-    parked = false
-    lock.unlock()
-    Log.error("WS", "The live model ID is not valid; not connecting. Check it in Settings.")
-    onSetupRejected?()
+  private func openSocket(_ task: Socket, _ epoch: UInt64) {
+    if let connectTransport { return connectTransport(task, epoch) }
+    task.resume()
+    sendSetupMessage(task: task, epoch: epoch)
+    listenForMessages(task: task, epoch: epoch)
   }
-
-  /// Whether a connect attempt goes ahead. Caller holds `lock`. A scheduled attempt whose
-  /// connection was already replaced, or that arrives after reconnects were stopped, is
-  /// dropped. An idle-only attempt that finds a healthy open turn is deferred until that
-  /// turn completes, which is the only state this changes. Nothing proceeds after shutdown().
-  private func connectMayProceedLocked(onlyWhenIdle: Bool, expectedConnection: UInt64?) -> Bool {
-    guard !isShutDown else { return false }
-    if let expected = expectedConnection, expected != connectionID || !reconnectEnabled {
-      return false
+  private func makeWebSocketTask() -> Socket? {
+    var request = URLRequest(url: GeminiEndpoint.bidiGenerateContentURL)
+    request.timeoutInterval = Self.handshakeTimeoutSeconds
+    request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+    taskCreationLock.lock()
+    defer { taskCreationLock.unlock() }
+    guard !lock.withLock({ isShutDown }) else { return nil }
+    return urlSession.webSocketTask(with: request)
+  }
+  // MARK: Standby SMART session
+  private func maybePreconnectStandby() {
+    guard usesSmartSessionContext, !apiKey.isEmpty, GeminiEndpoint.isValidModelID(model) else {
+      return
     }
-    if onlyWhenIdle && turnOpen && readyState {
-      rotateWhenIdle = true
-      return false
+    func eligible() -> Bool {
+      !isShutDown && !parked && reconnectEnabled && readyState && (turnOpen || isCommitting)
+        && standby == nil && authRejectionCount == 0 && setupRejectionCount == 0
+        // A retired socket still collects usage. Waiting for it keeps at most two sockets open.
+        && retiredSessions.isEmpty
     }
-    return true
+    guard lock.withLock(eligible), let task = makeWebSocketTask() else { return }
+    let id: UInt64? = lock.withLock {
+      guard eligible() else { return nil }
+      nextStandbyID &+= 1
+      let id = Self.standbyEpochBit | nextStandbyID
+      standby = StandbySession(id: id, task: task, dialedAt: uptime)
+      return id
+    }
+    // A shutdown, park or disconnect may already have released the task, while a turn reset may
+    // have made it the primary socket, which still has to be opened here.
+    func isOwned() -> Bool { lock.withLock { ownedEpochLocked(of: task) != nil } }
+    guard let id, isOwned() else { return task.cancel(with: .goingAway, reason: nil) }
+    openSocket(task, id)
+    // A release during the open can cancel before resume(), which does not end the task.
+    if !isOwned() { task.cancel(with: .goingAway, reason: nil) }
   }
-
-  /// Opens a connection if the client is parked. Called at key-down, so the handshake runs
-  /// alongside the microphone start, and again before a turn opens. A client that was
-  /// disconnected, stopped after rejections, or shut down stays as it is.
+  private func takeStandbyLocked() -> StandbySession? {
+    defer { standby = nil }
+    standby?.rotationWorkItem?.cancel()
+    standby?.idleParkWorkItem?.cancel()
+    return standby
+  }
+  private func discardStandby(id: UInt64, because reason: String) {
+    let task = lock.withLock { standby?.id == id ? takeStandbyLocked()?.task : nil }
+    closeStandby(task, because: reason)
+  }
+  private func closeStandby(_ task: Socket?, because reason: String) {
+    guard let task else { return }
+    Log.debug("WS", "Standby session closed: \(reason)")
+    task.cancel(with: .goingAway, reason: nil)
+  }
   func wakeIfParked(reason: String = "wake") {
-    lock.lock()
-    let wake = parked && reconnectEnabled
-    let epoch = connectionID
-    lock.unlock()
-    if wake { connect(expectedConnection: epoch, reason: reason) }
+    let target: UInt64? = lock.withLock { (parked && reconnectEnabled) ? connectionID : nil }
+    if let epoch = target { connect(expectedConnection: epoch, reason: reason) }
   }
-
-  /// Ends a socket's usage grace window.
   func expireRetiredSession(epoch: UInt64) {
-    lock.lock()
-    let session = retiredSessions.removeValue(forKey: epoch)
-    lock.unlock()
+    let session = lock.withLock { retiredSessions.removeValue(forKey: epoch) }
     session?.task.cancel(with: .goingAway, reason: nil)
+    maybePreconnectStandby()
   }
-
-  /// A new or closed connection has no server-side transcript yet. Caller holds `lock`.
   private func resetSessionContextLocked() {
-    sessionUsedBySmartTurn = false
-    sessionCommittedTranscript = ""
-    turnLastCumulativeServerFinal = nil
+    (sessionUsedBySmartTurn, sessionCommittedTranscript, turnLastCumulativeServerFinal) = (
+      false, "", nil
+    )
   }
-
-  /// Maps the free-form `reason` a connect attempt is tagged with to one of the fixed
-  /// connection_events kinds. Every reason this client actually passes to connect()
-  /// ("startup", "rotation", "wake", "turn_reset", and the default "reconnect") is named
-  /// explicitly; anything else still gets a kind rather than being dropped. "turn_reset"
-  /// is the planned replacement of a session after a turn used it, kept apart from
-  /// "reconnect" so those planned resets do not read as recoveries.
-  private static func connectionEventKind(forConnectReason reason: String) -> String {
-    switch reason {
-    case "startup": return "connect_startup"
-    case "rotation": return "connect_rotation"
-    case "wake": return "connect_wake"
-    case "turn_reset": return "connect_turn_reset"
-    default: return "connect_reconnect"
-    }
-  }
-
-  /// The session setup for the next handshake. Custom vocabulary is left out after the service
-  /// refused a setup that carried it.
   func setupPayload() -> [String: Any] {
-    lock.lock()
-    let customVocabulary = vocabularyOmitted ? [] : self.customVocabulary
-    lock.unlock()
-    if ModelCapabilities.isDedicatedSTT(model) {
-      // Dedicated STT Live Streaming Model. Documented setup shape (live-transcribe guide):
-      // transcription options live in top-level setup.inputAudioTranscription - NOT inside
-      // generationConfig - so mode/languages/vocabulary are actually honored by the server.
-      var transcriptionConfig: [String: Any] = [
-        "mode": smartTranscription ? "SMART" : "VERBATIM"
-      ]
-      if !languageCodes.isEmpty {
-        transcriptionConfig["languageCodes"] = languageCodes
-      }
-      if !customVocabulary.isEmpty {
-        transcriptionConfig["customVocabulary"] = customVocabulary
-      }
-
+    let customVocabulary = lock.withLock { vocabularyOmitted ? [] : self.customVocabulary }
+    if dedicated {
+      let transcriptionConfig = GeminiRestClient.transcriptionConfig(
+        smartTranscription, languageCodes, customVocabulary)
       var setup: [String: Any] = [
-        "model": "models/\(model)",
-        "generationConfig": [
-          "responseModalities": ["TEXT"]
-        ],
+        "model": "models/\(model)", "generationConfig": ["responseModalities": ["TEXT"]],
         "inputAudioTranscription": transcriptionConfig,
       ]
-
-      // Push-to-talk owns the ground truth of when speech starts and ends (the key hold),
-      // so the default is manual activity signaling: server VAD otherwise declares
-      // end-of-speech at natural pauses and stops transcribing mid-hold.
       switch vadMode {
       case "manual":
-        setup["realtimeInputConfig"] = [
-          "automaticActivityDetection": ["disabled": true]
-        ]
+        setup["realtimeInputConfig"] = ["automaticActivityDetection": ["disabled": true]]
       case "tuned":
-        // Server VAD stays on but is made maximally pause-tolerant. These generic Live
-        // API fields are not documented for the transcribe model specifically; a setup
-        // rejection is surfaced by the server-error log line - fall back to VAD_MODE=auto.
         setup["realtimeInputConfig"] = [
           "automaticActivityDetection": [
-            "disabled": false,
-            "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
-            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-            "silenceDurationMs": vadSilenceMs,
-          ],
-          "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
+            "disabled": false, "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW", "silenceDurationMs": vadSilenceMs,
+          ], "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
         ]
-      default:
-        // "auto" and "hybrid": stock server-side VAD, no realtimeInputConfig sent. Hybrid
-        // differs in how a turn ends, not in its setup.
-        break
+      default: break
       }
-
       return ["setup": setup]
-    } else {
-      // Multimodal Conversational Audio Model with manual activity detection
-      var instruction = """
-        You are an ultra-fast, high-precision voice dictation engine.
-        Transcribe the user's spoken words verbatim and polish into clean written prose.
-        Rules:
-        1. Output ONLY the exact transcribed words with proper grammar, punctuation, and capitalization.
-        2. Remove speech disfluencies (um, uh, like, you know, stuttering, repeated words).
-        3. Never converse, reply to questions, add commentary, or say things like "I understand", "Sure", or "Here is...".
-        4. Never wrap text in quotation marks or code fences unless explicitly dictating code.
-        5. If the audio is silent or unintelligible, output nothing.
-        """
-      if !languageCodes.isEmpty {
-        instruction += "\nTarget language(s): \(languageCodes.joined(separator: ", "))"
-      }
-      if !customVocabulary.isEmpty {
-        instruction +=
-          "\n\nCustom vocabulary and technical terms to recognize accurately: \(customVocabulary.joined(separator: ", "))"
-      }
-
-      return [
-        "setup": [
-          "model": "models/\(model)",
-          "generationConfig": [
-            "responseModalities": ["AUDIO"],
-            "thinkingConfig": [
-              "thinkingLevel": "MINIMAL"
-            ],
-          ],
-          "realtimeInputConfig": [
-            "automaticActivityDetection": [
-              "disabled": true
-            ]
-          ],
-          "inputAudioTranscription": [:],
-          "outputAudioTranscription": [:],
-          "systemInstruction": [
-            "parts": [
-              [
-                "text": instruction
-              ]
-            ]
-          ],
-        ]
-      ]
     }
-
+    var instruction = """
+      You are an ultra-fast, high-precision voice dictation engine.
+      Transcribe the user's spoken words verbatim and polish into clean written prose.
+      Rules:
+      1. Output ONLY the exact transcribed words with proper grammar, punctuation, and capitalization.
+      2. Remove speech disfluencies (um, uh, like, you know, stuttering, repeated words).
+      3. Never converse, reply to questions, add commentary, or say things like "I understand", "Sure", or "Here is...".
+      4. Never wrap text in quotation marks or code fences unless explicitly dictating code.
+      5. If the audio is silent or unintelligible, output nothing.
+      """
+    if !languageCodes.isEmpty {
+      instruction += "\nTarget language(s): \(languageCodes.joined(separator: ", "))"
+    }
+    if !customVocabulary.isEmpty {
+      instruction +=
+        "\n\nCustom vocabulary and technical terms to recognize accurately: \(customVocabulary.joined(separator: ", "))"
+    }
+    return [
+      "setup": [
+        "model": "models/\(model)",
+        "generationConfig": [
+          "responseModalities": ["AUDIO"], "thinkingConfig": ["thinkingLevel": "MINIMAL"],
+        ], "realtimeInputConfig": ["automaticActivityDetection": ["disabled": true]],
+        "inputAudioTranscription": [:], "outputAudioTranscription": [:],
+        "systemInstruction": ["parts": [["text": instruction]]],
+      ]
+    ]
   }
-
-  private func sendSetupMessage(task: URLSessionWebSocketTask, epoch: UInt64) {
+  private func sendSetupMessage(task: Socket, epoch: UInt64) {
     guard let jsonData = try? JSONSerialization.data(withJSONObject: setupPayload()),
       let jsonString = String(data: jsonData, encoding: .utf8)
     else {
       Log.error("WS", "Failed to serialize setup message.")
-      return
+      return discardStandby(id: epoch, because: "setup not serialized")
     }
-
     task.send(.string(jsonString)) { [weak self] error in
-      if let error = error { self?.connectionFailed(epoch: epoch, error: error) }
+      guard let error, let self else { return }
+      self.connectionFailed(epoch: epoch, error: error, task: task)
     }
   }
-
-  /// Ends the current connection after a loss and decides what follows: an idle client parks, a
-  /// refused key or setup is retried a bounded number of times and then stops, and an open turn
-  /// reconnects with backoff. Every path retires the socket and its timers, and only the first
-  /// report of an epoch's loss is acted on.
-  ///
-  /// `reason` only picks the connection_events kind this reports: the deliberate retirement of a
-  /// SMART session that mixed earlier turns into its text ("context_mismatch") is kept apart
-  /// from every other cause, so a planned retirement does not read as a lost connection.
-  func connectionFailed(epoch: UInt64, error: Error, reason: String = "error") {
+  // MARK: Failure & close handling
+  /// `task` names the failed socket when its epoch can be out of date. See `ownedEpochLocked`.
+  func connectionFailed(
+    epoch: UInt64, error: Error, reason: String = "error", task failedTask: Socket? = nil
+  ) {
     lock.lock()
-    // A parked or failed connection is already over, whichever callback reports it next.
+    let epoch = failedTask.flatMap(ownedEpochLocked(of:)) ?? epoch
+    if epoch & Self.standbyEpochBit != 0 {
+      let closed = standby?.id == epoch ? takeStandbyLocked()?.task : nil
+      lock.unlock()
+      let nsError = error as NSError
+      return closeStandby(closed, because: "error=\(nsError.domain)/\(nsError.code)")
+    }
     guard epoch == connectionID, epoch != failedConnectionID, !(parked && webSocketTask == nil)
     else {
       retiredSessions[epoch] = nil
-      lock.unlock()
-      return
+      return lock.unlock()
     }
     failedConnectionID = epoch
     let turnOpenAtFailure = turnOpen
-    let socketAgeS =
-      sessionEstablishedAt > 0 ? ProcessInfo.processInfo.systemUptime - sessionEstablishedAt : nil
+    let socketAgeS = ageLocked
     let task = webSocketTask
     let status = (task?.response as? HTTPURLResponse)?.statusCode
     let closeCode = task?.closeCode.rawValue ?? 0
-    // The receive error can beat the delegate's close callback; the task has the frame by then.
-    if lastCloseReasonCategory == nil, let reason = task?.closeReason {
-      recordCloseLocked(code: closeCode, reason: reason)
+    if lastCloseReasonCategory == nil, let closeReason = task?.closeReason {
+      recordCloseLocked(code: closeCode, reason: closeReason)
     }
     let closeCategory = lastCloseReasonCategory
-
-    // An invalid key fails the upgrade with 400/401/403, or the server closes the socket and
-    // names the key. A successful upgrade (101) proves the key and clears the streak; a
-    // transport failure with no response leaves the streak alone.
-    let authRejected = Self.isAuthRejection(status: status) || lastCloseIndicatedRejection
-    if authRejected {
-      authRejectionCount += 1
-    } else if status != nil {
-      authRejectionCount = 0
+    let authRejected = [400, 401, 403].contains(status ?? 0) || lastCloseIndicatedRejection
+    if authRejected || status != nil {
+      authRejectionCount = authRejected ? authRejectionCount + 1 : 0
     }
     let stopForKey = authRejectionCount >= Self.maxAuthRejections
     let setupRejected =
@@ -731,33 +503,22 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     let retryWithoutVocabulary = retrySetup && !customVocabulary.isEmpty && !vocabularyOmitted
     if retryWithoutVocabulary { vocabularyOmitted = true }
     if stopForKey || stopForSetup { reconnectEnabled = false }
-
-    turnConnectionChanged = true
-    readyState = false
-    connectedState = false
-    // Audio that only queued survives for the next handshake, unless there will be none, or
-    // the turn is already waiting to finish: then the backup route is faster.
-    let audioLost = turnSentAnyMessage || isCommitting || stopForKey || stopForSetup
-    if turnOpen && (audioLost || (commitRequested && !retrySetup)) {
-      turnHasAudioGap = true
-      discardPendingWritesLocked()
-    }
+    (state.changed, readyState, connectedState) = (true, false, false)
+    let audioLost = state.sent || isCommitting || stopForKey || stopForSetup
+    if turnOpen && (audioLost || (state.commitRequested && !retrySetup)) { markGapLocked() }
     let completion = hasFiredTurnCompletion ? nil : turnCompletion
     turnCompletion = nil
-    if completion != nil {
-      hasFiredTurnCompletion = true
-      isCommitting = false
-    }
+    if completion != nil { (hasFiredTurnCompletion, isCommitting) = (true, false) }
     webSocketTask = nil
+    let discardedStandby = takeStandbyLocked()?.task
     cancelConnectionTimersLocked()
     if !retrySetup { wakingFromPark = false }
-    let park =
-      !turnOpen && !isCommitting && reconnectEnabled && !authRejected && !setupRejected
+    let park = !turnOpen && !isCommitting && reconnectEnabled && !authRejected && !setupRejected
     if park { enterParkedLocked() }
     lock.unlock()
-
     task?.cancel(with: .goingAway, reason: nil)
-    let kind = Self.lossEventKind(forFailureReason: reason)
+    discardedStandby?.cancel(with: .goingAway, reason: nil)
+    let kind = reason == "context_mismatch" ? "lost_context_mismatch" : "lost_error"
     Log.info(
       "WS",
       Self.lossDescription(
@@ -787,55 +548,27 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       scheduleReconnect(epoch: epoch)
     }
   }
-
-  /// Whether the service refused this connection's setup, as opposed to the connection being
-  /// lost. Only a server verdict before setupComplete counts, and quota or timeout wording
-  /// does not: those clear on their own. Caller holds `lock`.
   private func isSetupRejectionLocked(closeCode: Int) -> Bool {
     guard sessionEstablishedAt == 0, reconnectEnabled else { return false }
     if let category = lastCloseReasonCategory, category != "none", category != "other" {
       return false
     }
-    return closeCode == URLSessionWebSocketTask.CloseCode.invalidFramePayloadData.rawValue
-      || closeCode == URLSessionWebSocketTask.CloseCode.policyViolation.rawValue
-      || setupErrorReceived
+    return closeCode == Socket.CloseCode.invalidFramePayloadData.rawValue
+      || closeCode == Socket.CloseCode.policyViolation.rawValue || setupErrorReceived
   }
-
-  /// Leaves the client asleep with no socket and no timers. Caller holds `lock` and cancels
-  /// the socket after releasing it.
   private func enterParkedLocked() {
-    parked = true
-    wakingFromPark = false
-    webSocketTask = nil
-    readyState = false
-    connectedState = false
-    sessionEstablishedAt = 0
-    rotateWhenIdle = false
-    reconnectAttempts = 0
+    (parked, wakingFromPark, rotateWhenIdle) = (true, false, false)
+    (webSocketTask, readyState, connectedState) = (nil, false, false)
+    (sessionEstablishedAt, reconnectAttempts) = (0, 0)
     cancelConnectionTimersLocked()
     resetSessionContextLocked()
   }
-
   private func cancelConnectionTimersLocked() {
     reconnectWorkItem?.cancel()
-    reconnectWorkItem = nil
     sessionRotationWorkItem?.cancel()
-    sessionRotationWorkItem = nil
     idleParkWorkItem?.cancel()
-    idleParkWorkItem = nil
+    (reconnectWorkItem, sessionRotationWorkItem, idleParkWorkItem) = (nil, nil, nil)
   }
-
-  /// Maps a connectionFailed `reason` to its connection_events kind.
-  private static func lossEventKind(forFailureReason reason: String) -> String {
-    switch reason {
-    case "context_mismatch": return "lost_context_mismatch"
-    default: return "lost_error"
-    }
-  }
-
-  /// One diagnostics line per lost connection: the close code (0 when no close frame came),
-  /// the close reason's category, and the error's domain and number. Never the reason or
-  /// error text, which can quote request details.
   static func lossDescription(
     kind: String, closeCode: Int, closeCategory: String?, error: Error, socketAgeS: Double?
   ) -> String {
@@ -844,54 +577,34 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     return "connection lost kind=\(kind) close=\(closeCode) "
       + "closeReason=\(closeCategory ?? "-") error=\(nsError.domain)/\(nsError.code) age=\(age)"
   }
-
-  /// A fixed category for a close-frame reason, so the text itself is never logged.
   static func closeReasonCategory(_ reason: String) -> String {
-    let lowered = reason.lowercased()
-    if lowered.isEmpty { return "none" }
-    if ["quota", "rate limit", "resource_exhausted", "resource exhausted"].contains(where: {
-      lowered.contains($0)
-    }) {
-      return "quota"
-    }
-    if lowered == "internal"
-      || ["unavailable", "overloaded", "internal error", "internal server"].contains(where: {
-        lowered.contains($0)
-      })
+    let text = reason.lowercased()
+    func matches(_ terms: String...) -> Bool { terms.contains { text.contains($0) } }
+    if text.isEmpty { return "none" }
+    // Service trouble first: a rate limit that names the API key does not reject the key.
+    if matches("quota", "rate limit", "resource_exhausted", "resource exhausted") { return "quota" }
+    if text == "internal"
+      || matches("unavailable", "overloaded", "internal error", "internal server")
     {
       return "transient"
     }
-    if mentionsKeyRejection(lowered) { return "key" }
-    if lowered.contains("inactiv") { return "inactivity" }
-    if ["deadline", "timeout", "timed out", "idle"].contains(where: { lowered.contains($0) }) {
-      return "timeout"
-    }
-    return "other"
+    if matches("api key", "api_key", "unauthenticated") { return "key" }
+    if text.contains("inactiv") { return "inactivity" }
+    return matches("deadline", "timeout", "timed out", "idle") ? "timeout" : "other"
   }
-
-  private static func isAuthRejection(status: Int?) -> Bool {
-    guard let status else { return false }
-    return status == 400 || status == 401 || status == 403
-  }
-
-  /// The server can also refuse the key after the upgrade succeeds, with a close frame.
-  /// Record what it indicated; connectionFailed decides what to do about it. The code and
-  /// the reason's category are logged; the reason text never is.
   func urlSession(
-    _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
+    _ session: URLSession, webSocketTask: Socket, didCloseWith closeCode: Socket.CloseCode,
+    reason: Data?
   ) {
     lock.lock()
     let current = webSocketTask === self.webSocketTask
+    let closedStandby = standby?.task === webSocketTask ? takeStandbyLocked()?.task : nil
     if current { recordCloseLocked(code: closeCode.rawValue, reason: reason) }
     let category = lastCloseReasonCategory ?? "none"
     lock.unlock()
     if current { Log.info("WS", "close frame code=\(closeCode.rawValue) reason=\(category)") }
+    closeStandby(closedStandby, because: "close frame code=\(closeCode.rawValue)")
   }
-
-  /// Close code 1008 alone is not a key verdict: services use it for quota, rate limits and
-  /// inactivity too. Only a reason that names the key or authentication counts. Caller holds
-  /// `lock`.
   private func recordCloseLocked(code: Int, reason: Data?) {
     let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
     lastCloseCode = code
@@ -899,1177 +612,684 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     lastCloseReasonCategory = category
     lastCloseIndicatedRejection = category == "key"
   }
-
-  private static func mentionsKeyRejection(_ reason: String) -> Bool {
-    let lowered = reason.lowercased()
-    return lowered.contains("api key") || lowered.contains("api_key")
-      || lowered.contains("unauthenticated")
+  // MARK: Receiving & lenient decoding
+  /// The epoch `task` serves now, or nil once the client has let go of it. A standby keeps its
+  /// socket but changes epoch when promoted, so resolve and act under one hold of `lock`.
+  private func ownedEpochLocked(of task: Socket) -> UInt64? {
+    if webSocketTask === task { return connectionID }
+    if let standby, standby.task === task { return standby.id }
+    return retiredSessions.first { $0.value.task === task }?.key
   }
-
-  private func listenForMessages(task: URLSessionWebSocketTask, epoch: UInt64) {
+  private func listenForMessages(task: Socket, epoch: UInt64) {
     task.receive { [weak self] result in
-      guard let self = self else { return }
+      guard let self else { return }
       switch result {
       case .success(let message):
-        self.handleIncomingMessage(message, epoch: epoch)
-        self.lock.lock()
-        let listening =
-          self.webSocketTask === task || self.retiredSessions[epoch] != nil
-        self.lock.unlock()
-        if listening { self.listenForMessages(task: task, epoch: epoch) }
-      case .failure(let error): self.connectionFailed(epoch: epoch, error: error)
+        self.handleIncomingMessage(message, epoch: epoch, task: task)
+        if let next = self.lock.withLock({ self.ownedEpochLocked(of: task) }) {
+          self.listenForMessages(task: task, epoch: next)
+        }
+      case .failure(let error): self.connectionFailed(epoch: epoch, error: error, task: task)
       }
     }
   }
-
-  func handleIncomingMessage(_ message: URLSessionWebSocketTask.Message, epoch: UInt64) {
-    var rawData: Data?
-    switch message {
-    case .string(let str):
-      rawData = str.data(using: .utf8)
-    case .data(let data):
-      rawData = data
-    @unknown default:
-      break
+  /// Returns the socket to close when the service has given up on this standby.
+  private func applyStandbyLocked(_ decoded: LiveServerMessage, id: UInt64) -> Socket? {
+    guard var session = standby, session.id == id else { return nil }
+    if decoded.error != nil || decoded.hasGoAway { return takeStandbyLocked()?.task }
+    session.lastActivityAt = uptime
+    if decoded.hasSetupComplete {
+      session.ready = true
+      session.establishedAt = session.lastActivityAt
+      session.rotationWorkItem?.cancel()
+      session.rotationWorkItem = after(Self.sessionRotationSeconds) {
+        $0.discardStandby(id: id, because: "session age limit")
+      }
     }
-
-    guard let data = rawData,
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
+    if session.ready {
+      session.idleParkWorkItem?.cancel()
+      session.idleParkWorkItem = after(Self.idleParkSeconds) {
+        $0.discardStandby(id: id, because: "idle limit")
+      }
+    }
+    standby = session
+    return nil
+  }
+  /// `task` names the receiving socket when its epoch can be out of date. See `ownedEpochLocked`.
+  func handleIncomingMessage(_ message: Socket.Message, epoch: UInt64, task: Socket? = nil) {
+    let data: Data
+    switch message {
+    case .string(let str): data = Data(str.utf8)
+    case .data(let bytes): data = bytes
+    @unknown default: return
+    }
+    guard let decoded = try? JSONDecoder().decode(LiveServerMessage.self, from: data) else {
       return
     }
-
-    // Actions to perform once the lock is released: logging, meter text, and callbacks
-    // must never run while `lock` is held.
-    var serverErrorMessage: String? = nil
-    var didCompleteSetup = false
-    var connectReasonForLog = ""
-    var shouldParkForGoAway = false
-    var liveTextUpdate: (label: String, elapsedMs: Double, fullText: String, textCopy: String)? =
-      nil
-    var shouldCompleteServerTurn = false
-    // Set when a post-commit token arrives while committing: elapsed time since turnCommitTime,
-    // used after unlock to (re)schedule the settle check. Finals get the short authoritative
-    // grace; interims get the (mode-aware) quiet window.
-    var quietRescheduleElapsedSinceCommit: Double? = nil
-    var quietRescheduleIsFinal = false
-    var messageTurn: UInt64 = 0
-    // Set when a reused SMART session returned text this turn cannot be separated from.
-    var sessionContextMismatch = false
-    var usageTrace:
-      (keys: String, prompt: Int?, response: Int?, afterTurnComplete: Bool, perTurn: Bool)? = nil
-    var trailingUsage: (token: UUID, usage: LiveTokenUsage)? = nil
-
+    var park = false
+    var complete = false
+    var mismatch = false
+    var update: (elapsed: Double, text: String)?
+    var delay: Double?
+    var trailingUsage: (token: UUID, usage: LiveTokenUsage)?
     lock.lock()
-
-    // A message still in flight from a failed socket must not bring its session back.
+    let epoch = task.flatMap(ownedEpochLocked(of:)) ?? epoch
+    if epoch & Self.standbyEpochBit != 0 {
+      let closed = applyStandbyLocked(decoded, id: epoch)
+      lock.unlock()
+      let detail = decoded.error.map { "error=\($0.category)" }
+      return closeStandby(closed, because: detail ?? "goAway")
+    }
     guard epoch == connectionID, epoch != failedConnectionID, !parked else {
-      trailingUsage = recordRetiredUsageLocked(json, epoch: epoch)
+      if var session = retiredSessions[epoch], let usage = decoded.usageMetadata {
+        let before = session.usageMeter.turnUsage
+        session.usageMeter.record(usage)
+        retiredSessions[epoch] = session
+        if let after = session.usageMeter.turnUsage, after != before {
+          if session.turnToken == state.token, hasFiredTurnCompletion {
+            state.completedUsage = after
+          }
+          trailingUsage = (session.turnToken, after)
+        }
+      }
       lock.unlock()
       if let trailing = trailingUsage { reportTrailingUsage(trailing) }
       return
     }
-
-    messageTurn = turnID
-    lastSocketActivityAt = ProcessInfo.processInfo.systemUptime
-
-    // Round-trip split: the first server message of any kind after this turn's
-    // commit, whatever it carries.
-    if isCommitting, commitToFirstMsgMs == nil {
-      commitToFirstMsgMs = (ProcessInfo.processInfo.systemUptime - turnCommitTime) * 1000.0
+    let messageTurn = turnID
+    let reason = pendingConnectReason
+    lastSocketActivityAt = uptime
+    if isCommitting, state.firstMessage == nil {
+      state.firstMessage = (lastSocketActivityAt - turnCommitTime) * 1000.0
     }
-
-    // 0. Server error handling
-    if let errorObj = json["error"] as? [String: Any] {
-      let message = (errorObj["message"] as? String) ?? "Unknown server error"
-      serverErrorMessage = message
-      let code = errorObj["code"] as? Int ?? 0
-      let status = errorObj["status"] as? String ?? ""
-      let transient =
-        [408, 429].contains(code) || (500...599).contains(code)
-        || ["UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"].contains(status)
-      if transient {
-        lastCloseReasonCategory = "transient"
-      } else {
-        let category = Self.closeReasonCategory(message)
-        lastCloseReasonCategory = category
-        if category == "key" { lastCloseIndicatedRejection = true }
-        if sessionEstablishedAt == 0 {
-          setupErrorReceived = true
-        }
+    if let error = decoded.error {
+      let category = error.category
+      lastCloseReasonCategory = category
+      if category == "key" { lastCloseIndicatedRejection = true }
+      if !error.isTransient, sessionEstablishedAt == 0 { setupErrorReceived = true }
+    }
+    if let usage = decoded.usageMetadata {
+      usageMeter.record(usage)
+      if hasFiredTurnCompletion, let refreshed = usageMeter.turnUsage,
+        refreshed != state.completedUsage
+      {
+        state.completedUsage = refreshed
+        trailingUsage = state.completedToken.map { ($0, refreshed) }
       }
     }
-
-    // 0b. Usage metadata can accompany any server message; keep the latest counts.
-    if let usage = json["usageMetadata"] as? [String: Any] {
-      trailingUsage = recordUsageLocked(usage)
-      // Field names and counts only, never transcript text. This line answers whether usage
-      // arrives before or after turnComplete, which decides whether the settle-time read
-      // can see it at all.
-      usageTrace = (
-        keys: usage.keys.sorted().joined(separator: ","),
-        prompt: usage["promptTokenCount"] as? Int, response: LiveUsageMeter.outputCount(in: usage),
-        afterTurnComplete: serverCompletionReceived || hasFiredTurnCompletion,
-        perTurn: usageMeter.countsArePerTurn
-      )
-    }
-
-    // 0c. Finalized text advances the server's SMART session context whether or not a turn
-    // is open to consume it. Anything from an earlier connection was dropped by the epoch
-    // guard above, so this only ever describes the current socket.
-    if usesSmartSessionContext, let content = json["serverContent"] as? [String: Any],
-      Self.transcription(in: content, key: "inputTranscription") != nil
-        || Self.transcription(in: content, key: "inputAudioTranscription") != nil
+    let afterCompletion = state.serverComplete || hasFiredTurnCompletion
+    let perTurn = usageMeter.countsArePerTurn
+    if usesSmartSessionContext, let content = decoded.serverContent,
+      content.inputTranscription?.nonWhitespace != nil
+        || content.inputAudioTranscription?.nonWhitespace != nil
     {
       sessionUsedBySmartTurn = true
     }
-
-    // 1. Handshake confirmation
-    if json["setupComplete"] != nil {
-      self.connectedState = true
-      self.readyState = true
-      self.reconnectAttempts = 0
-      didCompleteSetup = true
-      connectReasonForLog = pendingConnectReason
-      self.sessionEstablishedAt = ProcessInfo.processInfo.systemUptime
-      scheduleSessionRotationLocked(epoch: epoch)
-      scheduleIdleParkLocked(epoch: epoch, after: Self.idleParkSeconds)
-      self.wakingFromPark = false
-      // The handshake completed, so this key and this setup work.
-      self.authRejectionCount = 0
-      self.setupRejectionCount = 0
-      self.lastCloseIndicatedRejection = false
-      self.lastCloseReasonCategory = nil
-      // Fresh session: server-side cumulative token counters restart from zero.
-      self.usageMeter.startSession()
-      // Fresh session: the server holds no transcript from earlier turns.
+    if decoded.hasSetupComplete {
+      (connectedState, readyState, wakingFromPark) = (true, true, false)
+      (reconnectAttempts, authRejectionCount, setupRejectionCount) = (0, 0, 0)
+      (lastCloseIndicatedRejection, lastCloseReasonCategory) = (false, nil)
+      sessionEstablishedAt = uptime
+      armSessionLocked(epoch)
+      usageMeter.startSession()
       resetSessionContextLocked()
-    }
-    // 2. Server goAway notification (Server scheduled disconnect)
-    else if json["goAway"] != nil {
+    } else if decoded.hasGoAway {
       rotateWhenIdle = true
-      shouldParkForGoAway = !turnOpen && !isCommitting
-    }
-    // 3. Server content (transcription streaming)
-    else if turnOpen, let serverContent = json["serverContent"] as? [String: Any] {
-      var updatedText: String? = nil
-      var isUserSpeech = false
-      var isFinalTranscription = false
-
-      // A whitespace-only payload counts as absent, so the next form in priority order is
-      // read instead. Non-empty text reaches the accumulator exactly as sent: its joins
-      // depend on the server's own spacing and line breaks.
-      // PRIORITY 1: Finalized inputTranscription (e.g. gemini-transcribe-live-1) -
-      // closes the current speech segment; earlier segments must be preserved.
-      let primaryFinal = Self.transcription(in: serverContent, key: "inputTranscription")
-      // PRIORITY 2: Progressive Interim Transcription - rewrites only the live segment.
-      let interim =
-        primaryFinal == nil
-        ? Self.transcription(in: serverContent, key: "interimInputTranscription") : nil
-      // PRIORITY 3: Alternative inputAudioTranscription (finalized form)
-      let alternateFinal =
-        primaryFinal == nil && interim == nil
-        ? Self.transcription(in: serverContent, key: "inputAudioTranscription") : nil
-
-      if Self.isAuthoritativeEmptyFinal(serverContent), usesSmartSessionContext, !turnHasAudioGap {
-        // The spoken edit emptied the document. What was transcribed so far is the command
-        // itself, so it must neither stay on screen nor be pasted.
-        currentTurnText = ""
-        committedTranscript = ""
-        interimTranscript = ""
-        turnLastCumulativeServerFinal = ""
-        authoritativeEmptyFinal = true
-        isUserSpeech = true
-        if let text = interim {
-          // Speech that continued past the edit, carried by the same message.
-          applyInterimTranscription(text.raw)
-          authoritativeEmptyFinal = false
-        } else {
-          isFinalTranscription = true
-        }
-        updatedText = mergedTranscript()
-      } else if let finalText = primaryFinal ?? alternateFinal {
-        authoritativeEmptyFinal = false
-        let outcome = consumeFinalTranscriptionLocked(finalText)
-        if outcome.applied {
-          updatedText = mergedTranscript()
-          isUserSpeech = true
-          isFinalTranscription = true
-        }
-        if outcome.contextMismatch {
-          // The same route a broken audio stream takes: the turn can no longer commit or
-          // complete on this socket, and connectionFailed (below, off the lock) reports it.
-          turnHasAudioGap = true
-          discardPendingWritesLocked()
-          sessionContextMismatch = true
-        }
-      } else if let text = interim {
-        authoritativeEmptyFinal = false
-        applyInterimTranscription(text.raw)
-        updatedText = mergedTranscript()
-        isUserSpeech = true
-      }
-      // PRIORITY 4: Multimodal text delta from modelTurn (raw append, no segmentation)
-      else if let modelTurn = serverContent["modelTurn"] as? [String: Any],
-        let parts = modelTurn["parts"] as? [[String: Any]]
-      {
-        var delta = ""
-        for part in parts {
-          if let text = part["text"] as? String {
-            delta += text
-          }
-        }
-        if !delta.isEmpty {
-          authoritativeEmptyFinal = false
-          committedTranscript += delta
-          updatedText = mergedTranscript()
-        }
-      } else if let outputTranscription = serverContent["outputTranscription"] as? [String: Any],
-        let text = outputTranscription["text"] as? String, !text.isEmpty
-      {
-        authoritativeEmptyFinal = false
-        committedTranscript += text
-        updatedText = mergedTranscript()
-      }
-
-      if let newText = updatedText {
-        let now = ProcessInfo.processInfo.systemUptime
-        self.lastTokenReceivedTime = now
+      park = !turnOpen && !isCommitting
+    } else if turnOpen, let serverContent = decoded.serverContent {
+      let change = applyLocked(serverContent)
+      if change == .mismatch {
+        markGapLocked()
+        mismatch = true
+      } else if change != .ignored {
+        let text = joined(interimTranscript)
+        let (now, final) = (uptime, change == .final)
+        let elapsed = turnCommitTime > 0 ? (now - turnCommitTime) * 1000 : 0
         if usesHybridVad {
-          if !isCommitting {
-            holdFinalPosition = isFinalTranscription ? speechTracker.position : nil
+          if !isCommitting { state.holdPosition = final ? state.speech.position : nil }
+          state.holdComplete = false
+          if final { state.awaitsFinal = false }
+        }
+        if isCommitting {
+          state.postToken = now
+          state.final = elapsed
+          // Interim text behind committed text or a final starts a segment still owed its final.
+          if usesHybridVad, change == .interim,
+            !committedTranscript.isEmpty || state.postFinal != nil
+          {
+            state.awaitsFinal = true
           }
-          // Anything that arrives after the commit decides the turn under the ordinary rules.
-          holdFinalIsComplete = false
-          if isFinalTranscription { speechAwaitsFinal = false }
+          if change != .model { state.postFinal = final ? now : nil }
+          delay =
+            final
+            ? Self.settleFinalGrace
+            : max(quietWindow, Self.settleMinPostCommitWait - (now - turnCommitTime))
         }
-        if self.isCommitting {
-          self.lastPostCommitTokenTime = now
-          // Round-trip split: commit_to_final_ms is defined as the last
-          // transcription message received before settle, so this is overwritten on every
-          // post-commit update rather than latched on the first one.
-          self.commitToFinalMs = (now - self.turnCommitTime) * 1000.0
-          if isFinalTranscription {
-            self.lastPostCommitFinalTime = now
-          } else if isUserSpeech {
-            // A speculative interim after a final means more content is still
-            // streaming - the final we saw wasn't the last one.
-            if usesHybridVad && (!committedTranscript.isEmpty || lastPostCommitFinalTime != nil) {
-              speechAwaitsFinal = true
-            }
-            self.lastPostCommitFinalTime = nil
+        if !text.isEmpty {
+          if currentTurnText.isEmpty, state.firstToken == 0 { state.firstToken = elapsed }
+          if state.firstInterim == 0, state.started > 0 {
+            state.firstInterim = (now - state.started) * 1000
           }
-          quietRescheduleElapsedSinceCommit = now - self.turnCommitTime
-          quietRescheduleIsFinal = isFinalTranscription
         }
-        if currentTurnText.isEmpty && firstTokenLatencyMs == 0 && turnCommitTime > 0
-          && !newText.isEmpty
-        {
-          firstTokenLatencyMs = (now - turnCommitTime) * 1000.0
-        }
-        // Separate measurement: how long the service took to produce anything at all,
-        // counted from the turn's activityStart rather than from the key release.
-        if firstInterimLatencyMs == 0 && turnStartTime > 0 && !newText.isEmpty {
-          firstInterimLatencyMs = (now - turnStartTime) * 1000.0
-        }
-        currentTurnText = newText
-        let textCopy = currentTurnText
-        let elapsedMs = turnCommitTime > 0 ? (now - turnCommitTime) * 1000.0 : 0
-        let label = isUserSpeech ? "⚡ DICTATING" : "⚡ STREAMING"
-        liveTextUpdate = (
-          label: label, elapsedMs: elapsedMs, fullText: currentTurnText, textCopy: textCopy
-        )
+        currentTurnText = text
+        update = (elapsed, text)
       }
-
-      // Explicit turn completion / generation completion
-      let isTurnComplete =
-        (serverContent["turnComplete"] as? Bool) ?? (serverContent["turnComplete"] != nil)
-      let isGenComplete =
-        (serverContent["generationComplete"] as? Bool)
-        ?? (serverContent["generationComplete"] != nil)
-
-      // Under hybrid VAD a completion can belong to a segment that ended before the release,
-      // even when it arrives after it. Only one that follows a post-commit final answers the
-      // commit.
-      let answersCommit = !usesHybridVad || lastPostCommitFinalTime != nil
-      if isTurnComplete, !answersCommit { serverSegmentEnded = true }
-      if (isTurnComplete || isGenComplete) && isCommitting && !turnHasAudioGap
-        && !hasFiredTurnCompletion && answersCommit
+      let answersCommit = !usesHybridVad || state.postFinal != nil
+      if serverContent.turnComplete, !answersCommit { state.segmentEnded = true }
+      if (serverContent.turnComplete || serverContent.generationComplete) && isCommitting
+        && !turnHasAudioGap && !hasFiredTurnCompletion && answersCommit
       {
-        serverCompletionReceived = true
-        commitToTurnCompleteMs = (ProcessInfo.processInfo.systemUptime - turnCommitTime) * 1000.0
+        state.serverComplete = true
+        state.complete = (uptime - turnCommitTime) * 1000.0
       }
-      shouldCompleteServerTurn = serverCompletionReceived && commitWritesComplete
-
+      complete = state.serverComplete && commitWritesComplete
     }
-
     lock.unlock()
-
-    // Logging & callbacks all run off the lock, in the same relative order as before.
-    if let trace = usageTrace {
+    if let usage = decoded.usageMetadata {
       Log.debug(
         "WS",
-        "usageMetadata keys=[\(trace.keys)] prompt=\(trace.prompt.map(String.init) ?? "none") "
-          + "response=\(trace.response.map(String.init) ?? "none") "
-          + "afterTurnComplete=\(trace.afterTurnComplete) perTurnCounts=\(trace.perTurn)")
+        "usageMetadata keys=[\(usage.keys.joined(separator: ","))] "
+          + "prompt=\(usage.promptTokenCount.map(String.init) ?? "none") "
+          + "response=\(usage.outputCount.map(String.init) ?? "none") "
+          + "afterTurnComplete=\(afterCompletion) perTurnCounts=\(perTurn)")
     }
-    if let trailing = trailingUsage { reportTrailingUsage(trailing) }
-    if serverErrorMessage != nil {
-      connectionFailed(
-        epoch: epoch,
-        error: NSError(
-          domain: "Tok", code: -3,
-          userInfo: [NSLocalizedDescriptionKey: "Live API rejected the request."]))
+    if let trailingUsage { reportTrailingUsage(trailingUsage) }
+    if decoded.error != nil {
+      connectionFailed(epoch: epoch, error: Self.failure("Live API rejected the request.", -3))
     }
-    if sessionContextMismatch {
-      // The reason only, never the text. Failing the live turn hands it to the backup
-      // route (a pending commit gets this error; a turn still recording stops being
-      // committable), and connectionFailed retires the socket that carried the stale text.
-      Log.warn(
-        "WS",
-        "Reused SMART session returned text that does not extend its earlier turns; "
-          + "failing the live turn so the backup route transcribes it.")
+    if mismatch {
+      Log.warn("WS", "SMART session context mismatch; using backup transcription.")
       connectionFailed(
-        epoch: epoch,
-        error: NSError(
-          domain: "Tok", code: -4,
-          userInfo: [
-            NSLocalizedDescriptionKey: "Live session mixed in text from an earlier turn."
-          ]),
+        epoch: epoch, error: Self.failure("Live session mixed in text from an earlier turn."),
         reason: "context_mismatch")
     }
-    if didCompleteSetup {
+    if decoded.hasSetupComplete {
       pumpWrites()
-      // One line per connection, covering both the attempt and its outcome, at the same
-      // info level the old two-line (connecting + established) pair used, so a normal
-      // (non-verbose) diagnostics log still shows every connect and which model it used.
-      Log.info("WS", "Live session ready (\(connectReasonForLog), \(model))")
+      Log.info("WS", "Live session ready (\(reason), \(model))")
     }
-    if shouldParkForGoAway {
+    if park {
       Log.info("WS", "Server asked for a new session while idle; parking.")
       closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch)
     }
-    // Callbacks fire before any terminal write: stdout is unbuffered and a slow consumer
-    // must never delay the HUD update or the turn's completion. The completion is invoked
-    // directly - its only consumer immediately hops onto the app's sessionQueue, so the
-    // old DispatchQueue.global() bounce added a scheduling hop for nothing.
-    if let update = liveTextUpdate {
-      onLiveTextUpdate?(update.textCopy)
+    if let update {
+      onLiveTextUpdate?(update.text)
       Log.meter(
-        "[STREAM] \(update.fullText.count) characters received in \(String(format: "%.0f", update.elapsedMs)) ms"
+        "[STREAM] \(update.text.count) characters received in \(String(format: "%.0f", update.elapsed)) ms"
       )
     }
-    if shouldCompleteServerTurn { completeServerTurnIfReady(turn: messageTurn) }
-    // A post-commit token arrived: (re)schedule the quiet-window settle check, never
-    // earlier than minPostCommitWait after commit. Scheduling happens off-lock; the
-    // pointer swap that replaces the previous pending item is its own short lock scope.
-    if let elapsedSinceCommit = quietRescheduleElapsedSinceCommit {
-      lock.lock()
-      let expectedTurn = messageTurn
-      let shouldSchedule = turnID == messageTurn && isCommitting && !hasFiredTurnCompletion
-      lock.unlock()
-      guard shouldSchedule else { return }
-      let delay: Double
-      if quietRescheduleIsFinal {
-        delay = Self.settleFinalGrace + Self.settleTimerCushion
-      } else {
-        let quiet =
-          expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
-        delay =
-          max(quiet, Self.settleMinPostCommitWait - elapsedSinceCommit) + Self.settleTimerCushion
+    if complete { completeServerTurnIfReady(turn: messageTurn) }
+    if let delay {
+      lock.withLock {
+        if turnID == messageTurn, isCommitting, !hasFiredTurnCompletion {
+          scheduleSettleLocked(messageTurn, delay)
+        }
       }
-      let item = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
-      lock.lock()
-      guard turnID == expectedTurn, isCommitting, !hasFiredTurnCompletion else {
-        lock.unlock()
-        return
-      }
-      settleWorkItem?.cancel()
-      settleWorkItem = item
-      lock.unlock()
-      settleQueue.asyncAfter(deadline: .now() + delay, execute: item)
     }
   }
-
   private func reportTrailingUsage(_ trailing: (token: UUID, usage: LiveTokenUsage)) {
     Log.debug("WS", "usageMetadata arrived after its turn completed.")
-    onTrailingUsageUpdate?(
-      trailing.token, trailing.usage.inputTokens, trailing.usage.outputTokens)
+    onTrailingUsageUpdate?(trailing.token, trailing.usage.inputTokens, trailing.usage.outputTokens)
   }
-
-  // MARK: SMART session context
-
-  /// True when a payload carries a finalized transcription whose text is missing or empty. An
-  /// absent field says nothing, and whitespace is ignored as it always was.
-  private static func isAuthoritativeEmptyFinal(_ serverContent: [String: Any]) -> Bool {
-    guard let field = serverContent["inputTranscription"] as? [String: Any] else { return false }
-    return ((field["text"] as? String) ?? "").isEmpty
-  }
-
-  /// One transcription field of a serverContent payload: the text as sent, and the same
-  /// text trimmed. Nil when the field is absent or holds only whitespace.
-  private static func transcription(in serverContent: [String: Any], key: String)
-    -> (raw: String, trimmed: String)?
-  {
-    guard let field = serverContent[key] as? [String: Any], let raw = field["text"] as? String
-    else { return nil }
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : (raw, trimmed)
-  }
-
-  /// Routes one finalized transcription into the open turn. Caller holds `lock`. The
-  /// trimmed text decides session context; the accumulator gets the raw text, except on a
-  /// reused SMART session, where it gets what remains once earlier turns are removed.
-  /// `applied` is true when the turn's transcript took the text. `contextMismatch` is true
-  /// when a reused SMART session returned text that does not extend what it had already
-  /// committed, so this turn's words cannot be told apart from earlier ones and the caller
-  /// must fail the live turn.
-  private func consumeFinalTranscriptionLocked(_ finalText: (raw: String, trimmed: String)) -> (
-    applied: Bool, contextMismatch: Bool
-  ) {
-    guard usesSmartSessionContext else {
-      applyFinalTranscription(finalText.raw)
-      return (true, false)
+  // MARK: SMART session context & transcript merging
+  private enum Change { case ignored, interim, final, model, mismatch }
+  private func applyLocked(_ content: LiveServerContent) -> Change {
+    let primary = content.inputTranscription
+    let interim = content.interimInputTranscription?.nonWhitespace
+    if usesSmartSessionContext, !turnHasAudioGap, let primary, (primary.text ?? "").isEmpty {
+      clearTextLocked()
+      turnLastCumulativeServerFinal = ""
+      state.emptyFinal = interim == nil
+      guard let interim else { return .final }
+      interimTranscript = interim.raw
+      return .interim
     }
-    // No turn has completed on this connection, so the text is this turn's alone.
-    guard !sessionCommittedTranscript.isEmpty else {
-      turnLastCumulativeServerFinal = finalText.trimmed
-      applySmartFinalTranscriptionLocked(finalText.raw)
-      return (true, false)
-    }
-    // A turn that already failed on this socket takes no more finals, so one mismatch is
-    // reported once however many finals follow it.
-    guard !turnHasAudioGap else { return (false, false) }
-    turnLastCumulativeServerFinal = finalText.trimmed
-    guard
-      let remainder = Self.strippingSessionPrefix(
-        finalText.trimmed, committed: sessionCommittedTranscript)
-    else { return (false, true) }
-    guard !remainder.isEmpty else {
-      // A replay of earlier turns with no new speech. Nothing of it belongs to this turn,
-      // and it must not count as this turn's final when the settle rules run.
-      currentTurnText = ""
-      committedTranscript = ""
-      interimTranscript = ""
-      lastPostCommitFinalTime = nil
-      holdFinalPosition = nil
-      holdFinalIsComplete = false
-      return (false, false)
-    }
-    applySmartFinalTranscriptionLocked(remainder)
-    return (true, false)
-  }
-
-  /// A SMART final within one turn restates the turn so far, and may rewrite the
-  /// punctuation where it joins new speech ("Hello world." then "Hello world, next
-  /// sentence."). When the new final starts with everything already committed, under the
-  /// session-prefix rules, it replaces the turn's text wholesale, which drops no words.
-  /// Anything else keeps the ordinary segment rules, since a final that covers only its own
-  /// segment would lose earlier speech if it replaced the turn's text. Caller holds `lock`.
-  ///
-  /// After the service completed a turn of its own during a hybrid hold, the next final is the
-  /// whole updated document, so it replaces the text even where a spoken edit rewrote it.
-  private func applySmartFinalTranscriptionLocked(_ text: String) {
-    if serverSegmentEnded {
-      serverSegmentEnded = false
-      committedTranscript = text
-      interimTranscript = ""
-    } else if !committedTranscript.isEmpty,
-      Self.strippingSessionPrefix(text, committed: committedTranscript) != nil
+    if let final = primary?.nonWhitespace
+      ?? (interim == nil ? content.inputAudioTranscription?.nonWhitespace : nil)
     {
-      committedTranscript = text
-      interimTranscript = ""
-    } else {
+      state.emptyFinal = false
+      var text = final.raw
+      if usesSmartSessionContext {
+        if !sessionCommittedTranscript.isEmpty {
+          guard !turnHasAudioGap else { return .ignored }
+          turnLastCumulativeServerFinal = final.trimmed
+          guard
+            let suffix = Self.strippingSessionPrefix(
+              final.trimmed, committed: sessionCommittedTranscript)
+          else { return .mismatch }
+          guard !suffix.isEmpty else {
+            clearTextLocked()
+            (state.postFinal, state.holdPosition, state.holdComplete) = (nil, nil, false)
+            return .ignored
+          }
+          text = suffix
+        } else {
+          turnLastCumulativeServerFinal = final.trimmed
+        }
+        if state.segmentEnded
+          || (!committedTranscript.isEmpty
+            && Self.strippingSessionPrefix(text, committed: committedTranscript) != nil)
+        {
+          (state.segmentEnded, committedTranscript, interimTranscript) = (false, text, "")
+          return .final
+        }
+      }
       applyFinalTranscription(text)
+      return .final
     }
+    if let interim {
+      state.emptyFinal = false
+      applyInterimTranscription(interim.raw)
+      return .interim
+    }
+    // An audio-only modelTurn joins to "", not nil, and its words arrive as outputTranscription.
+    let modelText = content.modelTurn?.parts.compactMap(\.text).joined() ?? ""
+    let delta = modelText.isEmpty ? content.outputTranscription?.text ?? "" : modelText
+    guard !delta.isEmpty else { return .ignored }
+    state.emptyFinal = false
+    committedTranscript += delta
+    return .model
   }
-
-  /// Punctuation that can end, or be rewritten at, the join between two turns' text.
-  private static let sessionBoundaryPunctuation: Set<Character> = [
-    ".", "!", "?", ",", ";", ":", "\u{2026}", "\u{0964}",
-  ]
-
-  /// Removes the text earlier turns already committed on this session from a cumulative
-  /// finalized transcription. Returns what is new (empty when `incoming` only replays
-  /// `committed`), or nil when `incoming` does not start with `committed`.
-  ///
-  /// Runs of whitespace compare as equal, and the punctuation that ended `committed` may
-  /// have been rewritten or dropped once more speech followed it. The match has to end at
-  /// a word boundary: the end of the text, or optional boundary punctuation followed by
-  /// whitespace. A dot followed directly by more text is part of a word, so "Google" does
-  /// not match "Google.com".
   static func strippingSessionPrefix(_ incoming: String, committed: String) -> String? {
-    let text = Array(incoming.trimmingCharacters(in: .whitespacesAndNewlines))
-    var prior = Array(committed.trimmingCharacters(in: .whitespacesAndNewlines))
+    var text = incoming.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+    var prior = committed.trimmingCharacters(in: .whitespacesAndNewlines)[...]
     while let last = prior.last, last.isWhitespace || sessionBoundaryPunctuation.contains(last) {
       prior.removeLast()
     }
     guard !prior.isEmpty else { return nil }
-
-    var priorIndex = 0
-    var index = 0
-    while priorIndex < prior.count {
-      guard index < text.count else { return nil }
-      if prior[priorIndex].isWhitespace {
-        guard text[index].isWhitespace else { return nil }
-        while priorIndex < prior.count, prior[priorIndex].isWhitespace { priorIndex += 1 }
-        while index < text.count, text[index].isWhitespace { index += 1 }
-      } else {
-        guard prior[priorIndex] == text[index] else { return nil }
-        priorIndex += 1
-        index += 1
+    while let char = prior.popFirst() {
+      guard let next = text.popFirst() else { return nil }
+      if char.isWhitespace && next.isWhitespace {
+        prior = prior.drop(while: \.isWhitespace)
+        text = text.drop(while: \.isWhitespace)
+      } else if char != next {
+        return nil
       }
     }
-
-    // Whatever replaced the old terminator, then the boundary itself.
-    while index < text.count, sessionBoundaryPunctuation.contains(text[index]) { index += 1 }
-    guard index < text.count else { return "" }
-    guard text[index].isWhitespace else { return nil }
-
-    // Skip the separator, and any punctuation left standing alone where the old
-    // terminator was. Punctuation attached to a word (".swift") belongs to the new text.
-    while index < text.count {
-      if text[index].isWhitespace {
-        index += 1
-        continue
-      }
-      var end = index
-      while end < text.count, sessionBoundaryPunctuation.contains(text[end]) { end += 1 }
-      guard end > index, end == text.count || text[end].isWhitespace else { break }
-      index = end
+    text = text.drop(while: sessionBoundaryPunctuation.contains)
+    guard text.first?.isWhitespace != false else { return nil }
+    while !text.isEmpty {
+      text = text.drop(while: \.isWhitespace)
+      let rest = text.drop(while: sessionBoundaryPunctuation.contains)
+      guard rest.first?.isWhitespace != false else { break }
+      text = rest
     }
-    return String(text[index...])
+    return String(text)
   }
-
-  // MARK: Segment transcript accumulator (all three helpers assume `lock` is held)
-
-  private func mergedTranscript() -> String {
-    if committedTranscript.isEmpty { return interimTranscript }
-    if interimTranscript.isEmpty { return committedTranscript }
-    let needsSpace =
-      !(committedTranscript.hasSuffix(" ") || committedTranscript.hasSuffix("\n")
-      || interimTranscript.hasPrefix(" "))
-    return committedTranscript + (needsSpace ? " " : "") + interimTranscript
+  private func clearTextLocked() {
+    (currentTurnText, committedTranscript, interimTranscript) = ("", "", "")
   }
-
+  private func joined(_ text: String) -> String {
+    if committedTranscript.isEmpty { return text }
+    if text.isEmpty { return committedTranscript }
+    return committedTranscript + separator(before: text) + text
+  }
+  private func separator(before text: String) -> String {
+    committedTranscript.hasSuffix(" ") || committedTranscript.hasSuffix("\n") || text.hasPrefix(" ")
+      ? "" : " "
+  }
   private func applyInterimTranscription(_ text: String) {
-    // Some server variants stream the interim as the full turn so far. If it already
-    // contains everything committed, only the suffix is the live segment - otherwise the
-    // interim IS the live segment and replaces only the previous interim.
-    if !committedTranscript.isEmpty && text.hasPrefix(committedTranscript) {
-      interimTranscript = String(text.dropFirst(committedTranscript.count))
-    } else {
-      interimTranscript = text
-    }
+    interimTranscript =
+      !committedTranscript.isEmpty && text.hasPrefix(committedTranscript)
+      ? String(text.dropFirst(committedTranscript.count)) : text
   }
-
   private func applyFinalTranscription(_ text: String) {
-    if committedTranscript.isEmpty {
+    interimTranscript = ""
+    if committedTranscript.isEmpty || text.hasPrefix(committedTranscript) {
       committedTranscript = text
-    } else if text.hasPrefix(committedTranscript) {
-      // Cumulative final covering the whole turn - replace wholesale.
-      committedTranscript = text
-    } else if committedTranscript.hasSuffix(text) {
-      // Duplicate re-send of the segment just committed - nothing new.
-    } else {
-      // A corrected final can restate the tail of what is already committed while matching
-      // neither a prefix nor a suffix, and appending it whole repeats those words. Drop the
-      // overlap and append only what is actually new.
+    } else if !committedTranscript.hasSuffix(text) {
       let overlap = Self.transcriptOverlapLength(committed: committedTranscript, incoming: text)
       let addition = String(text.dropFirst(overlap))
-      guard !addition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        interimTranscript = ""
-        return
+      if !addition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        committedTranscript += separator(before: addition) + addition
       }
-      let needsSpace =
-        !(committedTranscript.hasSuffix(" ") || committedTranscript.hasSuffix("\n")
-        || addition.hasPrefix(" "))
-      committedTranscript += (needsSpace ? " " : "") + addition
     }
-    interimTranscript = ""
   }
-
-  /// Length, in characters, of the longest tail of `committed` that is also the head of
-  /// `incoming`. Only whole-word overlaps count: trimming mid-word would splice two
-  /// different words together, which is worse than leaving a repeat. The scan is capped so
-  /// a long transcript cannot turn every final into quadratic work.
-  static func transcriptOverlapLength(
-    committed: String, incoming: String, limit: Int = 200
-  ) -> Int {
-    let tail = Array(committed.suffix(limit))
-    let head = Array(incoming.prefix(limit))
-    // Position 0 of the tail only starts a word when the tail is the whole committed text.
-    let tailStartsAtWordBoundary = tail.count == committed.count
+  /// Longest whole-word character overlap between the tail of `committed` and head of `incoming`
+  /// within `limit`, computed directly on String slices without loop allocations.
+  static func transcriptOverlapLength(committed: String, incoming: String, limit: Int = 200) -> Int
+  {
+    guard limit > 0 else { return 0 }
+    // Use bounded slices and advance indices in place, with no allocation per candidate.
+    let tail = committed.suffix(limit)
+    let head = incoming.prefix(limit)
     var length = min(tail.count, head.count)
+    var i = tail.index(tail.endIndex, offsetBy: -length)
+    var j = head.index(head.startIndex, offsetBy: length)
     while length > 0 {
-      let start = tail.count - length
-      if Array(tail.suffix(length)) == Array(head.prefix(length)),
-        isWordStart(tail, index: start, includingZero: tailStartsAtWordBoundary),
-        isWordEnd(head, index: length)
-      {
-        return length
-      }
+      let start =
+        i == tail.startIndex ? i == committed.startIndex : tail[tail.index(before: i)].isWhitespace
+      let end =
+        j == head.endIndex || head[j].isWhitespace || head[head.index(before: j)].isWhitespace
+      if start && end && tail[i...].elementsEqual(head[..<j]) { return length }
+      tail.formIndex(after: &i)
+      head.formIndex(before: &j)
       length -= 1
     }
     return 0
   }
-
-  /// True when `index` begins a word: a position right after whitespace, or the start of the
-  /// scanned tail when that tail is the whole committed text.
-  private static func isWordStart(
-    _ characters: [Character], index: Int, includingZero: Bool
-  ) -> Bool {
-    index == 0 ? includingZero : characters[index - 1].isWhitespace
-  }
-
-  /// True when `index` ends a word: the end of the incoming head, a position followed by
-  /// whitespace, or a position right after whitespace (the overlap ended with a space).
-  private static func isWordEnd(_ characters: [Character], index: Int) -> Bool {
-    if index == characters.count { return true }
-    return characters[index].isWhitespace || characters[index - 1].isWhitespace
-  }
-
-  // Re-validates the settle rules against current authoritative state and, if any rule
-  // holds, performs the once-only settle sequence. Safe to call redundantly from a stale
-  // or overlapping timer: state (isCommitting/hasFiredTurnCompletion) is the source of
-  // truth, not which timer fired.
-  func attemptSettle(turn: UInt64) {
-    lock.lock()
-    guard turn == turnID, isCommitting, commitWritesComplete, !hasFiredTurnCompletion else {
-      lock.unlock()
-      return
-    }
-
-    if turnHasAudioGap {
-      let epoch = connectionID
-      lock.unlock()
-      connectionFailed(
-        epoch: epoch,
-        error: NSError(
-          domain: "Tok", code: -4,
-          userInfo: [NSLocalizedDescriptionKey: "Live connection missed part of the recording."]))
-      return
-    }
-    if serverCompletionReceived && hasResultLocked {
-      lock.unlock()
-      completeServerTurnIfReady(turn: turn)
-      return
-    }
-    let now = ProcessInfo.processInfo.systemUptime
-    let elapsedCommit = now - commitWritesCompletedAt
-    let text = currentTurnText
-    let hasResult = hasResultLocked
-    let postCommitTokenTime = lastPostCommitTokenTime
-    let postCommitFinalTime = lastPostCommitFinalTime
-
-    var settleWithText = false
-    var firedRule = ""
-    if let finalTime = postCommitFinalTime {
-      // An authoritative final transcription landed: settle after only a short grace
-      // (long enough for a trailing segment's final to displace this timer), with no
-      // minimum-wait floor - waiting longer adds latency, not accuracy.
-      settleWithText = hasResult && (now - finalTime) >= Self.settleFinalGrace
-      firedRule = "final_grace"
-    } else if let postTime = postCommitTokenTime {
-      // Only speculative interims so far. After an explicit end signal a final is expected,
-      // so wait longer before pasting speculation; otherwise use the tight quiet window.
-      let quietWindow =
-        expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
-      let quietSincePostToken = now - postTime
-      settleWithText =
-        !speechAwaitsFinal && elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
-        && quietSincePostToken >= quietWindow
-      firedRule = "quiet_window"
-    } else if holdFinalIsComplete {
-      settleWithText = hasResult
-      firedRule = "pre_release_final"
-    } else if hasResult && !speechAwaitsFinal
-      && elapsedCommit >= Self.settleInitialWaitWithoutTokens
-    {
-      settleWithText = true
-      firedRule = "initial_wait"
-    }
-
-    let timedOut = !settleWithText && elapsedCommit >= Self.settleMaxWait
-    guard settleWithText || timedOut else {
-      lock.unlock()
-      return
-    }
-    if timedOut, speechAwaitsFinal {
-      // The words after the last final never came back. Failing hands the whole recording to
-      // the backup route instead of pasting a transcript known to be short.
-      let epoch = connectionID
-      lock.unlock()
-      connectionFailed(
-        epoch: epoch,
-        error: NSError(
-          domain: "Tok", code: -4,
-          userInfo: [NSLocalizedDescriptionKey: "Live transcription missed the end of the turn."]))
-      return
-    }
-
-    completedUsage = usageMeter.turnUsage
-    completedTurnToken = hasResult ? turnToken : nil
-    completedFirstInterimMs = firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
-    hasFiredTurnCompletion = true
-    isCommitting = false
-    turnOpen = false
-    discardPendingWritesLocked()
-    settlePathValue = timedOut ? "timeout" : firedRule
-    settleWorkItem?.cancel()
-    settleWorkItem = nil
-    settleMaxWorkItem?.cancel()
-    settleMaxWorkItem = nil
-
-    let totalLatencyMs = (now - turnCommitTime) * 1000.0
-    if usesSmartSessionContext, hasResult, let cumulative = turnLastCumulativeServerFinal {
-      sessionCommittedTranscript = cumulative
-    }
-    currentTurnText = ""
-    committedTranscript = ""
-    interimTranscript = ""
-    let firstToken = firstTokenLatencyMs
-    firstTokenLatencyMs = 0
-    firstInterimLatencyMs = 0
-    let cb = turnCompletion
-    turnCompletion = nil
-    let settledEpoch = connectionID
-    lock.unlock()
-
-    // A heuristic finish has no server boundary. Retire its socket before another turn
-    // can accept delayed words from this one. Tagged as a planned reset, not a recovery.
-    // The epoch makes connect() drop the reset if a disconnect() or the key-rejection stop
-    // landed after the unlock, or another connect already replaced this socket.
-    connect(expectedConnection: settledEpoch, reason: "turn_reset")
-
-    // Completion before the terminal write, and directly on settleQueue - the consumer
-    // re-dispatches onto sessionQueue itself, so the extra global-queue hop bought nothing.
-    if hasResult {
-      cb?(.success((text: text, firstTokenMs: firstToken, totalMs: totalLatencyMs)))
-    } else {
-      cb?(
-        .failure(
-          NSError(
-            domain: "Tok", code: -2,
-            userInfo: [NSLocalizedDescriptionKey: "No speech recognized before timeout."])))
-    }
-    Log.endMeter()
-  }
-
-  /// Whether the open turn has something to settle with: text, or the service's word that the
-  /// dictated text is empty. Caller holds `lock`.
-  private var hasResultLocked: Bool { !currentTurnText.isEmpty || authoritativeEmptyFinal }
-
-  /// Opens a turn. `token` is the caller's identity for it, handed back with any usage that
-  /// arrives after the turn completed.
+  // MARK: Turn lifecycle & audio writes
+  private var hasResultLocked: Bool { !currentTurnText.isEmpty || state.emptyFinal }
   func startNewTurn(token: UUID = UUID()) {
-    lock.lock()
-    let abandoned = turnOpen
-    lock.unlock()
-    if abandoned { abandonTurn() }
-    // Normally the key-down already woke a parked client. Waking before the turn opens keeps
-    // this connect from counting as a connection change during the turn. It is tagged like the
-    // reset below, because both put a fresh session under a starting turn.
+    if lock.withLock({ turnOpen }) { abandonTurn() }
     wakeIfParked(reason: "turn_reset")
-    // A SMART session an earlier turn used (its audio reached the socket, or a final came
-    // back) can restate that turn's text in this turn's transcript, even when the earlier
-    // turn settled on interim text alone, so the turn starts on a new connection instead.
-    // The turn is not open yet: nothing is flagged as an audio gap, and activityStart and
-    // the audio queue until the handshake completes. Passing the epoch makes connect()
-    // repeat this check under its own lock, so a disconnect() or the key-rejection stop
-    // landing in between is never undone.
-    lock.lock()
-    let sessionEpoch = connectionID
-    let resetSession = usesSmartSessionContext && sessionUsedBySmartTurn && reconnectEnabled
-    lock.unlock()
+    let (sessionEpoch, resetSession) = lock.withLock {
+      (
+        connectionID,
+        reconnectEnabled && ((usesSmartSessionContext && sessionUsedBySmartTurn) || rotateWhenIdle)
+      )
+    }
     if resetSession { connect(expectedConnection: sessionEpoch, reason: "turn_reset") }
     lock.lock()
-    let rotatedAtStart = resetSession && connectionID != sessionEpoch
+    cancelSettleLocked()
+    state = State(
+      token: token, started: uptime, changed: resetSession && connectionID != sessionEpoch)
     turnID &+= 1
-    turnOpen = true
     discardPendingWritesLocked()
-    turnHasAudioGap = false
-    turnSentAnyMessage = false
-    turnWrites = DispatchGroup()
-    self.settleWorkItem?.cancel()
-    self.settleWorkItem = nil
-    self.settleMaxWorkItem?.cancel()
-    self.settleMaxWorkItem = nil
-    self.isCommitting = false
-    commitWritesComplete = false
-    serverCompletionReceived = false
-    self.settlePathValue = nil
-    self.currentTurnText = ""
-    self.committedTranscript = ""
-    self.interimTranscript = ""
-    self.authoritativeEmptyFinal = false
-    self.commitRequested = false
-    self.turnToken = token
-    self.completedTurnToken = nil
-    self.firstTokenLatencyMs = 0
-    self.firstInterimLatencyMs = 0
-    self.completedFirstInterimMs = nil
-    self.turnStartTime = ProcessInfo.processInfo.systemUptime
-    self.hasFiredTurnCompletion = false
-    self.turnCommitTime = 0
-    self.lastTokenReceivedTime = 0
-    self.lastPostCommitTokenTime = nil
-    self.lastPostCommitFinalTime = nil
-    self.turnCompletion = nil
-    self.completedUsage = nil
-    // connect() only flags a change while a turn is open, and this one opened just after.
-    self.turnConnectionChanged = rotatedAtStart
-    self.turnLastCumulativeServerFinal = nil
-    self.speechTracker = LiveSpeechTracker()
-    self.holdFinalPosition = nil
-    self.serverSegmentEnded = false
-    self.holdFinalIsComplete = false
-    self.speechAwaitsFinal = false
-    self.commitToLastSendMs = nil
-    self.commitToFirstMsgMs = nil
-    self.commitToFinalMs = nil
-    self.commitToTurnCompleteMs = nil
-    self.usageMeter.startTurn()
+    (turnOpen, turnHasAudioGap, hasFiredTurnCompletion) = (true, false, false)
+    (isCommitting, commitWritesComplete, turnCommitTime) = (false, false, 0)
+    (turnCompletion, turnLastCumulativeServerFinal) = (nil, nil)
+    clearTextLocked()
+    usageMeter.startTurn()
     lock.unlock()
-
-    // Dispatch manual activityStart: the key press IS the start of speech whenever
-    // server VAD is disabled (conversational models always; transcribe in manual mode)
-    if usesManualActivity {
-      sendTurnMessage(Self.activityStartFrame)
-    }
+    if usesManualActivity { sendTurnMessage(Self.activityStartFrame) }
+    maybePreconnectStandby()
   }
-
-  private static let activityStartFrame = #"{"realtimeInput":{"activityStart":{}}}"#
-  private static let activityEndFrame = #"{"realtimeInput":{"activityEnd":{}}}"#
-  private static let audioStreamEndFrame = #"{"realtimeInput":{"audioStreamEnd":true}}"#
-  private static let turnCompleteFrame = #"{"clientContent":{"turnComplete":true}}"#
-
-  // Base64's alphabet (A-Za-z0-9+/=) needs no JSON escaping, so the fixed-shape
-  // envelope is built once and the payload is spliced in directly, skipping
-  // JSONSerialization on the hot per-chunk (CHUNK_MS, ~100ms) path. The Live API
-  // documents raw 16-bit 16 kHz PCM as its only input format, so live audio stays
-  // uncompressed (decision record: adhishthite/tok#17).
-  private static let audioChunkJSONPrefix =
-    "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\""
-  private static let audioChunkJSONSuffix = "\"}}}"
-
-  // Reservations include the in-flight write. Invalidating a turn releases them once;
-  // late transport callbacks cannot release reservations belonging to the next turn.
   private func discardPendingWritesLocked() {
     writeDeadline?.cancel()
     writeDeadline = nil
-    for write in pendingWrites { write.writes.leave() }
     pendingWrites.removeAll(keepingCapacity: true)
     pendingWriteBytes = 0
-    writeInFlight = false
   }
-
-  private func armWriteDeadlineLocked() {
-    writeDeadline?.cancel()
-    guard let first = pendingWrites.first else {
+  /// Keeps at most one active timer at a time; when earlier writes complete, the timer checks
+  /// the new head's `admittedAt` timestamp and reschedules once only if it has not expired.
+  private func ensureWriteDeadlineLocked() {
+    guard writeDeadline == nil, let first = pendingWrites.first else { return }
+    writeDeadlineToken &+= 1
+    let token = writeDeadlineToken
+    let delay = first.admittedAt + Self.maxPendingWriteAge - uptime
+    writeDeadline = after(delay, on: sendQueue) { $0.checkWriteDeadline(token: token) }
+  }
+  func checkWriteDeadline(token: UInt64) {
+    let epoch: UInt64? = lock.withLock {
+      guard token == writeDeadlineToken, writeDeadline != nil else { return nil }
       writeDeadline = nil
-      return
-    }
-    let turn = turnID
-    let id = first.id
-    let item = DispatchWorkItem { [weak self] in
-      guard let self = self else { return }
-      self.lock.lock()
-      guard self.turnID == turn, self.pendingWrites.first?.id == id else {
-        self.lock.unlock()
-        return
+      guard let first = pendingWrites.first else { return nil }
+      guard uptime >= first.admittedAt + Self.maxPendingWriteAge else {
+        ensureWriteDeadlineLocked()
+        return nil
       }
-      self.turnHasAudioGap = true
-      self.discardPendingWritesLocked()
-      let epoch = self.connectionID
-      self.lock.unlock()
-      self.connectionFailed(epoch: epoch, error: Self.writeBacklogError())
+      markGapLocked()
+      return connectionID
     }
-    writeDeadline = item
-    let remaining = max(
-      0, first.admittedAt + Self.maxPendingWriteAge - ProcessInfo.processInfo.systemUptime)
-    sendQueue.asyncAfter(deadline: .now() + remaining, execute: item)
+    if let epoch { connectionFailed(epoch: epoch, error: Self.backlog) }
   }
-
-  private static func writeBacklogError() -> NSError {
-    NSError(
-      domain: "Tok", code: -4,
-      userInfo: [NSLocalizedDescriptionKey: "Live audio delivery exceeded its queue budget."])
+  private static func failure(_ message: String, _ code: Int = -4) -> NSError {
+    NSError(domain: "Tok", code: code, userInfo: [NSLocalizedDescriptionKey: message])
   }
-
+  private static let gapError = failure("Live connection missed part of the recording.")
+  private static let backlog = failure("Live audio delivery exceeded its queue budget.")
+  private func markGapLocked() {
+    turnHasAudioGap = true
+    discardPendingWritesLocked()
+  }
   func sendTurnMessage(_ text: String) {
-    lock.lock()
-    guard turnOpen, !turnHasAudioGap else {
-      lock.unlock()
-      return
+    let write: (Bool, UInt64)? = lock.withLock {
+      guard turnOpen, !turnHasAudioGap else { return nil }
+      return (admitWritesLocked([text]), connectionID)
     }
-    let admitted = admitWritesLocked([text])
-    let epoch = connectionID
-    lock.unlock()
-    guard admitted else {
-      connectionFailed(epoch: epoch, error: Self.writeBacklogError())
-      return
-    }
-    pumpWrites()
+    guard let (admitted, epoch) = write else { return }
+    if admitted { pumpWrites() } else { connectionFailed(epoch: epoch, error: Self.backlog) }
   }
-
-  /// Queues frames for the open turn, or marks the turn incomplete and drops its queue when
-  /// they do not fit the budget. Caller holds `lock`, and after a false return reports the
-  /// failure once it has released the lock.
   private func admitWritesLocked(_ frames: [String]) -> Bool {
-    let now = ProcessInfo.processInfo.systemUptime
+    let now = uptime
     for text in frames {
       if text.utf8.count > Self.maxPendingWriteBytes - pendingWriteBytes
         || pendingWrites.first.map({ now - $0.admittedAt >= Self.maxPendingWriteAge }) == true
       {
-        turnHasAudioGap = true
-        discardPendingWritesLocked()
+        markGapLocked()
         return false
       }
       nextWriteID &+= 1
-      turnWrites.enter()
-      pendingWrites.append(
-        PendingWrite(id: nextWriteID, text: text, admittedAt: now, writes: turnWrites))
+      pendingWrites.append(PendingWrite(id: nextWriteID, text: text, admittedAt: now))
       pendingWriteBytes += text.utf8.count
-      if pendingWrites.count == 1 { armWriteDeadlineLocked() }
     }
+    ensureWriteDeadlineLocked()
     return true
   }
-
-  private func pumpWrites() {
-    sendQueue.async { [weak self] in
-      guard let self = self else { return }
-      self.lock.lock()
-      guard self.readyState, self.turnOpen, !self.turnHasAudioGap,
-        !self.writeInFlight, let write = self.pendingWrites.first,
-        let task = self.webSocketTask
-      else {
-        self.lock.unlock()
-        return
-      }
-      self.writeInFlight = true
-      self.turnSentAnyMessage = true
-      // This turn's audio is about to reach the session, so in SMART mode the server may
-      // keep its text whether or not a final ever arrives. The next turn starts on a new
-      // connection unless this one has already been replaced.
-      if self.usesSmartSessionContext { self.sessionUsedBySmartTurn = true }
-      let epoch = self.connectionID
-      let turn = self.turnID
-      self.lock.unlock()
-      self.writeTransport(task, write.text) { [weak self] error in
-        guard let self = self else { return }
-        self.lock.lock()
-        guard self.turnID == turn, self.connectionID == epoch,
-          self.pendingWrites.first?.id == write.id
-        else {
-          self.lock.unlock()
-          return
-        }
-        if let error = error {
-          self.turnHasAudioGap = true
-          self.discardPendingWritesLocked()
-          self.lock.unlock()
-          self.connectionFailed(epoch: epoch, error: error)
-          return
-        }
-        self.pendingWrites.removeFirst()
-        self.pendingWriteBytes -= write.text.utf8.count
-        self.writeInFlight = false
-        self.lastSocketActivityAt = ProcessInfo.processInfo.systemUptime
-        write.writes.leave()
-        self.armWriteDeadlineLocked()
-        self.lock.unlock()
-        self.pumpWrites()
-      }
+  private func pumpWrites() { sendQueue.async { [weak self] in self?.drainWrites() } }
+  /// Sends one frame and waits for its completion. URLSession does not promise the order of
+  /// overlapping sends, and activityEnd ahead of the last audio would cut off the final words.
+  private func drainWrites() {
+    lock.lock()
+    guard readyState, turnOpen, !turnHasAudioGap, let task = webSocketTask,
+      let write = pendingWrites.first, !write.inFlight
+    else { return lock.unlock() }
+    pendingWrites[0].inFlight = true
+    state.sent = true
+    if usesSmartSessionContext { sessionUsedBySmartTurn = true }
+    let (epoch, turn) = (connectionID, turnID)
+    lock.unlock()
+    writeTransport(task, write.text) { [weak self] error in
+      self?.handleWriteCompletion(write: write, turn: turn, epoch: epoch, error: error)
     }
   }
-
-  static func audioChunkFrame(_ pcmChunk: Data) -> String {
-    audioChunkJSONPrefix + pcmChunk.base64EncodedString() + audioChunkJSONSuffix
-  }
-
-  func sendAudioChunk(_ pcmChunk: Data) {
-    if usesHybridVad {
-      let levels = LiveSpeechTracker.levels(pcm: pcmChunk)
-      lock.lock()
-      if turnOpen { speechTracker.append(levels) }
-      lock.unlock()
-    }
-    sendTurnMessage(Self.audioChunkFrame(pcmChunk))
-  }
-
-  func commitTurn(
-    completion:
-      @escaping (Result<(text: String, firstTokenMs: Double, totalMs: Double), Error>) -> Void
+  private func handleWriteCompletion(
+    write: PendingWrite, turn: UInt64, epoch: UInt64, error: Error?
   ) {
     lock.lock()
-    commitRequested = turnOpen
-    if turnOpen, !canCommitLocked {
-      // The connection was lost since the caller checked. Release the queued audio now, so the
-      // commit below fails at once instead of waiting for the write deadline.
-      turnHasAudioGap = true
-      discardPendingWritesLocked()
+    guard turnID == turn, connectionID == epoch, pendingWrites.first?.id == write.id else {
+      return lock.unlock()
     }
-    let writes = turnWrites
-    let expectedTurn = turnID
+    if let error {
+      markGapLocked()
+      lock.unlock()
+      connectionFailed(epoch: epoch, error: error)
+      return
+    }
+    pendingWrites.removeFirst()
+    pendingWriteBytes -= write.text.utf8.count
+    lastSocketActivityAt = uptime
+    let drained = pendingWrites.isEmpty
+    let doneCommitWrites = drained && isCommitting && !commitWritesComplete
+    if drained {
+      writeDeadline?.cancel()
+      writeDeadline = nil
+    }
     lock.unlock()
-    writes.notify(queue: sendQueue) { [weak self] in
-      self?.beginCommit(turn: expectedTurn, completion: completion)
-    }
+    if !drained { pumpWrites() }
+    if doneCommitWrites { finishCommitWrites(turn: turn, epoch: epoch) }
   }
-
-  func beginCommit(
-    turn expectedTurn: UInt64,
-    completion:
-      @escaping (Result<(text: String, firstTokenMs: Double, totalMs: Double), Error>) -> Void
-  ) {
+  private static func encodeAudioChunkFrame(_ pcmChunk: Data, into buffer: inout [UInt8]) -> String
+  {
+    let prefix = audioChunkJSONPrefixBytes
+    let suffix = audioChunkJSONSuffixBytes
+    let encodedCount = ((pcmChunk.count + 2) / 3) * 4
+    let totalCount = prefix.count + encodedCount + suffix.count
+    buffer.removeAll(keepingCapacity: true)
+    if buffer.capacity < totalCount { buffer.reserveCapacity(totalCount) }
+    buffer.append(contentsOf: prefix)
+    pcmChunk.withUnsafeBytes { raw in
+      let count = raw.count
+      let fullTriples = (count / 3) * 3
+      var i = 0
+      while i < fullTriples {
+        let n = (Int(raw[i]) << 16) | (Int(raw[i + 1]) << 8) | Int(raw[i + 2])
+        buffer.append(base64Alphabet[(n >> 18) & 0x3F])
+        buffer.append(base64Alphabet[(n >> 12) & 0x3F])
+        buffer.append(base64Alphabet[(n >> 6) & 0x3F])
+        buffer.append(base64Alphabet[n & 0x3F])
+        i += 3
+      }
+      if i < count {
+        let pair = i + 1 < count
+        let n = (Int(raw[i]) << 8) | (pair ? Int(raw[i + 1]) : 0)
+        buffer.append(base64Alphabet[n >> 10])
+        buffer.append(base64Alphabet[(n >> 4) & 63])
+        buffer.append(pair ? base64Alphabet[(n & 15) << 2] : 0x3D)
+        buffer.append(0x3D)
+      }
+    }
+    buffer.append(contentsOf: suffix)
+    return String(decoding: buffer, as: UTF8.self)
+  }
+  static func audioChunkFrame(_ pcmChunk: Data) -> String {
+    var buffer: [UInt8] = []
+    return encodeAudioChunkFrame(pcmChunk, into: &buffer)
+  }
+  func sendAudioChunk(_ pcmChunk: Data, frameLevels: [Double]? = nil) {
+    if usesHybridVad {
+      let levels =
+        frameLevels.map { $0.filter { $0 > -170.0 } } ?? LiveSpeechTracker.levels(pcm: pcmChunk)
+      lock.withLock { if turnOpen { state.speech.append(levels) } }
+    }
+    let frame = audioEncodeLock.withLock {
+      Self.encodeAudioChunkFrame(pcmChunk, into: &audioFrameBuffer)
+    }
+    sendTurnMessage(frame)
+  }
+  func commitTurn(completion: @escaping Completion) {
+    let turn = lock.withLock {
+      state.commitRequested = turnOpen
+      return turnID
+    }
+    beginCommit(turn: turn, completion: completion)
+  }
+  func beginCommit(turn expectedTurn: UInt64, completion: @escaping Completion) {
     let frames = terminalFrames
-    // One critical section validates the turn, marks it committing, and queues its end signals
-    // on the connection it validated. Releasing the lock in between would let an abandon and a
-    // quick re-press put this turn's end signals into the next turn.
     lock.lock()
     guard expectedTurn == turnID, canCommitLocked else {
+      if expectedTurn == turnID, turnOpen, !canCommitLocked { markGapLocked() }
       lock.unlock()
-      completion(
-        .failure(
-          NSError(
-            domain: "Tok", code: -4,
-            userInfo: [NSLocalizedDescriptionKey: "Live connection missed part of the recording."]))
-      )
-      return
+      return completion(.failure(Self.gapError))
     }
     let expectedEpoch = connectionID
-    self.turnCommitTime = ProcessInfo.processInfo.systemUptime
-    self.isCommitting = true
-    commitWritesComplete = false
-    serverCompletionReceived = false
-    self.lastPostCommitTokenTime = nil
-    self.lastPostCommitFinalTime = nil
-    self.turnCompletion = completion
-    self.hasFiredTurnCompletion = false
-    if let position = holdFinalPosition {
-      speechAwaitsFinal = speechTracker.hasSpeech(after: position)
-      holdFinalIsComplete = !speechAwaitsFinal
+    turnCommitTime = uptime
+    (isCommitting, commitWritesComplete, state.serverComplete) = (true, false, false)
+    (state.postToken, state.postFinal) = (nil, nil)
+    (turnCompletion, hasFiredTurnCompletion) = (completion, false)
+    if let position = state.holdPosition {
+      state.awaitsFinal = state.speech.hasSpeech(after: position)
+      state.holdComplete = !state.awaitsFinal
     } else if usesHybridVad {
-      // Interim text still open at the release is a partial hypothesis of words no final has
-      // covered yet, so it must not settle the turn without an answer to the commit.
-      speechAwaitsFinal = !interimTranscript.isEmpty
+      state.awaitsFinal = !interimTranscript.isEmpty
     }
     let admitted = admitWritesLocked(frames)
-    let terminalWrites = turnWrites
     lock.unlock()
-    guard admitted else {
-      connectionFailed(epoch: expectedEpoch, error: Self.writeBacklogError())
-      return
-    }
+    guard admitted else { return connectionFailed(epoch: expectedEpoch, error: Self.backlog) }
+    // Every mode admits at least one terminal frame. Only its write batch triggers settlement.
     pumpWrites()
-    terminalWrites.notify(queue: sendQueue) { [weak self] in
-      self?.finishCommitWrites(turn: expectedTurn, epoch: expectedEpoch)
-    }
+    maybePreconnectStandby()
   }
-
-  /// End-of-turn signaling. Legacy (shipped) behavior sends all three of audioStreamEnd,
-  /// activityEnd and clientContent.turnComplete. The dedicated transcribe docs show only ONE
-  /// terminator per VAD mode (manual -> activityEnd; auto/tuned -> audioStreamEnd) and never
-  /// clientContent.turnComplete - WS_ENDPOINT_ALIGNED opts into that shape. Conversational
-  /// models are never aligned: clientContent.turnComplete is what triggers their generation.
-  /// The order matters: audioStreamEnd flushes the encoder first, so all buffered audio lands
-  /// inside the activity window that activityEnd closes.
-  /// Hybrid VAD always ends with audioStreamEnd alone: activity markers belong to sessions with
-  /// server detection turned off.
   private var terminalFrames: [String] {
     if usesHybridVad { return [Self.audioStreamEndFrame] }
-    let aligned = endpointAligned && ModelCapabilities.isDedicatedSTT(model)
+    let aligned = endpointAligned && dedicated
     var frames: [String] = []
     if !(aligned && usesManualActivity) { frames.append(Self.audioStreamEndFrame) }
     if usesManualActivity { frames.append(Self.activityEndFrame) }
     if !aligned { frames.append(Self.turnCompleteFrame) }
     return frames
   }
-
   private func finishCommitWrites(turn expectedTurn: UInt64, epoch expectedEpoch: UInt64) {
     lock.lock()
     guard turnID == expectedTurn, connectionID == expectedEpoch, isCommitting,
-      !hasFiredTurnCompletion, !turnHasAudioGap, readyState
-    else {
-      lock.unlock()
-      return
-    }
+      !commitWritesComplete, !hasFiredTurnCompletion, !turnHasAudioGap, readyState
+    else { return lock.unlock() }
     commitWritesComplete = true
-    commitWritesCompletedAt = ProcessInfo.processInfo.systemUptime
-    // Round-trip split: the last audio frame and end-of-turn signals are on the
-    // wire once every write this commit queued has been acknowledged by its completion
-    // handler (or, for the manual/aligned path with no separate terminal message, once the
-    // audio itself has drained) - exactly the instant this notify fires.
-    commitToLastSendMs = (commitWritesCompletedAt - turnCommitTime) * 1000.0
+    commitWritesCompletedAt = uptime
+    state.lastSend = (commitWritesCompletedAt - turnCommitTime) * 1000.0
     var initialDelay = Self.settleInitialWaitWithoutTokens
-    if let final = lastPostCommitFinalTime {
+    if let final = state.postFinal {
       initialDelay = max(0, Self.settleFinalGrace - (commitWritesCompletedAt - final))
-    } else if let token = lastPostCommitTokenTime {
-      let quiet = expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
-      initialDelay = max(Self.settleMinPostCommitWait, quiet - (commitWritesCompletedAt - token))
+    } else if let token = state.postToken {
+      initialDelay = max(
+        Self.settleMinPostCommitWait, quietWindow - (commitWritesCompletedAt - token))
     }
-    let initialItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
-    let maxItem = DispatchWorkItem { [weak self] in self?.attemptSettle(turn: expectedTurn) }
-    if ModelCapabilities.isDedicatedSTT(model) {
-      settleWorkItem?.cancel()
+    if dedicated {
+      scheduleSettleLocked(expectedTurn, initialDelay)
       settleMaxWorkItem?.cancel()
-      settleWorkItem = initialItem
-      settleMaxWorkItem = maxItem
+      settleMaxWorkItem = after(Self.settleMaxWait + Self.settleTimerCushion) {
+        $0.attemptSettle(turn: expectedTurn)
+      }
     }
     lock.unlock()
-    // Preserve finals and server completion received before the send callbacks drained.
-    completeServerTurnIfReady(turn: expectedTurn)
-    if ModelCapabilities.isDedicatedSTT(model) {
-      attemptSettle(turn: expectedTurn)
-      settleQueue.asyncAfter(
-        deadline: .now() + initialDelay + Self.settleTimerCushion, execute: initialItem)
-      settleQueue.asyncAfter(
-        deadline: .now() + Self.settleMaxWait + Self.settleTimerCushion, execute: maxItem)
-    }
+    settle(expectedTurn, serverOnly: !dedicated)
   }
-
-  private func completeServerTurnIfReady(turn expectedTurn: UInt64) {
-    lock.lock()
-    guard turnID == expectedTurn, isCommitting, commitWritesComplete, serverCompletionReceived,
-      !turnHasAudioGap, hasResultLocked, !hasFiredTurnCompletion
-    else {
-      lock.unlock()
-      return
-    }
-    turnOpen = false
-    completedUsage = usageMeter.turnUsage
-    completedTurnToken = turnToken
-    completedFirstInterimMs = firstInterimLatencyMs > 0 ? firstInterimLatencyMs : nil
-    hasFiredTurnCompletion = true
-    isCommitting = false
-    settlePathValue = "server_turn_complete"
+  private func scheduleSettleLocked(_ turn: UInt64, _ delay: Double) {
     settleWorkItem?.cancel()
-    settleWorkItem = nil
+    settleWorkItem = after(delay + Self.settleTimerCushion) { $0.attemptSettle(turn: turn) }
+  }
+  private func cancelSettleLocked() {
+    settleWorkItem?.cancel()
     settleMaxWorkItem?.cancel()
-    settleMaxWorkItem = nil
-    let elapsed = (ProcessInfo.processInfo.systemUptime - turnCommitTime) * 1000
-    let text = currentTurnText
-    if usesSmartSessionContext, let cumulative = turnLastCumulativeServerFinal {
+    (settleWorkItem, settleMaxWorkItem) = (nil, nil)
+  }
+  private var quietWindow: Double { expectsFinalAfterCommit ? 0.60 : 0.25 }
+  private func settlementRule(_ now: Double) -> String? {
+    let elapsed = now - commitWritesCompletedAt
+    if let final = state.postFinal {
+      if hasResultLocked, now - final >= Self.settleFinalGrace { return "final_grace" }
+    } else if let post = state.postToken {
+      if !state.awaitsFinal, elapsed >= Self.settleMinPostCommitWait, !currentTurnText.isEmpty,
+        now - post >= quietWindow
+      {
+        return "quiet_window"
+      }
+    } else if state.holdComplete {
+      if hasResultLocked { return "pre_release_final" }
+    } else if hasResultLocked, !state.awaitsFinal, elapsed >= Self.settleInitialWaitWithoutTokens {
+      return "initial_wait"
+    }
+    return elapsed >= Self.settleMaxWait ? "timeout" : nil
+  }
+  func attemptSettle(turn: UInt64) { settle(turn, serverOnly: false) }
+  private func completeServerTurnIfReady(turn: UInt64) { settle(turn, serverOnly: true) }
+  private func settle(_ turn: UInt64, serverOnly: Bool) {
+    lock.lock()
+    guard turn == turnID, isCommitting, commitWritesComplete, !hasFiredTurnCompletion else {
+      return lock.unlock()
+    }
+    let epoch = connectionID
+    let now = uptime
+    let hasResult = hasResultLocked
+    let server = state.serverComplete && hasResult
+    if serverOnly && (!server || turnHasAudioGap) { return lock.unlock() }
+    if turnHasAudioGap {
+      lock.unlock()
+      return connectionFailed(epoch: epoch, error: Self.gapError)
+    }
+    guard let path = server ? "server_turn_complete" : settlementRule(now) else {
+      return lock.unlock()
+    }
+    if path == "timeout", state.awaitsFinal {
+      lock.unlock()
+      return connectionFailed(
+        epoch: epoch, error: Self.failure("Live transcription missed the end of the turn."))
+    }
+    state.completedUsage = usageMeter.turnUsage
+    state.completedToken = hasResult ? state.token : nil
+    state.completedInterim = state.firstInterim > 0 ? state.firstInterim : nil
+    (hasFiredTurnCompletion, isCommitting, turnOpen) = (true, false, false)
+    if !server {
+      rotateWhenIdle = true
+      discardPendingWritesLocked()
+    }
+    state.path = path
+    cancelSettleLocked()
+    if usesSmartSessionContext, hasResult, let cumulative = turnLastCumulativeServerFinal {
       sessionCommittedTranscript = cumulative
     }
-    currentTurnText = ""
-    committedTranscript = ""
-    interimTranscript = ""
-    let first = firstTokenLatencyMs
-    firstTokenLatencyMs = 0
-    firstInterimLatencyMs = 0
+    let result: Transcript = (currentTurnText, state.firstToken, (now - turnCommitTime) * 1000)
     let callback = turnCompletion
-    turnCompletion = nil
+    let reset = !server || (usesSmartSessionContext && reconnectEnabled)
     let rotate = rotateWhenIdle
-    let resetSession = usesSmartSessionContext && reconnectEnabled
-    let epoch = connectionID
+    clearTextLocked()
+    (turnCompletion, state.firstToken, state.firstInterim) = (nil, 0, 0)
     lock.unlock()
-    callback?(.success((text: text, firstTokenMs: first, totalMs: elapsed)))
-    if resetSession {
-      // The session now holds this turn's text, and only a new connection clears it. The
-      // swap runs after the completion, off the paste path, and gives way to a turn that
-      // is already open: connect() then leaves rotateWhenIdle set for that turn's end.
+    // Deliver before reconnect. A reentrant key-down sees rotateWhenIdle and replaces the socket.
+    callback?(
+      hasResult
+        ? .success(result) : .failure(Self.failure("No speech recognized before timeout.", -2)))
+    if reset {
       settleQueue.async { [weak self] in
         self?.connect(onlyWhenIdle: true, expectedConnection: epoch, reason: "turn_reset")
       }
@@ -2078,166 +1298,107 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     }
     Log.endMeter()
   }
-
-  /// Whether the live route has transcribed anything this turn, including an edit that emptied
-  /// the text again.
-  var hasReceivedTokens: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return hasResultLocked || firstTokenLatencyMs > 0
-  }
-
-  /// Sessions are capped at ten minutes by the service. Giving one up at eight minutes means a
-  /// turn never starts with only seconds left. An idle session parks; a turn in progress
-  /// defers the swap until it completes. Caller holds `lock`.
-  private func scheduleSessionRotationLocked(epoch: UInt64) {
+  var hasReceivedTokens: Bool { lock.withLock { hasResultLocked || state.firstToken > 0 } }
+  // MARK: Timers, parking, and shutdown
+  private func armSessionLocked(_ epoch: UInt64) {
     sessionRotationWorkItem?.cancel()
-    let item = DispatchWorkItem { [weak self] in self?.rotateAgedSession(epoch: epoch) }
-    sessionRotationWorkItem = item
-    settleQueue.asyncAfter(deadline: .now() + Self.sessionRotationSeconds, execute: item)
-  }
-
-  func rotateAgedSession(epoch: UInt64) {
-    lock.lock()
-    guard epoch == connectionID else {
-      lock.unlock()
-      return
+    sessionRotationWorkItem = after(Self.sessionRotationSeconds - (uptime - sessionEstablishedAt)) {
+      $0.rotateAgedSession(epoch: epoch)
     }
-    sessionRotationWorkItem = nil
-    let idle = !turnOpen && !isCommitting
-    if !idle { rotateWhenIdle = true }
-    lock.unlock()
-    if idle { closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch) }
+    scheduleIdleParkLocked(
+      epoch: epoch, after: Self.idleParkSeconds - (uptime - lastSocketActivityAt))
   }
-
-  /// Arms the check that parks a session the service should already have closed. Caller holds
-  /// `lock`.
+  func rotateAgedSession(epoch: UInt64) {
+    let idle: Bool? = lock.withLock {
+      guard epoch == connectionID else { return nil }
+      sessionRotationWorkItem = nil
+      let isIdle = !turnOpen && !isCommitting
+      if !isIdle { rotateWhenIdle = true }
+      return isIdle
+    }
+    if idle == true {
+      closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch)
+    }
+  }
   private func scheduleIdleParkLocked(epoch: UInt64, after delay: TimeInterval) {
     idleParkWorkItem?.cancel()
-    let item = DispatchWorkItem { [weak self] in self?.parkIfIdleTooLong(epoch: epoch) }
-    idleParkWorkItem = item
-    settleQueue.asyncAfter(deadline: .now() + delay, execute: item)
+    idleParkWorkItem = after(delay) { $0.parkIfIdleTooLong(epoch: epoch) }
   }
-
   func parkIfIdleTooLong(epoch: UInt64) {
-    lock.lock()
-    guard epoch == connectionID, readyState else {
-      lock.unlock()
-      return
+    let shouldClose: Bool = lock.withLock {
+      guard epoch == connectionID, readyState else { return false }
+      let quiet = uptime - lastSocketActivityAt
+      let busy = turnOpen || isCommitting
+      if busy || quiet < Self.idleParkSeconds {
+        scheduleIdleParkLocked(
+          epoch: epoch, after: busy ? Self.idleParkSeconds : Self.idleParkSeconds - quiet)
+        return false
+      }
+      return true
     }
-    let quiet = ProcessInfo.processInfo.systemUptime - lastSocketActivityAt
-    let busy = turnOpen || isCommitting
-    if busy || quiet < Self.idleParkSeconds {
-      scheduleIdleParkLocked(
-        epoch: epoch, after: busy ? Self.idleParkSeconds : Self.idleParkSeconds - quiet)
-      lock.unlock()
-      return
-    }
-    lock.unlock()
-    closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch)
+    if shouldClose { closeConnection(parking: true, onlyWhenIdle: true, expectedConnection: epoch) }
   }
-
   private func scheduleReconnect(
     epoch: UInt64, onlyWhenIdle: Bool = false, reason: String = "reconnect"
   ) {
-    lock.lock()
-    guard epoch == connectionID, reconnectEnabled, reconnectWorkItem == nil else {
-      lock.unlock()
-      return
-    }
-    reconnectAttempts += 1
-    let delay = min(10.0, pow(2.0, Double(min(reconnectAttempts, 4))))
-    let item = DispatchWorkItem { [weak self] in
-      guard let self = self else { return }
-      self.lock.lock()
-      let current = self.connectionID == epoch && self.reconnectEnabled
-      self.reconnectWorkItem = nil
-      self.lock.unlock()
-      if current {
-        self.connect(onlyWhenIdle: onlyWhenIdle, expectedConnection: epoch, reason: reason)
+    lock.withLock {
+      guard epoch == connectionID, reconnectEnabled, reconnectWorkItem == nil else { return }
+      reconnectAttempts += 1
+      let delay = min(10.0, pow(2.0, Double(min(reconnectAttempts, 4))))
+      reconnectWorkItem = after(delay) { client in
+        client.lock.withLock { if client.connectionID == epoch { client.reconnectWorkItem = nil } }
+        client.connect(onlyWhenIdle: onlyWhenIdle, expectedConnection: epoch, reason: reason)
       }
     }
-    reconnectWorkItem = item
-    lock.unlock()
-    settleQueue.asyncAfter(deadline: .now() + delay, execute: item)
   }
-
   func abandonTurn() {
     lock.lock()
-    // Replace the socket only when this turn could have left it unusable: something of the
-    // turn reached it, a SMART turn already used the session, a goAway asked for a swap, or
-    // the socket failed and is waiting out a reconnect backoff. A turn that only queued
-    // writes behind a clean handshake (the usual case right after a session reset) leaves
-    // that handshake alone instead of cancelling it and starting over.
     let needsRotation =
       turnOpen
-      && (turnSentAnyMessage || sessionUsedBySmartTurn || rotateWhenIdle
-        || reconnectWorkItem != nil)
-    turnOpen = false
+      && (state.sent || sessionUsedBySmartTurn || rotateWhenIdle || reconnectWorkItem != nil)
+    (turnOpen, turnCompletion, isCommitting, hasFiredTurnCompletion) = (false, nil, false, true)
+    (state.commitRequested, state.completedToken) = (false, nil)
     discardPendingWritesLocked()
-    turnCompletion = nil
-    isCommitting = false
-    hasFiredTurnCompletion = true
-    commitRequested = false
-    // Another route settled this turn, or nobody wants it: its Live usage has no owner.
-    completedTurnToken = nil
-    let ownerless = retiredSessions.filter { $0.value.turnToken == turnToken }
+    let ownerless = retiredSessions.filter { $0.value.turnToken == state.token }
     for epoch in ownerless.keys { retiredSessions[epoch] = nil }
-    settleWorkItem?.cancel()
-    settleMaxWorkItem?.cancel()
+    cancelSettleLocked()
     let epoch = connectionID
+    // A rotation promotes the standby. Without one, the kept primary is enough while idle.
+    let idleStandby = needsRotation ? nil : takeStandbyLocked()?.task
     lock.unlock()
     for session in ownerless.values { session.task.cancel(with: .goingAway, reason: nil) }
-    // A planned reset, bound to this epoch: it never restarts a client that disconnect() or
-    // the key-rejection stop turned off, and leaves the rejection streak alone.
+    closeStandby(idleStandby, because: "turn abandoned")
     if needsRotation { connect(expectedConnection: epoch, reason: "turn_reset") }
   }
-
-  /// Closes the connection and stays closed until an explicit connect().
   func disconnect() { closeConnection(parking: false) }
-
-  /// Puts an idle client to sleep, for example when the screen locks. A turn in progress, and a
-  /// client that is closed or stopped, are left alone.
   func park() { closeConnection(parking: true, onlyWhenIdle: true) }
-
-  /// The Mac slept. A socket often survives that half-dead, accepting sends and never
-  /// answering, so it is dropped even with a turn open, and the next key-down connects again.
-  /// A wake also gives a client that stopped after rejections a fresh start.
   func parkAfterSystemWake() { closeConnection(parking: true, clearingStops: true) }
-
   private func closeConnection(
     parking: Bool, onlyWhenIdle: Bool = false, clearingStops: Bool = false,
     expectedConnection: UInt64? = nil
   ) {
     lock.lock()
-    // A client waiting out a reconnect backoff has no socket, but it still has to go to sleep.
-    let closed = !reconnectEnabled || (webSocketTask == nil && reconnectWorkItem == nil)
-    let busyOrClosed = turnOpen || isCommitting || closed
-    guard !(parking && isShutDown), !(onlyWhenIdle && busyOrClosed),
+    guard !(parking && isShutDown), !(onlyWhenIdle && (turnOpen || isCommitting)),
       expectedConnection == nil || expectedConnection == connectionID
-    else {
+    else { return lock.unlock() }
+    let closed = !reconnectEnabled || (webSocketTask == nil && reconnectWorkItem == nil)
+    if onlyWhenIdle && closed {
+      let idleStandby = takeStandbyLocked()?.task
       lock.unlock()
-      return
+      return closeStandby(idleStandby, because: "parked")
     }
     connectionID &+= 1
     let hadConnection = webSocketTask != nil
-    let socketAgeS =
-      sessionEstablishedAt > 0 ? ProcessInfo.processInfo.systemUptime - sessionEstablishedAt : nil
+    let socketAgeS = ageLocked
     let turnOpenAtDisconnect = turnOpen
-    if turnOpen || !parking { turnConnectionChanged = true }
+    if turnOpen || !parking { state.changed = true }
     if clearingStops {
-      reconnectEnabled = true
-      authRejectionCount = 0
-      setupRejectionCount = 0
+      (reconnectEnabled, authRejectionCount, setupRejectionCount) = (true, 0, 0)
       vocabularyOmitted = false
     }
-    settleWorkItem?.cancel()
-    settleWorkItem = nil
-    settleMaxWorkItem?.cancel()
-    settleMaxWorkItem = nil
-    let task = webSocketTask
+    cancelSettleLocked()
+    var closing = [webSocketTask, takeStandbyLocked()?.task].compactMap { $0 }
     enterParkedLocked()
-    var closing = [task].compactMap { $0 }
     if !parking {
       parked = false
       reconnectEnabled = false
@@ -2252,46 +1413,33 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     lock.unlock()
     for task in closing { task.cancel(with: .normalClosure, reason: nil) }
     if hadConnection { onConnectionEvent?("closed_by_client", turnOpenAtDisconnect, socketAgeS) }
-    completion?(
-      .failure(
-        NSError(
-          domain: "Tok", code: -4,
-          userInfo: [NSLocalizedDescriptionKey: "Live connection closed."])))
+    completion?(.failure(Self.failure("Live connection closed.")))
   }
-
-  /// Called between turns when settings replace the client. Invalidate every live callback
-  /// immediately. Only completed turns may continue reporting usage until shutdown.
+  /// Called between turns when settings replace the client. Only sockets of completed turns stay
+  /// open, for usage alone, until the owner calls shutdown(). Returns whether any did.
   func retireForUsage() -> Bool {
     lock.lock()
-    isShutDown = true
-    reconnectEnabled = false
-    cancelConnectionTimersLocked()
-    var unused = webSocketTask
-    if let task = webSocketTask, let token = completedTurnToken, readyState {
-      retiredSessions[connectionID] = RetiredSession(
-        task: task, turnToken: token, usageMeter: usageMeter)
-      unused = nil
+    (isShutDown, reconnectEnabled) = (true, false)
+    var unused = [takeStandbyLocked()?.task].compactMap { $0 }
+    if let task = webSocketTask {
+      if let token = state.completedToken, readyState {
+        retiredSessions[connectionID] = .init(task: task, turnToken: token, usageMeter: usageMeter)
+      } else {
+        unused.append(task)
+      }
     }
+    state.completedToken = nil
     connectionID &+= 1
-    webSocketTask = nil
-    readyState = false
-    connectedState = false
+    enterParkedLocked()
     parked = false
     let waiting = !retiredSessions.isEmpty
     lock.unlock()
-    unused?.cancel(with: .goingAway, reason: nil)
+    for task in unused { task.cancel(with: .goingAway, reason: nil) }
     return waiting
   }
-
-  /// Ends the client for good. Every later connect or wake is ignored.
   func shutdown() {
-    lock.lock()
-    isShutDown = true
-    lock.unlock()
+    lock.withLock { isShutDown = true }
     disconnect()
-    taskCreationLock.lock()
-    urlSession.invalidateAndCancel()
-    taskCreationLock.unlock()
+    taskCreationLock.withLock { urlSession.invalidateAndCancel() }
   }
-
 }

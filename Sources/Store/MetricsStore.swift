@@ -5,9 +5,76 @@ import Foundation
 import Observation
 import TokEngine
 
-/// Records opt-in usage metrics to a local queue. This build has no sender:
-/// events stay on this Mac until a transport ships in a later release, and
-/// the queue is capped so it cannot grow without bound.
+/// Serial ownership of the local JSONL metrics queue file and its in-memory index.
+final class MetricsQueueFile: @unchecked Sendable {
+  enum Action: Sendable {
+    case load
+    case append(Data)
+    case delete
+  }
+
+  private let files: SerialFileStore
+  private let url: URL
+  private let limit: Int
+  private var lines: [String] = []
+
+  init(directory: URL, queue: DispatchQueue, limit: Int) {
+    self.files = SerialFileStore(directory: directory, queue: queue)
+    self.url = directory.appendingPathComponent("metrics-queue.jsonl")
+    self.limit = limit
+  }
+
+  func submit(
+    _ action: Action, completion: @escaping @MainActor @Sendable ([String], String?) -> Void
+  ) {
+    files.async {
+      dispatchPrecondition(condition: .notOnQueue(.main))
+      guard (try? self.apply(action)) != nil else { return }
+      let snapshot = self.lines
+      let payload = snapshot.last.flatMap(Self.prettyJSON)
+      DispatchQueue.main.async { completion(snapshot, payload) }
+    }
+  }
+
+  func flush() async { await files.flush() }
+
+  private func apply(_ action: Action) throws {
+    switch action {
+    case .load:
+      lines = files.text(at: url).split(separator: "\n").map(String.init)
+      if lines.count > limit { try rewrite(lines.suffix(limit)) }
+    case .append(let data):
+      let line = String(decoding: data, as: UTF8.self)
+      if lines.count >= limit {
+        try rewrite(lines.suffix(limit - 1) + [line])
+      } else {
+        try files.append(data + Data("\n".utf8), to: url)
+        lines.append(line)
+      }
+    case .delete:
+      lines = []
+      if FileManager.default.fileExists(atPath: url.path) {
+        try FileManager.default.removeItem(at: url)
+      }
+    }
+  }
+
+  private func rewrite(_ retained: ArraySlice<String>) throws {
+    try files.writeAtomically(
+      Data((retained.joined(separator: "\n") + "\n").utf8), to: url, tempPrefix: "metrics")
+    lines = Array(retained)
+  }
+
+  private static func prettyJSON(_ line: String) -> String? {
+    guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)),
+      let pretty = try? JSONSerialization.data(
+        withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    else { return nil }
+    return String(decoding: pretty, as: UTF8.self)
+  }
+}
+
+/// Records opt-in usage metrics to a capped local queue. This build has no network sender.
 @MainActor
 @Observable
 final class MetricsStore {
@@ -39,13 +106,9 @@ final class MetricsStore {
     self.now = now
   }
 
-  /// Applies the setting. Turning metrics off deletes anything queued.
   func configure(enabled: Bool) {
     self.enabled = enabled
-    guard enabled else {
-      deleteQueue()
-      return
-    }
+    guard enabled else { return deleteQueue() }
     if defaults.object(forKey: Self.firstLaunchKey) == nil {
       defaults.set(now(), forKey: Self.firstLaunchKey)
     }
@@ -68,7 +131,6 @@ final class MetricsStore {
       osVersion: "\(os.majorVersion).\(os.minorVersion)", arch: Self.architecture, date: now())
   }
 
-  /// Appends one documented event using the serial file queue.
   func record(_ event: MetricEvent) {
     guard enabled, event.undocumentedKeys.isEmpty, let data = try? event.json() else { return }
     submit(.append(data))
@@ -83,20 +145,17 @@ final class MetricsStore {
 
   func deleteQueue() {
     queueGeneration += 1
-    queuedPayloads = []
-    lastPayload = nil
+    (queuedPayloads, lastPayload) = ([], nil)
     submit(.delete)
   }
 
-  /// Waits for earlier file work and its state updates.
   func flush() async { await file.flush() }
 
   private func submit(_ action: MetricsQueueFile.Action) {
     let generation = queueGeneration
     file.submit(action) { [weak self] lines, payload in
       guard let self, self.queueGeneration == generation, self.enabled else { return }
-      self.queuedPayloads = lines
-      self.lastPayload = payload
+      (self.queuedPayloads, self.lastPayload) = (lines, payload)
     }
   }
 

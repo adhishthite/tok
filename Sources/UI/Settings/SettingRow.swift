@@ -4,50 +4,70 @@
 import SwiftUI
 import TokEngine
 
+struct MicrophonePicker: View {
+  @Binding var selection: String
+  @State private var microphones = MicrophoneListStore()
+
+  var body: some View {
+    MicrophonePickerContent(selection: $selection, devices: microphones.devices)
+      .onAppear { microphones.start() }
+      .onDisappear { microphones.stop() }
+  }
+}
+
+struct MicrophonePickerContent: View {
+  @Binding var selection: String
+  let devices: [InputDeviceCatalog.Device]
+
+  var body: some View {
+    Picker("Microphone", selection: $selection) {
+      ForEach(MicrophoneChoice.options(devices: devices, selection: selection)) { choice in
+        Text(choice.label).tag(choice.id)
+      }
+    }
+  }
+}
+
 struct SettingRow: View {
   let setting: SettingDefinition
   @Environment(DictationStore.self) private var store
-  /// Typed text and numbers are held here until Return or focus loss. Writing every
-  /// keystroke to the store restarted the engine per character (audit F30).
+  /// Drafts commit on Return or focus loss so typing never restarts the engine per keystroke.
   @State private var textDraft = ""
   @State private var intDraft = 0
   @State private var doubleDraft = 0.0
   @FocusState private var editing: Bool
-  private var overridden: Bool { store.settings.isOverridden(setting.key) }
-  private var enabled: Bool {
-    guard let condition = setting.enabledWhen else { return true }
-    return condition.isSatisfied { store.settings.string($0) }
+
+  init(setting: SettingDefinition) { self.setting = setting }
+  init?(key: String) {
+    guard let setting = SettingCatalog[key] else { return nil }
+    self.setting = setting
   }
+
+  private var overridden: Bool { store.settings.isOverridden(setting.key) }
+  private var enabled: Bool { setting.enabledWhen?.isSatisfied(store.settings.string) ?? true }
   private var storedValue: String { store.settings.string(setting.key) }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 5) {
       control
         .accessibilityHint(setting.help)
         .disabled(overridden || !enabled)
-      Text(caption).font(.caption).foregroundStyle(.secondary).fixedSize(
-        horizontal: false, vertical: true)
-      if overridden {
-        Label("Set by environment", systemImage: "terminal").font(.caption).foregroundStyle(
-          .secondary)
-      }
+      Text(caption).secondary().fixedSize(horizontal: false, vertical: true)
+      if overridden { Label("Set by environment", systemImage: "terminal").secondary() }
     }.padding(.vertical, 4)
       .onAppear { seedDraft() }
-      // Reset, import, and the Vocabulary window replace the value under the draft.
       .onChange(of: storedValue) { seedDraft() }
       .onSubmit { commitDraft() }
       .onChange(of: editing) { if !editing { commitDraft() } }
       .onDisappear { if editing { commitDraft() } }
   }
+
   @ViewBuilder private var control: some View {
     switch setting.kind {
     case .toggle:
-      Toggle(
-        setting.title,
-        isOn: Binding(
-          get: { store.settings.bool(setting.key) },
-          set: { store.settings.set(setting.key, String($0)) }))
+      Toggle(setting.title, isOn: store.settings.toggle(setting.key))
     case .choice(let options):
-      Picker(setting.title, selection: stringBinding) {
+      Picker(setting.title, selection: store.settings.text(setting.key)) {
         ForEach(options, id: \.self) { option in Text(label(option)).tag(option) }
       }
     case .integer:
@@ -59,7 +79,8 @@ struct SettingRow: View {
       numericField {
         TextField(
           setting.title, value: $doubleDraft,
-          format: .number.grouping(.never).precision(.fractionLength(fractionDigits))
+          format: .number.grouping(.never).precision(
+            .fractionLength(setting.unit?.fractionDigits ?? 0...2))
         ).focused($editing)
       }
     case .text:
@@ -79,9 +100,7 @@ struct SettingRow: View {
             } label: {
               Label("Catalog models", systemImage: "list.bullet")
             }
-            .labelStyle(.iconOnly)
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
             .help(
               "Choose a model. Prices that match the previous model's catalog rates update automatically."
             )
@@ -89,11 +108,10 @@ struct SettingRow: View {
         }
       }
     case .microphone:
-      MicrophonePicker(selection: stringBinding)
+      MicrophonePicker(selection: store.settings.text(setting.key))
     }
   }
-  /// A right-aligned bordered value field with its unit beside it, so an editable
-  /// number is visibly different from a read-only value.
+
   private func numericField(@ViewBuilder field: () -> some View) -> some View {
     LabeledContent(setting.title) {
       HStack(spacing: 6) {
@@ -105,21 +123,21 @@ struct SettingRow: View {
       }
     }
   }
-  private var fractionDigits: ClosedRange<Int> { setting.unit?.fractionDigits ?? 0...2 }
-  /// The catalog help plus the allowed range, shown before a value is rejected.
+
   private var caption: String {
+    let bounds: ClosedRange<Double>
     switch setting.kind {
-    case .integer(let range):
-      "\(setting.help) Range \(range.lowerBound) to \(range.upperBound)\(unitSuffix)."
-    case .decimal(let range):
-      "\(setting.help) Range \(bound(range.lowerBound)) to \(bound(range.upperBound))\(unitSuffix)."
-    default: setting.help
+    case .integer(let range): bounds = Double(range.lowerBound)...Double(range.upperBound)
+    case .decimal(let range): bounds = range
+    default: return setting.help
     }
+    let format = FloatingPointFormatStyle<Double>.number.grouping(.never)
+      .precision(.fractionLength(0...2))
+    let unit = setting.unit.map { " \($0.label)" } ?? ""
+    return
+      "\(setting.help) Range \(bounds.lowerBound.formatted(format)) to \(bounds.upperBound.formatted(format))\(unit)."
   }
-  private var unitSuffix: String { setting.unit.map { " \($0.label)" } ?? "" }
-  private func bound(_ value: Double) -> String {
-    value.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
-  }
+
   private func seedDraft() {
     switch setting.kind {
     case .text: textDraft = storedValue
@@ -128,36 +146,27 @@ struct SettingRow: View {
     default: break
     }
   }
-  /// Clamps and writes the draft, then shows what was actually stored. Numbers are
-  /// compared as numbers, so leaving a field untouched never rewrites "3.50" as "3.5".
+
   private func commitDraft() {
-    let value: String
-    switch setting.kind {
-    case .text:
-      value = textDraft
-    case .integer(let range):
-      let clamped = min(range.upperBound, max(range.lowerBound, intDraft))
-      guard clamped != Int(storedValue) else {
-        seedDraft()
-        return
+    let value: String? =
+      switch setting.kind {
+      case .text: textDraft
+      case .integer(let range): edited(intDraft, in: range)
+      case .decimal(let range): edited(doubleDraft, in: range)
+      default: nil
       }
-      value = String(clamped)
-    case .decimal(let range):
-      let clamped = min(range.upperBound, max(range.lowerBound, doubleDraft))
-      guard clamped != Double(storedValue) else {
-        seedDraft()
-        return
-      }
-      value = String(clamped)
-    default: return
-    }
-    if value != storedValue { store.settings.set(setting.key, value) }
+    if let value, value != storedValue { store.settings.set(setting.key, value) }
     seedDraft()
   }
-  private var stringBinding: Binding<String> {
-    Binding(
-      get: { store.settings.string(setting.key) }, set: { store.settings.set(setting.key, $0) })
+
+  /// Compares numerically so leaving a field untouched never rewrites "3.50" as "3.5".
+  private func edited<Value: Comparable & LosslessStringConvertible>(
+    _ draft: Value, in range: ClosedRange<Value>
+  ) -> String? {
+    let clamped = min(range.upperBound, max(range.lowerBound, draft))
+    return clamped == Value(storedValue) ? nil : String(clamped)
   }
+
   private func label(_ value: String) -> String {
     switch value {
     case "fn": "Fn / Globe"

@@ -26,6 +26,15 @@ extension DictationEngine {
   }
 }
 extension DictationEngine {
+  /// Runs what the turn queued for the backup route, then what that queued for the turn.
+  func drainRest() {
+    for _ in 0..<2 {
+      restQueue.sync {}
+      sessionQueue.sync {}
+    }
+  }
+}
+extension DictationEngine {
   func fixtureInterruptedTurn() {
     audioCapture.fixtureInterruptedCapture()
     isProcessing = true

@@ -155,24 +155,27 @@ final class ClipboardSnapshotPolicyTests: XCTestCase {
     XCTAssertEqual(prep.queue.qos.qosClass, .userInitiated)
 
     let firstDone = expectation(description: "first awaitPrepared")
-    var firstReady = true
+    var firstReady: ClipboardReadiness?
     prep.awaitPrepared(timeout: 1.0) { ready in
-      firstReady = ready == .ready
+      firstReady = ready
       firstDone.fulfill()
     }
     wait(for: [firstDone], timeout: 2.0)
-    XCTAssertFalse(firstReady)
+    XCTAssertEqual(firstReady, .unavailable)
     XCTAssertEqual(reads, 1)
 
-    // Same clipboard version must not re-read a skipped snapshot.
+    // A cached skip must never authorize a destructive paste.
+    prep.invalidateIfStale()
+    prep.prepare()
+    XCTAssertFalse(prep.hasReadySnapshot())
     let secondDone = expectation(description: "second awaitPrepared")
-    var secondReady = true
+    var secondReady: ClipboardReadiness?
     prep.awaitPrepared(timeout: 1.0) { ready in
-      secondReady = ready == .ready
+      secondReady = ready
       secondDone.fulfill()
     }
     wait(for: [secondDone], timeout: 2.0)
-    XCTAssertFalse(secondReady)
+    XCTAssertEqual(secondReady, .unavailable)
     XCTAssertEqual(reads, 1)
     XCTAssertNil(prep.take())
 

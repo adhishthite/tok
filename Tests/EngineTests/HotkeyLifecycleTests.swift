@@ -93,6 +93,21 @@ final class HotkeyLifecycleTests: XCTestCase {
     manager.stop()
   }
 
+  func testShortcutLookupMatchesAllFunctionKeyBindings() {
+    let codes: [CGKeyCode] = [0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A]
+    for (index, code) in codes.enumerated() {
+      let key = "F\(index + 13)"
+      XCTAssertEqual(ShortcutSupport.keyCode(for: key), code)
+      guard case .fKey(let binding) = HotkeyManager.KeyBinding.from(string: key) else {
+        return XCTFail("Expected function key")
+      }
+      XCTAssertEqual(binding, code)
+    }
+    XCTAssertEqual(ShortcutSupport.keyCode(for: "right_alt"), 61)
+    XCTAssertEqual(ShortcutSupport.keyCode(for: "42"), 42)
+    XCTAssertEqual(ShortcutSupport.keyCode(for: "globe"), 63)
+  }
+
   func testAKeyBindingNeedsOneTap() {
     for binding in [HotkeyManager.KeyBinding.fKey(0x69), .custom(40)] {
       let before = taps.count

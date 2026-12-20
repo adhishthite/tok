@@ -16,7 +16,6 @@ final class HUDPrivacyTransitionTests: XCTestCase {
         hud.hideWorkItem?.cancel()
         hud.stopTick()
         hud.hostPanel.orderOut(nil)
-        hud.notchPanel.orderOut(nil)
       }
       hud.showListening()
       hud.showSuccess(text: "Private fixture words")
@@ -39,7 +38,6 @@ final class HUDPrivacyTransitionTests: XCTestCase {
       hud.hideWorkItem?.cancel()
       hud.stopTick()
       hud.hostPanel.orderOut(nil)
-      hud.notchPanel.orderOut(nil)
     }
     hud.showListening(lockAfter: 2)
     hud.updateLiveText("Synthetic fixture with enough words to expand the listening pill")
@@ -70,7 +68,6 @@ final class HUDPrivacyTransitionTests: XCTestCase {
       hud.hideWorkItem?.cancel()
       hud.stopTick()
       hud.hostPanel.orderOut(nil)
-      hud.notchPanel.orderOut(nil)
     }
     hud.showListening(lockAfter: 2)
     hud.showLocked()
@@ -107,7 +104,6 @@ final class HUDPrivacyTransitionTests: XCTestCase {
     XCTAssertFalse(hud.isTicking)
     XCTAssertEqual(hud.presence.value, 0)
     XCTAssertFalse(hud.hostPanel.isVisible)
-    XCTAssertFalse(hud.notchPanel.isVisible)
   }
 
   func testHUDTearsDownBothObserversAndCachesReduceMotion() {
@@ -132,7 +128,6 @@ final class HUDPrivacyTransitionTests: XCTestCase {
       XCTAssertEqual(reads, 2)
       hud.stopTick()
       hud.hostPanel.orderOut(nil)
-      hud.notchPanel.orderOut(nil)
     }
     XCTAssertNil(weakHUD)
     XCTAssertEqual(screen.removals, 1)
@@ -149,16 +144,17 @@ final class HUDPrivacyTransitionTests: XCTestCase {
   }
 
   func testStoppingAuraMotionRemovesAnActiveRipple() {
-    let aura = AuraView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
-    let ripple = CAShapeLayer()
-    aura.layer?.addSublayer(ripple)
-    let animation = CABasicAnimation(keyPath: "opacity")
-    animation.duration = 10
-    ripple.add(animation, forKey: "successRipple")
+    let hud = FloatingHUD(reduceMotion: { false })
+    defer {
+      hud.stopTick()
+      hud.hostPanel.orderOut(nil)
+      hud.hideWorkItem?.cancel()
+    }
+    hud.showSuccess(text: "Done")
+    let ripple = hud.renderer.ripple
     XCTAssertNotNil(ripple.animation(forKey: "successRipple"))
-    aura.stopMotion()
+    hud.renderer.stopMotion()
     XCTAssertNil(ripple.superlayer)
     XCTAssertNil(ripple.animation(forKey: "successRipple"))
   }
-
 }

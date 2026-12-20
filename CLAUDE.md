@@ -17,18 +17,20 @@ as a signed menu-bar app. Tok is not a Google product and carries no Google bran
 - `Engine/` has no SwiftUI and no window code. It reports through a delegate.
 - `Store/DictationStore` (`@MainActor @Observable`) is the only engine
   surface SwiftUI sees. Views never touch the engine, sockets, or SQLite.
-- `HUD/` is AppKit + Core Animation on an NSPanel. Do not rewrite in SwiftUI.
-  Never animate the panel frame. `HoldRingView`'s backing layer is the
-  CAShapeLayer via `makeBackingLayer`. All colors come from the Tok palette.
+- `HUD/` is AppKit + Core Animation + a Metal SDF renderer on an NSPanel. Do not
+  rewrite in SwiftUI. Never animate the panel frame. `HoldRingView`'s backing layer
+  is the CAShapeLayer via `makeBackingLayer`. All colors come from `Palette`.
 - Generative AI calls go to the Gemini API only. Do not add a third-party AI service:
   the owner's approval for Google corporate use depends on it.
-- One type per file, named after the type. Normal access control.
+- Cohesive module per file; keep closely coupled internal/nested types alongside their owner.
+  Normal access control.
 
 ## Engine invariants (do not relearn these)
 - Settle-once arbiter: `currentTurnId`/`turnSettled`/`pendingFallbackTimer`
   mutate only on `sessionQueue`; `settle()` is the sole paste-or-error path;
   WS and REST race, first result for a live turn wins. No second path to
-  `handleTranscribedText`. No actors here.
+  `deliver`/`finishDelivery`. No actors here.
+- `.turnSettled` may emit from `sessionQueue`; `DictationStore` hops to main.
 - `isProcessing` is set in `handleKeyUp` before the post-roll drain; every
   pipeline exit clears it.
 - `captureActive`, `turnLocked`, lock work items: main-thread-only.

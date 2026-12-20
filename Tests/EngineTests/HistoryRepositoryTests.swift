@@ -68,6 +68,11 @@ final class HistoryRepositoryTests: XCTestCase {
     try await repository.clear()
     let cleared = try await repository.entries()
     XCTAssertTrue(cleared.isEmpty)
+    let walPath = config.historyDbPath + "-wal"
+    if FileManager.default.fileExists(atPath: walPath) {
+      let size = try FileManager.default.attributesOfItem(atPath: walPath)[.size] as? Int ?? -1
+      XCTAssertEqual(size, 0, "clear() must checkpoint and truncate the WAL")
+    }
   }
 
   func testCountMatchesEntriesFilterIndependentOfLimit() async throws {

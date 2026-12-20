@@ -28,11 +28,16 @@ final class LiveTrailingUsageTests: XCTestCase {
     return client
   }
 
-  private func complete(_ client: GeminiLiveClient, token: UUID) {
+  /// Returns the connection the turn ran on. Its replacement starts on settleQueue as soon as the
+  /// turn completes, so reading the id afterwards would race it.
+  @discardableResult
+  private func complete(_ client: GeminiLiveClient, token: UUID) -> UInt64 {
     client.startNewTurn(token: token)
     client.fixtureDrainWrites()
+    let connection = client.fixtureConnectionID
     client.fixtureCompletion { _ in }
     client.fixtureMessage(["inputTranscription": ["text": "Words."], "turnComplete": true])
+    return connection
   }
 
   private func usage(_ input: Int, _ output: Int) -> [String: Any] {
@@ -48,8 +53,7 @@ final class LiveTrailingUsageTests: XCTestCase {
     let client = readyClient()
     let first = UUID()
     let second = UUID()
-    complete(client, token: first)
-    let retired = client.fixtureConnectionID
+    let retired = complete(client, token: first)
     client.settleQueue.sync {}
     XCTAssertEqual(client.fixtureConnectionID, retired &+ 1, "the next session is connecting")
     client.startNewTurn(token: second)
@@ -67,8 +71,7 @@ final class LiveTrailingUsageTests: XCTestCase {
 
   func testTheGraceWindowIsBounded() {
     let client = readyClient()
-    complete(client, token: UUID())
-    let retired = client.fixtureConnectionID
+    let retired = complete(client, token: UUID())
     client.settleQueue.sync {}
     client.expireRetiredSession(epoch: retired)
     client.fixtureServerMessage(usage(120, 9), epoch: retired)
@@ -85,6 +88,36 @@ final class LiveTrailingUsageTests: XCTestCase {
     XCTAssertEqual(reports, [Report(token: token, input: 40, output: 4)])
     XCTAssertEqual(
       client.lastTurnUsage, LiveTokenUsage(inputTokens: 40, outputTokens: 4, totalTokens: 44))
+    client.shutdown()
+  }
+
+  func testRetirementKeepsTheCompletedSocketForUsageAndDropsItsStandby() throws {
+    let client = readyClient()
+    let token = UUID()
+    // Hold the reconnect that follows a SMART turn, so retirement runs before it.
+    client.settleQueue.suspend()
+    let retired = complete(client, token: token)
+    let socket = try XCTUnwrap(client.webSocketTask)
+    XCTAssertNotNil(client.standby)
+    XCTAssertTrue(client.retireForUsage())
+    XCTAssertNil(client.standby)
+    client.settleQueue.resume()
+    client.settleQueue.sync {}
+    XCTAssertEqual(client.socketStateAtKeydown.state, "closed", "the held reconnect is refused")
+    // A socket promoted from standby still carries its old epoch, so the task names its owner.
+    let message = try JSONSerialization.data(withJSONObject: usage(120, 9))
+    client.handleIncomingMessage(.data(message), epoch: 1 << 63 | 1, task: socket)
+    XCTAssertEqual(reports, [Report(token: token, input: 120, output: 9)])
+    client.shutdown()
+    client.fixtureServerMessage(usage(130, 10), epoch: retired)
+    XCTAssertEqual(reports.count, 1, "shutdown ends the usage window")
+  }
+
+  func testRetirementWithoutACompletedTurnHasNothingToWaitFor() {
+    let client = readyClient()
+    XCTAssertFalse(client.retireForUsage())
+    client.connect()
+    XCTAssertNil(client.webSocketTask)
     client.shutdown()
   }
 

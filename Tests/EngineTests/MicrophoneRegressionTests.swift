@@ -105,4 +105,28 @@ final class MicrophoneRegressionTests: XCTestCase {
       "brief audio between configuration events does not reset recovery budget")
 
   }
+
+  func testStaleCheckTimerDoesNotPollAt4HzWhileHealthy() {
+    let driver = FakeMicDriver()
+    var checkScheduleCount = 0
+    driver.controller.schedule = { delay, action in
+      checkScheduleCount += 1
+      driver.scheduled.append((driver.now + delay, action))
+    }
+    _ = driver.controller.start()
+    // Deliver healthy audio every 0.2 s for 3.0 s.
+    for _ in 0..<15 {
+      driver.buffer()
+      driver.advance(0.2)
+    }
+    // At 4 Hz this would schedule ~12+ checks; deadline-based stale checks fire ~once per 0.75 s.
+    XCTAssertLessThanOrEqual(checkScheduleCount, 6)
+    XCTAssertTrue(driver.controller.healthy)
+    let rebuildsBeforeStall = driver.rebuilds
+
+    // Stop delivering buffers: staleness must be caught promptly at the 0.75 s boundary.
+    driver.advance(0.75)
+    XCTAssertFalse(driver.controller.healthy)
+    XCTAssertEqual(driver.rebuilds, rebuildsBeforeStall + 1)
+  }
 }

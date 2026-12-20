@@ -41,14 +41,14 @@ def with_header(text, suffix):
 def tracked_files():
     patterns = [f"*{suffix}" for suffix in COMMENT_PREFIX]
     output = subprocess.run(
-        ["git", "ls-files", "--", *patterns],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", *patterns],
         cwd=ROOT,
         capture_output=True,
         text=True,
         timeout=10,
         check=True,
     ).stdout
-    return [ROOT / line for line in output.splitlines()]
+    return [ROOT / line for line in dict.fromkeys(output.splitlines()) if (ROOT / line).is_file()]
 
 
 def main(arguments):

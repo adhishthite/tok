@@ -20,6 +20,39 @@ final class DiagnosticsTests: XCTestCase {
     XCTAssertEqual(store.message, "Microphone unavailable. Try again.")
   }
 
+  func testMeterLinesDoNotReachDiagnosticsWhileOtherLinesDo() {
+    let suite = "TokMeterFilterTests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    let directory = makeTempDirectory()
+    defer {
+      defaults.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: directory)
+    }
+    let settings = SettingsStore(
+      defaults: defaults, supportDirectory: directory,
+      environmentValue: { _ in nil }, readKey: { "secret-test-key" })
+    settings.load()
+    let store = DictationStore(settings: settings)
+    store.engineDidEmit(.diagnostic("[STREAM] 42 characters received in 120 ms"))
+    store.engineDidEmit(
+      .diagnostic("🎙️  RECORDING [████░░░░░░] -24.5 dB | 1.20s | 38.4 KB streamed (#12)"))
+    store.engineDidEmit(
+      .diagnostic("🎙️ RECORDING [██░░░░░░░░] -30.0 dB | 0.40s | 12.8 KB streamed (#4)"))
+    XCTAssertTrue(store.diagnostics.isEmpty)
+
+    store.engineDidEmit(.diagnostic("[SESSION] Ready for dictation"))
+    store.engineDidEmit(.diagnostic("[WARNING] [MIC] Device disconnected"))
+    store.engineDidEmit(.diagnostic("[ERROR] [APP] Auth failed for secret-test-key"))
+    store.engineDidEmit(.diagnostic("LATENCY route=WS total=450.0ms"))
+    XCTAssertEqual(store.diagnostics.count, 4)
+    XCTAssertEqual(store.diagnostics[0].category, "SESSION")
+    XCTAssertEqual(store.diagnostics[1].level, .warning)
+    XCTAssertEqual(store.diagnostics[2].level, .error)
+    XCTAssertFalse(store.diagnostics[2].line.contains("secret-test-key"))
+    XCTAssertTrue(store.diagnostics[2].line.contains("[redacted]"))
+    XCTAssertEqual(store.diagnostics[3].category, "LATENCY")
+  }
+
   func testSeverityAndSearchDoNotInferErrorsFromMessageWords() {
     let warning = DiagnosticEntry(line: "[WARNING] [MIC] Device disconnected")
     XCTAssertEqual(warning.level, .warning)

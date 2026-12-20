@@ -1,292 +1,86 @@
 // Copyright 2026 Adhish Thite
 // SPDX-License-Identifier: Apache-2.0
 
-import AVFoundation
-import AppKit
-import AudioToolbox
-import Carbon
-import CoreAudio
 import Foundation
-import IOKit
-import Network
 import SQLite3
 
 public final class HistoryStore {
-  private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
   let queue = DispatchQueue(label: "com.adhishthite.tok.history", qos: .utility)
-  var db: OpaquePointer?
-  private var dbIdentity: SQLiteFileIdentity?
-  private var sidecars: SQLiteFileSidecars?
-  private var insertTranscriptionStmt: OpaquePointer?
-  private var updateUsageStmt: OpaquePointer?
-  private var insertCorrectionStmt: OpaquePointer?
-  private var insertConnectionEventStmt: OpaquePointer?
-  // Latched only by open and schema failures, and only after a second attempt. A single bad
-  // insert must never silence history for the rest of the session.
+  private let connection: SQLiteConnection
+  var db: OpaquePointer? { connection.handle }
+  // Latched only by open and schema failures, and only after a second attempt.
   var failed = false
-  private var openFailures = 0
-  private var reportedError = false
+  private var (openFailures, reportedError) = (0, false)
   /// Called on `queue` with a short human message when a row is finally lost, and with nil
   /// after the next successful write. Set it before the first record().
   var onError: ((String?) -> Void)?
   private static let busyMessage =
     "History could not be saved. The database is busy or unavailable."
-  private let dbPath: String
-  private let sessionId = UUID().uuidString
-  private let isoFormatter = ISO8601DateFormatter()
+  let sessionId = UUID().uuidString
+  let isoFormatter = ISO8601DateFormatter()
   private var recentTurns: [(token: UUID, rowID: Int64, prices: HotSettings?)] = []
   /// Usage whose row does not exist yet, oldest first. On `queue`.
   private var pendingUsage: [(token: UUID, usage: TurnUsage)] = []
   private static let recentTurnLimit = 64
-
-  // A/B knob values, constant per process, stamped onto every row so experiment eras are
-  // separable by config rather than by timestamp archaeology; buildId adds the git commit
-  // for slicing bug reports by exactly which code produced a row.
-  let endpointAligned: Bool
-  let chunkMs: Int
-  let silenceFlushMs: Int
-  private let buildId: String?
-  // Effective capture-timing knobs for this engine instance, stamped on every row
-  // the same way endpointAligned/chunkMs/silenceFlushMs are: constant per process, so
-  // measurements can be sliced by exactly which config produced them without restarting.
-  let keepMicWarm: Bool
-  let micIdleTimeoutSec: Int
-  let preRollMs: Int
-  let postRollMs: Int
-  let postRollMaxMs: Int
+  // Process-constant config values stamped on every row so measurements can be sliced by config.
+  let (endpointAligned, chunkMs, silenceFlushMs): (Bool, Int, Int)
+  let (buildId, keepMicWarm, micIdleTimeoutSec): (String?, Bool, Int)
+  let (preRollMs, postRollMs, postRollMaxMs): (Int, Int, Int)
   let trailSilenceDb: Double
-
-  var path: String { dbPath }
-
+  var path: String { connection.path }
   static func resolvedPath(_ config: EngineConfiguration) -> String {
-    let rawPath =
-      config.historyDbPath.isEmpty
-      ? "~/Library/Application Support/Tok/history.db" : config.historyDbPath
-    return (rawPath as NSString).expandingTildeInPath
+    expand(config.historyDbPath)
   }
-
+  fileprivate static func expand(_ path: String) -> String {
+    NSString(string: path.isEmpty ? "~/Library/Application Support/Tok/history.db" : path)
+      .expandingTildeInPath
+  }
   public init(config: EngineConfiguration) {
-    self.dbPath = Self.resolvedPath(config)
-    self.endpointAligned = config.wsEndpointAligned
-    self.chunkMs = config.chunkMs
-    self.silenceFlushMs = config.silenceFlushMs
-    self.buildId = config.buildId.isEmpty ? nil : config.buildId
-    self.keepMicWarm = config.keepMicrophoneWarm
-    self.micIdleTimeoutSec = config.micIdleTimeoutSec
-    self.preRollMs = config.preRollMs
-    self.postRollMs = config.postRollMs
-    self.postRollMaxMs = config.postRollMaxMs
-    self.trailSilenceDb = config.trailSilenceDb
+    self.connection = SQLiteConnection(path: Self.resolvedPath(config))
+    (endpointAligned, chunkMs, silenceFlushMs) = (
+      config.wsEndpointAligned, config.chunkMs, config.silenceFlushMs
+    )
+    buildId = config.buildId.isEmpty ? nil : config.buildId
+    (keepMicWarm, micIdleTimeoutSec) = (config.keepMicrophoneWarm, config.micIdleTimeoutSec)
+    (preRollMs, postRollMs, postRollMaxMs) = (
+      config.preRollMs, config.postRollMs, config.postRollMaxMs
+    )
+    trailSilenceDb = config.trailSilenceDb
   }
-
   private func validateIdentity() -> Bool {
-    if db != nil {
-      if let currentIdentity = SQLiteFileIdentity(path: dbPath), currentIdentity == dbIdentity {
-        return true
-      }
-      // Discard cached statements and row IDs belonging to the superseded file.
-      closeHandle(checkpoint: false, clearPendingUsage: false)
-    }
-    do {
-      try sidecars?.removeIfUnchanged()
-      sidecars = nil
-      return true
-    } catch {
-      Log.warn("HISTORY", "Could not detach the stale history journal.")
-      return false
-    }
+    let result = connection.validateIdentity()
+    if result.invalidated { recentTurns.removeAll() }
+    if !result.ok { Log.warn("HISTORY", "Could not detach the stale history journal.") }
+    return result.ok
   }
-
-  // Called on-queue before writes. Reopens when the file at dbPath was unlinked or replaced.
   private func openIfNeeded() {
-    guard validateIdentity(), db == nil, !failed else { return }
-
-    let dir = (dbPath as NSString).deletingLastPathComponent
+    guard validateIdentity(), connection.handle == nil, !failed else { return }
     do {
-      try FileManager.default.createDirectory(
-        atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      _ = try connection.open(
+        create: true, readOnlyAllowed: false, fullMutex: false, chmodExisting: true,
+        migrate: HistorySchema.migrate)
     } catch {
-      markOpenFailure("Failed to create history directory \(dir): \(error.localizedDescription)")
-      return
+      openFailures += 1
+      failed = openFailures > 1
+      Log.warn("HISTORY", "Failed to open history DB at \(path): \(error)")
     }
-
-    let preOpenIdentity = SQLiteFileIdentity(path: dbPath)
-    var handle: OpaquePointer?
-    let openResult = sqlite3_open_v2(
-      dbPath, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
-    guard openResult == SQLITE_OK, let opened = handle else {
-      let msg =
-        handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown sqlite3_open_v2 error"
-      markOpenFailure("Failed to open history DB at \(dbPath): \(msg)")
-      if let handle = handle { sqlite3_close(handle) }
-      return
-    }
-    guard let postOpenIdentity = SQLiteFileIdentity(path: dbPath),
-      preOpenIdentity == nil || postOpenIdentity == preOpenIdentity
-    else {
-      markOpenFailure("History DB file changed while opening \(dbPath); will retry.")
-      sqlite3_close(opened)
-      return
-    }
-    chmod(dbPath, 0o600)
-
-    if sqlite3_exec(opened, "PRAGMA busy_timeout=2000;", nil, nil, nil) != SQLITE_OK {
-      markOpenFailure(
-        "Failed to set history DB busy timeout: \(String(cString: sqlite3_errmsg(opened)))")
-      sqlite3_close(opened)
-      return
-    }
-    if sqlite3_exec(opened, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;", nil, nil, nil)
-      != SQLITE_OK
-    {
-      markOpenFailure(
-        "Failed to set history DB pragmas: \(String(cString: sqlite3_errmsg(opened)))")
-      sqlite3_close(opened)
-      return
-    }
-
-    do {
-      try HistorySchema.migrate(opened)
-    } catch {
-      markOpenFailure(
-        "Could not prepare history schema: \(String(cString: sqlite3_errmsg(opened)))")
-      sqlite3_close(opened)
-      return
-    }
-    guard let verifiedIdentity = SQLiteFileIdentity(path: dbPath),
-      verifiedIdentity == postOpenIdentity
-    else {
-      markOpenFailure("History DB file changed during migration at \(dbPath); will retry.")
-      sqlite3_close(opened)
-      return
-    }
-    db = opened
-    dbIdentity = verifiedIdentity
-    sidecars = SQLiteFileSidecars(path: dbPath)
   }
-
-  private func finalizeStatements() {
-    sqlite3_finalize(insertTranscriptionStmt)
-    sqlite3_finalize(updateUsageStmt)
-    sqlite3_finalize(insertCorrectionStmt)
-    sqlite3_finalize(insertConnectionEventStmt)
-    insertTranscriptionStmt = nil
-    updateUsageStmt = nil
-    insertCorrectionStmt = nil
-    insertConnectionEventStmt = nil
-  }
-
-  private func closeHandle(checkpoint: Bool, clearPendingUsage: Bool) {
-    finalizeStatements()
-    if let handle = db {
-      if checkpoint {
-        sqlite3_wal_checkpoint_v2(handle, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
-        sidecars = nil
-      }
-      sqlite3_close(handle)
-    }
-    db = nil
-    dbIdentity = nil
-    recentTurns.removeAll()
-    if clearPendingUsage { pendingUsage.removeAll() }
-  }
-
-  private func cachedStatement(
-    _ slot: inout OpaquePointer?, db: OpaquePointer, sql: String, label: String
-  ) -> (statement: OpaquePointer?, code: Int32) {
-    if let existing = slot { return (existing, SQLITE_OK) }
-    var stmt: OpaquePointer?
-    let prepared = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-    guard prepared == SQLITE_OK, let stmt else {
-      Log.warn("HISTORY", "Failed to prepare \(label): \(String(cString: sqlite3_errmsg(db)))")
-      sqlite3_finalize(stmt)
-      return (nil, prepared)
-    }
-    slot = stmt
-    return (stmt, SQLITE_OK)
-  }
-
-  deinit {
-    finalizeStatements()
-    if let db { sqlite3_close(db) }
-  }
-
-  // Open and schema failures still latch, but the next record() gets one more attempt: a
-  // directory or file that was unavailable at launch is often available a moment later.
-  private func markOpenFailure(_ message: String) {
-    openFailures += 1
-    failed = openFailures > 1
-    Log.warn("HISTORY", message)
-  }
-
-  // SQLITE_BUSY and SQLITE_LOCKED mean another connection holds the write lock, which is
-  // transient: retry the row on this queue before giving up on it alone. Runs after the
-  // connection's own 2 s busy timeout has already expired, so the backoff is short.
-  private func withInsertRetry(_ attempt: () -> Int32) -> Bool {
-    let backoffMicroseconds: [UInt32] = [50_000, 200_000]
-    for index in 0...backoffMicroseconds.count {
-      let code = attempt()
-      if code == SQLITE_DONE { return true }
-      guard code == SQLITE_BUSY || code == SQLITE_LOCKED, index < backoffMicroseconds.count else {
-        return false
-      }
-      usleep(backoffMicroseconds[index])
-    }
-    return false
-  }
-
-  // Only transitions are reported, so a healthy session stays silent and a broken one
-  // reports once.
   private func report(success: Bool) {
-    if success {
-      guard reportedError else { return }
-      reportedError = false
-      onError?(nil)
-    } else {
-      guard !reportedError else { return }
-      reportedError = true
-      onError?(Self.busyMessage)
-    }
+    guard reportedError == success else { return }
+    reportedError = !success
+    onError?(success ? nil : Self.busyMessage)
   }
-
-  private func bindText(_ stmt: OpaquePointer?, _ idx: Int32, _ value: String?) {
-    if let value = value {
-      sqlite3_bind_text(stmt, idx, value, -1, Self.sqliteTransient)
-    } else {
-      sqlite3_bind_null(stmt, idx)
-    }
+  private func write(_ db: OpaquePointer, _ sql: String, _ values: [SQLiteValue]) -> Bool {
+    let ok = SQLiteConnection.withRetry { connection.run(db, sql, values) }
+    if !ok { Log.warn("HISTORY", "History write failed: \(SQLiteConnection.lastError(db))") }
+    return ok
   }
-
-  private func bindDouble(_ stmt: OpaquePointer?, _ idx: Int32, _ value: Double?) {
-    if let value = value {
-      sqlite3_bind_double(stmt, idx, value)
-    } else {
-      sqlite3_bind_null(stmt, idx)
-    }
-  }
-
-  private func bindInt(_ stmt: OpaquePointer?, _ idx: Int32, _ value: Int?) {
-    if let value = value {
-      sqlite3_bind_int64(stmt, idx, Int64(value))
-    } else {
-      sqlite3_bind_null(stmt, idx)
-    }
-  }
-
-  private func bindBool(_ stmt: OpaquePointer?, _ idx: Int32, _ value: Bool?) {
-    if let value = value {
-      sqlite3_bind_int(stmt, idx, value ? 1 : 0)
-    } else {
-      sqlite3_bind_null(stmt, idx)
-    }
-  }
-
   /// `token` is the turn's identity, which lets updateTurnUsage find the row later. Usage that
-  /// arrived before the row is written with it, in the same insert.
+  /// arrived before the row is written with it, in the same insert. `prices` are the turn's own,
+  /// so a later price change does not reprice its trailing usage.
   public func record(_ entry: TurnRecord, token: UUID? = nil, prices: HotSettings? = nil) {
     queue.async { [weak self] in
-      guard let self = self else { return }
+      guard let self else { return }
       var entry = entry
       if let token, let index = self.pendingUsage.firstIndex(where: { $0.token == token }) {
         let usage = self.pendingUsage.remove(at: index).usage
@@ -297,7 +91,9 @@ public final class HistoryStore {
         self.report(success: false)
         return
       }
-      let ok = self.withInsertRetry { self.insertTranscription(db, entry) }
+      let now = Date()
+      let values = Self.transcriptionBindings.map { $0.value(self, entry, now) }
+      let ok = self.write(db, Self.insertTranscriptionSQL, values)
       if ok, let token {
         self.recentTurns.removeAll { $0.token == token }
         self.recentTurns.append((token, sqlite3_last_insert_rowid(db), prices))
@@ -306,10 +102,8 @@ public final class HistoryStore {
       self.report(success: ok)
     }
   }
-
   /// Adds usage the service reported after the turn settled. It can arrive before the row,
-  /// because cleanup delays record(), so an unknown token waits for its record(). Rows the live
-  /// route did not settle are left alone.
+  /// because cleanup delays record(), so an unknown token waits for its record().
   func updateTurnUsage(token: UUID, usage: TurnUsage) {
     queue.async { [weak self] in
       guard let self else { return }
@@ -323,13 +117,16 @@ public final class HistoryStore {
       guard let db = self.db else { return }
       let turn = self.recentTurns.remove(at: index)
       self.recentTurns.append(turn)
+      let usage = usage.priced(using: turn.prices)
       self.report(
-        success: self.withInsertRetry {
-          self.updateUsage(db, turn.rowID, usage.priced(using: turn.prices))
-        })
+        success: self.write(
+          db, Self.updateUsageSQL,
+          [
+            .int(usage.inputTokens), .int(usage.outputTokens), .bool(usage.isMetered),
+            .double(usage.transcriptionCostUSD), .int64(turn.rowID),
+          ]))
     }
   }
-
   // The SQL form of TurnUsage.apply(to:): the cleanup cost is the row's own, and a cleanup
   // that ran without a known cost keeps the total unknown.
   private static let updateUsageSQL = """
@@ -342,247 +139,210 @@ public final class HistoryStore {
         ELSE ?4 + post_process_cost_usd END
     WHERE id=?5 AND is_live_route=1
     """
-
-  private func updateUsage(_ db: OpaquePointer, _ rowID: Int64, _ usage: TurnUsage) -> Int32 {
-    let (prepared, code) = cachedStatement(
-      &updateUsageStmt, db: db, sql: Self.updateUsageSQL, label: "usage update")
-    guard let stmt = prepared else { return code }
-    defer {
-      sqlite3_reset(stmt)
-      sqlite3_clear_bindings(stmt)
-    }
-    bindInt(stmt, 1, usage.inputTokens)
-    bindInt(stmt, 2, usage.outputTokens)
-    bindBool(stmt, 3, usage.isMetered)
-    bindDouble(stmt, 4, usage.transcriptionCostUSD)
-    sqlite3_bind_int64(stmt, 5, rowID)
-    return sqlite3_step(stmt)
+  struct TranscriptionBinding {
+    let column: String
+    let value: (HistoryStore, TurnRecord, Date) -> SQLiteValue
   }
-
-  private static let insertTranscriptionSQL = """
-    INSERT INTO transcriptions (
-      ts_utc, ts_epoch, session_id, outcome, text, char_count, word_count,
-      transport, model, is_live_route, fallback_reason, audio_seconds,
-      first_token_ms, roundtrip_ms, capture_finalize_ms, inject_ms, total_ms,
-      injected, input_tokens, output_tokens, tokens_metered, cost_usd,
-      language_codes, smart_mode, vad_mode, error, app_bundle_id, app_name,
-      peak_db, speech_frames, settle_path, endpoint_aligned, chunk_ms, silence_flush_ms,
-      build_id, input_device, input_transport, finish_mode, event_queue_ms, ready_ms, delivery_outcome,
-      post_process_status, post_process_model, post_process_ms, post_process_input_tokens,
-      post_process_output_tokens, post_process_thinking_tokens, post_process_cost_usd,
-      post_process_error, post_process_app_context, transcription_cost_usd,
-      capture_start_ms, first_interim_ms,
-      key_down_epoch, key_up_epoch, keep_mic_warm, mic_idle_timeout_s, pre_roll_ms,
-      post_roll_ms, post_roll_max_ms, trail_silence_db, experiment_tag, mic_state_at_keydown,
-      ms_since_prev_capture, preroll_ms_used, starting_notice_shown, onset_db,
-      finalize_exit, finalize_drain_ms, trail_wait_ms, banked_quiet_ms, quiet_resets,
-      trail_peak_db, noise_floor_db,
-      socket_state_at_keydown, socket_age_ms, reconnected_during_turn, hedge_fired,
-      hedge_winner, commit_to_last_send_ms, commit_to_first_msg_ms, commit_to_final_ms,
-      commit_to_turn_complete_ms, quiet_threshold_db
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """
-
-  // Returns the sqlite result code of the step (or of a failed prepare) so the caller can
-  // decide whether the failure is worth retrying.
-  private func insertTranscription(_ db: OpaquePointer, _ r: TurnRecord) -> Int32 {
-    let (prepared, code) = cachedStatement(
-      &insertTranscriptionStmt, db: db, sql: Self.insertTranscriptionSQL, label: "history insert")
-    guard let stmt = prepared else { return code }
-    defer {
-      sqlite3_reset(stmt)
-      sqlite3_clear_bindings(stmt)
-    }
-
-    let now = Date()
-    self.bindText(stmt, 1, isoFormatter.string(from: now))
-    self.bindDouble(stmt, 2, now.timeIntervalSince1970)
-    self.bindText(stmt, 3, self.sessionId)
-    self.bindText(stmt, 4, r.outcome)
-    self.bindText(stmt, 5, r.text)
-    self.bindInt(stmt, 6, r.charCount)
-    self.bindInt(stmt, 7, r.wordCount)
-    self.bindText(stmt, 8, r.transport)
-    self.bindText(stmt, 9, r.model)
-    self.bindBool(stmt, 10, r.isLiveRoute)
-    self.bindText(stmt, 11, r.fallbackReason)
-    self.bindDouble(stmt, 12, r.audioSeconds)
-    self.bindDouble(stmt, 13, r.firstTokenMs)
-    self.bindDouble(stmt, 14, r.roundtripMs)
-    self.bindDouble(stmt, 15, r.captureFinalizeMs)
-    self.bindDouble(stmt, 16, r.injectMs)
-    self.bindDouble(stmt, 17, r.totalMs)
-    self.bindBool(stmt, 18, r.injected)
-    self.bindInt(stmt, 19, r.inputTokens)
-    self.bindInt(stmt, 20, r.outputTokens)
-    self.bindBool(stmt, 21, r.tokensMetered)
-    self.bindDouble(stmt, 22, r.costUSD)
-    self.bindText(stmt, 23, r.languageCodes)
-    self.bindBool(stmt, 24, r.smartMode)
-    self.bindText(stmt, 25, r.vadMode)
-    self.bindText(stmt, 26, r.error)
-    self.bindText(stmt, 27, r.appBundleId)
-    self.bindText(stmt, 28, r.appName)
-    self.bindDouble(stmt, 29, r.peakDb)
-    self.bindInt(stmt, 30, r.speechFrames)
-    self.bindText(stmt, 31, r.settlePath)
-    self.bindBool(stmt, 32, self.endpointAligned)
-    self.bindInt(stmt, 33, self.chunkMs)
-    self.bindInt(stmt, 34, self.silenceFlushMs)
-    self.bindText(stmt, 35, self.buildId)
-    self.bindText(stmt, 36, r.inputDevice)
-    self.bindText(stmt, 37, r.inputTransport)
-    self.bindText(stmt, 38, r.finishMode)
-    self.bindDouble(stmt, 39, r.eventQueueMs)
-    self.bindDouble(stmt, 40, r.readyMs)
-    self.bindText(stmt, 41, r.deliveryOutcome)
-    self.bindText(stmt, 42, r.postProcessing?.status)
-    self.bindText(stmt, 43, r.postProcessing?.model)
-    self.bindDouble(stmt, 44, r.postProcessing?.latencyMs)
-    self.bindInt(stmt, 45, r.postProcessing?.inputTokens)
-    self.bindInt(stmt, 46, r.postProcessing?.outputTokens)
-    self.bindInt(stmt, 47, r.postProcessing?.thinkingTokens)
-    self.bindDouble(stmt, 48, r.postProcessing?.costUSD)
-    self.bindText(stmt, 49, r.postProcessing?.errorCode)
-    self.bindBool(stmt, 50, r.postProcessing?.appContextUsed)
-    self.bindDouble(stmt, 51, r.transcriptionCostUSD)
-    self.bindDouble(stmt, 52, r.captureStartMs)
-    self.bindDouble(stmt, 53, r.firstInterimMs)
-    self.bindDouble(stmt, 54, r.keyDownEpoch)
-    self.bindDouble(stmt, 55, r.keyUpEpoch)
-    self.bindBool(stmt, 56, self.keepMicWarm)
-    self.bindInt(stmt, 57, self.micIdleTimeoutSec)
-    self.bindInt(stmt, 58, self.preRollMs)
-    self.bindInt(stmt, 59, self.postRollMs)
-    self.bindInt(stmt, 60, self.postRollMaxMs)
-    self.bindDouble(stmt, 61, self.trailSilenceDb)
-    self.bindText(stmt, 62, r.experimentTag)
-    self.bindText(stmt, 63, r.micStateAtKeydown)
-    self.bindDouble(stmt, 64, r.msSincePrevCapture)
-    self.bindDouble(stmt, 65, r.prerollMsUsed)
-    self.bindBool(stmt, 66, r.startingNoticeShown)
-    self.bindDouble(stmt, 67, r.onsetDb)
-    self.bindText(stmt, 68, r.finalizeExit)
-    self.bindDouble(stmt, 69, r.finalizeDrainMs)
-    self.bindDouble(stmt, 70, r.trailWaitMs)
-    self.bindDouble(stmt, 71, r.bankedQuietMs)
-    self.bindInt(stmt, 72, r.quietResets)
-    self.bindDouble(stmt, 73, r.trailPeakDb)
-    self.bindDouble(stmt, 74, r.noiseFloorDb)
-    self.bindText(stmt, 75, r.socketStateAtKeydown)
-    self.bindDouble(stmt, 76, r.socketAgeMs)
-    self.bindBool(stmt, 77, r.reconnectedDuringTurn)
-    self.bindBool(stmt, 78, r.hedgeFired)
-    self.bindText(stmt, 79, r.hedgeWinner)
-    self.bindDouble(stmt, 80, r.commitToLastSendMs)
-    self.bindDouble(stmt, 81, r.commitToFirstMsgMs)
-    self.bindDouble(stmt, 82, r.commitToFinalMs)
-    self.bindDouble(stmt, 83, r.commitToTurnCompleteMs)
-    self.bindDouble(stmt, 84, r.quietThresholdDb)
-
-    let stepped = sqlite3_step(stmt)
-    if stepped != SQLITE_DONE {
-      Log.warn("HISTORY", "Failed to insert history row: \(String(cString: sqlite3_errmsg(db)))")
-    }
-    return stepped
+  static let transcriptionBindings = HistorySchema.fields.map {
+    TranscriptionBinding(column: $0.0, value: $0.2)
   }
-
-  // Typed-correction observation from CorrectionWatcher: only the changed word pair is
-  // stored, never the surrounding field content. Fire-and-forget like record().
+  private static let insertTranscriptionSQL: String = {
+    let names = transcriptionBindings.map(\.column).joined(separator: ",")
+    let args = transcriptionBindings.map { _ in "?" }.joined(separator: ",")
+    return "INSERT INTO transcriptions (\(names)) VALUES (\(args))"
+  }()
   func recordCorrection(wrong: String, right: String, appName: String) {
-    queue.async { [weak self] in
-      guard let self = self else { return }
-      self.openIfNeeded()
-      guard let db = self.db else { return }
-      // Corrections share the row-level retry but never raise onError: they are a learning
-      // signal, not the user's transcript.
-      _ = self.withInsertRetry {
-        self.insertCorrection(db, wrong: wrong, right: right, appName: appName)
-      }
+    let sql = """
+      INSERT INTO corrections (ts_utc,ts_epoch,session_id,wrong_text,right_text,app_name,build_id)
+      VALUES (?,?,?,?,?,?,?)
+      """
+    enqueue(sql) { store, now in
+      [
+        .text(store.isoFormatter.string(from: now)), .double(now.timeIntervalSince1970),
+        .text(store.sessionId), .text(wrong), .text(right), .text(appName.isEmpty ? nil : appName),
+        .text(store.buildId),
+      ]
     }
   }
-
-  private static let insertCorrectionSQL = """
-    INSERT INTO corrections (ts_utc, ts_epoch, session_id, wrong_text, right_text, app_name, build_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    """
-
-  private func insertCorrection(
-    _ db: OpaquePointer, wrong: String, right: String, appName: String
-  ) -> Int32 {
-    let (prepared, code) = cachedStatement(
-      &insertCorrectionStmt, db: db, sql: Self.insertCorrectionSQL, label: "correction insert")
-    guard let stmt = prepared else { return code }
-    defer {
-      sqlite3_reset(stmt)
-      sqlite3_clear_bindings(stmt)
-    }
-    let now = Date()
-    bindText(stmt, 1, isoFormatter.string(from: now))
-    bindDouble(stmt, 2, now.timeIntervalSince1970)
-    bindText(stmt, 3, sessionId)
-    bindText(stmt, 4, wrong)
-    bindText(stmt, 5, right)
-    bindText(stmt, 6, appName.isEmpty ? nil : appName)
-    bindText(stmt, 7, buildId)
-    let stepped = sqlite3_step(stmt)
-    if stepped != SQLITE_DONE {
-      Log.warn(
-        "HISTORY", "Failed to insert correction row: \(String(cString: sqlite3_errmsg(db)))")
-    }
-    return stepped
-  }
-
-  // Connection lifecycle telemetry: never shown in UI, so it never raises onError
-  // and never touches PRIVACY_MODE (transcriptions do not gate on it either; there is no
-  // transcript text or app/device name in a connection_events row to begin with).
-  // Fire-and-forget on the history queue, exactly like record(): the caller (GeminiLiveClient,
-  // through DictationEngine's callback) may be running on main or a client-internal queue,
-  // and must never block waiting for this write.
   func recordConnectionEvent(kind: String, turnOpen: Bool, socketAgeS: Double?) {
+    let sql =
+      "INSERT INTO connection_events (ts_epoch,kind,turn_open,socket_age_s,build_id) VALUES (?,?,?,?,?)"
+    enqueue(sql) { store, now in
+      [
+        .double(now.timeIntervalSince1970), .text(kind), .bool(turnOpen), .double(socketAgeS),
+        .text(store.buildId),
+      ]
+    }
+  }
+  private func enqueue(_ sql: String, values: @escaping (HistoryStore, Date) -> [SQLiteValue]) {
     queue.async { [weak self] in
-      guard let self = self else { return }
+      guard let self else { return }
       self.openIfNeeded()
-      guard let db = self.db else { return }
-      _ = self.withInsertRetry {
-        self.insertConnectionEvent(db, kind: kind, turnOpen: turnOpen, socketAgeS: socketAgeS)
-      }
+      if let db = self.db { _ = self.write(db, sql, values(self, Date())) }
     }
   }
-
-  private static let insertConnectionEventSQL = """
-    INSERT INTO connection_events (ts_epoch, kind, turn_open, socket_age_s, build_id)
-    VALUES (?, ?, ?, ?, ?)
-    """
-
-  private func insertConnectionEvent(
-    _ db: OpaquePointer, kind: String, turnOpen: Bool, socketAgeS: Double?
-  ) -> Int32 {
-    let (prepared, code) = cachedStatement(
-      &insertConnectionEventStmt, db: db, sql: Self.insertConnectionEventSQL,
-      label: "connection event insert")
-    guard let stmt = prepared else { return code }
-    defer {
-      sqlite3_reset(stmt)
-      sqlite3_clear_bindings(stmt)
-    }
-    bindDouble(stmt, 1, Date().timeIntervalSince1970)
-    bindText(stmt, 2, kind)
-    bindBool(stmt, 3, turnOpen)
-    bindDouble(stmt, 4, socketAgeS)
-    bindText(stmt, 5, buildId)
-    let stepped = sqlite3_step(stmt)
-    if stepped != SQLITE_DONE {
-      Log.warn(
-        "HISTORY", "Failed to insert connection event: \(String(cString: sqlite3_errmsg(db)))")
-    }
-    return stepped
-  }
-
   public func close() {
     queue.sync {
       guard self.validateIdentity(), self.db != nil else { return }
-      self.closeHandle(checkpoint: true, clearPendingUsage: true)
+      self.connection.close(checkpoint: SQLITE_CHECKPOINT_PASSIVE)
+      self.recentTurns.removeAll()
+      self.pendingUsage.removeAll()
+    }
+  }
+}
+
+// The path is immutable and the connection is confined to the serial queue.
+public final class HistoryRepository: @unchecked Sendable {
+  private let connection: SQLiteConnection
+  private let queue = DispatchQueue(label: "com.adhishthite.tok.history-query", qos: .userInitiated)
+  public static let maxRows = 10_000
+  public init(path: String) {
+    connection = SQLiteConnection(path: HistoryStore.expand(path))
+  }
+  private static let filter = """
+    FROM transcriptions WHERE ts_epoch >= ?1 AND
+    (COALESCE(text,'') LIKE ?2 ESCAPE char(92) OR COALESCE(app_name,'') LIKE ?2 ESCAPE char(92))
+    """
+  private func filterValues(_ search: String, _ since: Date?) -> [SQLiteValue] {
+    let term = search.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
+    return [.double(since?.timeIntervalSince1970 ?? 0), .text("%\(term)%")]
+  }
+  public func entries(search: String = "", since: Date? = nil, limit: Int = 500) async throws
+    -> [HistoryEntry]
+  {
+    let sql = """
+      SELECT id,ts_epoch,COALESCE(text,''),outcome,COALESCE(app_name,''),
+        CASE WHEN is_live_route=1 THEN 'Live' WHEN is_live_route=0 THEN 'Fallback' ELSE COALESCE(transport,'') END,
+        COALESCE(model,''),word_count,cost_usd,input_tokens,output_tokens,COALESCE(tokens_metered,0),
+        audio_seconds,event_queue_ms,capture_finalize_ms,first_token_ms,roundtrip_ms,inject_ms,total_ms,ready_ms,
+        COALESCE(delivery_outcome,''),COALESCE(finish_mode,''),COALESCE(error,''),
+        post_process_status,post_process_model,post_process_ms,post_process_input_tokens,
+        post_process_output_tokens,post_process_thinking_tokens,post_process_cost_usd,
+        post_process_error,post_process_app_context,COALESCE(transcription_cost_usd,cost_usd),
+        capture_start_ms,first_interim_ms
+      \(Self.filter) ORDER BY ts_epoch DESC,id DESC LIMIT ?
+      """
+    let args = filterValues(search, since) + [.int(limit <= 0 ? -1 : min(limit, Self.maxRows))]
+    return try await access([]) { db in try self.connection.rows(db, sql, args, Self.entry) }
+  }
+  private static func entry(_ s: OpaquePointer) -> HistoryEntry {
+    func text(_ i: Int32) -> String { SQLiteConnection.text(s, i) }
+    func number(_ i: Int32) -> Double? { SQLiteConnection.double(s, i) }
+    func int(_ i: Int32) -> Int? { SQLiteConnection.int(s, i) }
+    let cleanup = SQLiteConnection.optionalText(s, 23).map {
+      PostProcessingMetrics(
+        status: $0, model: SQLiteConnection.optionalText(s, 24),
+        latencyMs: number(25), inputTokens: int(26), outputTokens: int(27), thinkingTokens: int(28),
+        costUSD: number(29), errorCode: SQLiteConnection.optionalText(s, 30),
+        appContextUsed: sqlite3_column_int(s, 31) == 1)
+    }
+    return HistoryEntry(
+      id: sqlite3_column_int64(s, 0),
+      date: Date(timeIntervalSince1970: sqlite3_column_double(s, 1)),
+      text: text(2), outcome: text(3), app: text(4), route: text(5), model: text(6),
+      words: Int(sqlite3_column_int(s, 7)), cost: number(8), inputTokens: int(9),
+      outputTokens: int(10),
+      metered: sqlite3_column_int(s, 11) == 1, audioSeconds: number(12), eventQueueMs: number(13),
+      captureMs: number(14), firstTokenMs: number(15), apiMs: number(16), injectionMs: number(17),
+      totalMs: number(18), readyMs: number(19), delivery: text(20), finishMode: text(21),
+      error: text(22),
+      postProcessing: cleanup, transcriptionCost: number(32), captureStartMs: number(33),
+      firstInterimMs: number(34))
+  }
+  public func count(search: String = "", since: Date? = nil) async throws -> Int {
+    let args = filterValues(search, since)
+    return try await access(0) { db in
+      let sql = "SELECT COUNT(*) \(Self.filter)"
+      return try self.connection.rows(db, sql, args) { Int(sqlite3_column_int64($0, 0)) }.first ?? 0
+    }
+  }
+  public func statistics(since: Date) async throws -> HistoryStatistics {
+    let sql = """
+      SELECT word_count,COALESCE(cost_usd,transcription_cost_usd),total_ms,
+        post_process_status,post_process_cost_usd,tokens_metered
+      FROM transcriptions WHERE outcome='success' AND ts_epoch >= ?
+      """
+    return try await access(.empty) { db in
+      var (count, words, unpriced, metered) = (0, 0, 0, 0)
+      var cost = 0.0
+      var latencies: [Double] = []
+      try self.connection.each(db, sql, [.double(since.timeIntervalSince1970)]) { stmt in
+        count += 1
+        words += Int(sqlite3_column_int(stmt, 0))
+        cost += SQLiteConnection.double(stmt, 1) ?? 0
+        if !["", "off", "skipped"].contains(SQLiteConnection.text(stmt, 3)),
+          SQLiteConnection.double(stmt, 4) == nil
+        {
+          unpriced += 1
+        }
+        if sqlite3_column_int(stmt, 5) == 1 { metered += 1 }
+        if let value = SQLiteConnection.double(stmt, 2), value.isFinite { latencies.append(value) }
+      }
+      latencies.sort()
+      return HistoryStatistics(
+        count: count, words: words, cost: cost,
+        medianMs: SQLiteConnection.percentile(latencies, 0.5),
+        p95Ms: SQLiteConnection.percentile(latencies, 0.95),
+        unpricedCleanupCount: unpriced, meteredCount: metered, unmeteredCount: count - metered)
+    }
+  }
+  public func delete(ids: Set<Int64>) async throws {
+    guard !ids.isEmpty else { return }
+    try await mutate { db in
+      for id in ids {
+        try self.connection.execute(db, "DELETE FROM transcriptions WHERE id=?", [.int64(id)])
+      }
+    }
+  }
+  public func prune(before cutoff: Date) async throws {
+    try await mutate { db in
+      for table in ["transcriptions", "corrections", "connection_events"]
+      where HistorySchema.tableExists(table, in: db) {
+        try self.connection.execute(
+          db, "DELETE FROM \(table) WHERE ts_epoch < ?", [.double(cutoff.timeIntervalSince1970)])
+      }
+    }
+  }
+  public func clear() async throws {
+    try await mutate { db in
+      try SQLiteConnection.exec(db, "DELETE FROM transcriptions; DELETE FROM corrections;")
+      if HistorySchema.tableExists("connection_events", in: db) {
+        try SQLiteConnection.exec(db, "DELETE FROM connection_events")
+      }
+    }
+  }
+  private func mutate(_ body: @escaping (OpaquePointer) throws -> Void) async throws {
+    try await access((), write: true) { db in
+      do {
+        try SQLiteConnection.transaction(db, secure: true) { try body(db) }
+        self.connection.captureSidecars()
+      } catch {
+        if SQLiteConnection.isReadOnlyError(db) {
+          self.connection.clearSidecarsIfUnchanged()
+          self.connection.close(checkpoint: nil)
+        }
+        throw HistoryRepositoryError.queryFailed
+      }
+    }
+  }
+  private func access<T: Sendable>(
+    _ empty: T, write: Bool = false,
+    _ body: @escaping (OpaquePointer) throws -> T
+  ) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+      queue.async {
+        continuation.resume(
+          with: Result {
+            do {
+              let db = try self.connection.open(
+                create: false, readOnlyAllowed: !write, migrate: HistorySchema.migrate)
+              return try db.map(body) ?? empty
+            } catch SQLiteOpenError.migrationFailed(let error) {
+              throw error
+            } catch is SQLiteOpenError { throw HistoryRepositoryError.databaseUnavailable }
+          })
+      }
     }
   }
 }

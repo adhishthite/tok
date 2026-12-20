@@ -14,7 +14,8 @@ final class TurnArbiterTests: XCTestCase {
   private var log: [String] = []
 
   private func makeEngine(
-    live: Bool = true, restModel: String = "gemini-fixture-flash", fallbackTimeout: Double = 30
+    live: Bool = true, ready: Bool = true, restModel: String = "gemini-fixture-flash",
+    fallbackTimeout: Double = 30
   ) -> (engine: DictationEngine, recorder: EngineEventRecorder) {
     var config = EngineConfiguration()
     config.geminiApiKey = "fixture-key"
@@ -41,9 +42,11 @@ final class TurnArbiterTests: XCTestCase {
     if let client = engine.liveClient {
       client.fixtureOffline()
       client.connect()
-      client.recoveryReady()
-      client.startNewTurn(token: engine.currentTurnToken)
-      client.fixtureDrainWrites()
+      if ready {
+        client.recoveryReady()
+        client.startNewTurn(token: engine.currentTurnToken)
+        client.fixtureDrainWrites()
+      }
     }
     return (engine, recorder)
   }
@@ -56,6 +59,7 @@ final class TurnArbiterTests: XCTestCase {
     engine.sessionQueue.sync {
       engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
     }
+    engine.drainRest()
   }
 
   private func answerRest(
@@ -69,7 +73,7 @@ final class TurnArbiterTests: XCTestCase {
   private func drain(_ engine: DictationEngine) {
     for _ in 0..<5 {
       engine.liveClient?.fixtureDrainWrites()
-      engine.sessionQueue.sync {}
+      engine.drainRest()
     }
   }
 
@@ -100,17 +104,78 @@ final class TurnArbiterTests: XCTestCase {
     engine.stop()
   }
 
-  func testDirectRestDiscardsQueuedLiveAudioBeforeHandshakeCompletes() throws {
+  func testACancelBeforeTheUploadStartsSendsNothing() {
+    let (engine, recorder) = makeEngine(live: false)
+    let held = DispatchSemaphore(value: 0)
+    engine.restQueue.async { held.wait() }
+    engine.audioCapture.fixtureSpokenCapture(seconds: 1)
+    engine.processingLock.withLock { engine.isProcessing = true }
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+      XCTAssertNotNil(engine.pendingRestRequest, "a cancel has something to stop at once")
+      engine.cancelTurn(source: "escape")
+    }
+    held.signal()
+    engine.drainRest()
+    XCTAssertEqual(log, [], "cancelled audio never leaves this Mac")
+    engine.sessionQueue.sync { XCTAssertNil(engine.turnRestAudio) }
+    XCTAssertEqual(outcomes(recorder), ["cancelled"])
+    engine.stop()
+  }
+
+  func testACancelDuringTheHandoffStopsTheRealRequest() {
+    let (engine, _) = makeEngine(live: false)
+    let request = CancellableRequest()
+    engine.restTranscribe = { _, _ in
+      // The turn is cancelled after the service was called and before the engine knows the call.
+      engine.sessionQueue.sync { engine.cancelTurn(source: "escape") }
+      return request
+    }
+    runTurn(engine, seconds: 1)
+    XCTAssertTrue(request.isCancelled)
+    engine.sessionQueue.sync { XCTAssertNil(engine.pendingRestRequest) }
+    engine.stop()
+  }
+
+  func testEncodingALongClipDoesNotHoldUpTheLiveResult() {
     let (engine, recorder) = makeEngine()
+    let held = DispatchSemaphore(value: 0)
+    engine.restQueue.async { held.wait() }
+    engine.audioCapture.fixtureSpokenCapture(seconds: 2.5)
+    engine.processingLock.withLock { engine.isProcessing = true }
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+    for _ in 0..<5 {
+      engine.liveClient?.fixtureDrainWrites()
+      engine.sessionQueue.sync {}
+    }
+    engine.liveClient?.fixtureMessage([
+      "inputTranscription": ["text": "Live words."], "turnComplete": true,
+    ])
+    for _ in 0..<5 {
+      engine.liveClient?.fixtureDrainWrites()
+      engine.sessionQueue.sync {}
+    }
+    XCTAssertEqual(outcomes(recorder), ["success"])
+    held.signal()
+    engine.drainRest()
+    XCTAssertEqual(log, [], "the hedge that lost was never sent")
+    engine.stop()
+  }
+
+  func testDirectRestDiscardsQueuedLiveAudioBeforeHandshakeCompletes() throws {
+    // Start with a cold handshake. Abandoning a ready turn can promote a standby
+    // connection, which is allowed to commit behind its pending handshake.
+    let (engine, recorder) = makeEngine(ready: false)
     defer { engine.stop() }
     let client = try XCTUnwrap(engine.liveClient)
-    client.abandonTurn()
-    client.connect()
     let epoch = client.fixtureConnectionID
     client.writeTransport = { _, _, _ in XCTFail("exclusive REST must not send live audio") }
     client.startNewTurn(token: engine.currentTurnToken)
     client.sendAudioChunk(Data([1, 0]))
     XCTAssertGreaterThan(client.recoveryPending, 0)
+    XCTAssertFalse(client.canCommitTurn)
     runTurn(engine, seconds: 1)
     XCTAssertEqual(client.recoveryPending, 0)
     client.recoveryReady()

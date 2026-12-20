@@ -31,10 +31,13 @@ final class GeminiEndpointTests: XCTestCase {
       GeminiEndpoint.modelListURL.absoluteString,
       "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
     let session = PostProcessingRedirectPolicy.transcriptionSession
+    XCTAssertTrue(session === PostProcessingRedirectPolicy.session)
     XCTAssertTrue(session.delegate is PostProcessingRedirectPolicy)
     XCTAssertNil(session.configuration.urlCache)
     XCTAssertNil(session.configuration.httpCookieStorage)
     XCTAssertGreaterThanOrEqual(session.configuration.timeoutIntervalForResource, 30)
+    // Empty key must be a silent no-op (no request started).
+    GeminiHTTPClient.prewarm(apiKey: "")
   }
 
   func testTranscriptionSessionDeclinesSameOriginAndCrossOriginRedirects() throws {

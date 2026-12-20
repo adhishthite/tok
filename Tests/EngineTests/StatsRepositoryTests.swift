@@ -109,6 +109,11 @@ final class StatsRepositoryTests: XCTestCase {
     XCTAssertEqual(report.attempts, 0)
     XCTAssertEqual(report.distinctWords, 0)
     XCTAssertTrue(FileManager.default.fileExists(atPath: repository.url.path))
+    let walPath = repository.url.path + "-wal"
+    if FileManager.default.fileExists(atPath: walPath) {
+      let size = try FileManager.default.attributesOfItem(atPath: walPath)[.size] as? Int ?? -1
+      XCTAssertEqual(size, 0, "clear() must checkpoint and truncate the WAL")
+    }
   }
 
   func testClearRollsBackIfDeletingWordRowsFails() async throws {

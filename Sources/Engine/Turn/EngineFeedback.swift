@@ -3,26 +3,24 @@
 
 import Foundation
 
-final class EngineFeedback {
-  weak var delegate: DictationEngineDelegate?
+public protocol DictationEngineDelegate: AnyObject, Sendable {
+  func engineDidEmit(_ event: EngineEvent)
+}
 
-  func ready() { delegate?.engineDidEmit(.ready) }
-  func showStarting() { delegate?.engineDidEmit(.starting) }
-  func showListening(lockAfter: TimeInterval? = nil) {
-    delegate?.engineDidEmit(.listening(lockAfter: lockAfter))
-  }
-  func showLocked() { delegate?.engineDidEmit(.locked) }
-  func showProcessing() { delegate?.engineDidEmit(.processing) }
-  func showProcessingStatus(_ text: String) { delegate?.engineDidEmit(.processingStatus(text)) }
-  func showBusy() { delegate?.engineDidEmit(.busy) }
-  func hide() { delegate?.engineDidEmit(.hidden) }
-  func micReleased() { delegate?.engineDidEmit(.microphoneReleased) }
-  func showError(message: String) { delegate?.engineDidEmit(.failure(message)) }
-  func showSuccess(text: String) { delegate?.engineDidEmit(.success(text)) }
-  func showCancelled() { delegate?.engineDidEmit(.cancelled) }
-  func updateLiveText(_ text: String) { delegate?.engineDidEmit(.liveText(text)) }
-  func updateAudioLevel(db: Double) { delegate?.engineDidEmit(.audioLevel(db)) }
-  func captureStarted(pid: Int32?, followFocus: Bool) {
-    delegate?.engineDidEmit(.captureStarted(pid: pid, followFocus: followFocus))
-  }
+public enum EngineEvent: Sendable {
+  case ready, starting, locked, processing, busy, hidden, microphoneReleased
+  case listening(lockAfter: TimeInterval?)
+  case failure(String)
+  case success(String)
+  /// The user stopped the turn: neither a success nor a failure.
+  case cancelled
+  case liveText(String)
+  case audioLevel(Double)
+  case captureStarted(pid: Int32?, followFocus: Bool)
+  case turnSettled(TurnRecord)
+  case diagnostic(String)
+  /// A history write failed, or recovered (nil).
+  case historyError(String?)
+  /// Progress between `processing` and the end of the turn.
+  case processingStatus(String)
 }
