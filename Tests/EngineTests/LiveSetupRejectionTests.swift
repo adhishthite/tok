@@ -134,6 +134,29 @@ final class LiveSetupRejectionTests: XCTestCase {
     XCTAssertEqual(setupRejections, 0)
   }
 
+  func testKeyWordedRateLimitAndUnavailableCloseFrameStayTransient() {
+    let client = connectingClient(vocabulary: ["Zebrafish"])
+    defer { client.shutdown() }
+    for _ in 0..<3 {
+      client.fixtureServerMessage([
+        "error": [
+          "code": 429, "status": "RESOURCE_EXHAUSTED",
+          "message": "Rate limit exceeded for API key",
+        ]
+      ])
+      client.wakeIfParked()
+      XCTAssertNotNil(client.webSocketTask)
+    }
+    for reason in ["Service unavailable", "Rate limit exceeded for API key"] {
+      client.fixtureServerClose(code: .policyViolation, reason: reason)
+      client.wakeIfParked()
+      XCTAssertNotNil(client.webSocketTask)
+    }
+    XCTAssertEqual(keyRejections, 0)
+    XCTAssertEqual(setupRejections, 0)
+    XCTAssertTrue(sendsVocabulary(client))
+  }
+
   func testSystemWakeRetriesTheOriginalVocabularyAfterSetupStops() {
     let client = connectingClient(vocabulary: ["Zebrafish"])
     defer { client.shutdown() }

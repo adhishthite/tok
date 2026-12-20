@@ -17,6 +17,8 @@ final class AnalyzerRunner: BackgroundRunner {
   }
 
   private let options: HarnessOptions
+  private let owner: [String: String]
+  private let environmentPath: String?
   private let arms: [HarnessArm]
   private let configurations: [String: EngineConfiguration]
   private let log: HarnessRunLog
@@ -27,8 +29,19 @@ final class AnalyzerRunner: BackgroundRunner {
   /// Wide enough for any fixture the analyzer accepts.
   private static let days = 365
 
-  init(options: HarnessOptions, apiKey: String, buildId: String) throws {
+  init(
+    options: HarnessOptions, apiKey: String, buildId: String,
+    owner: [String: String] = HarnessSettings.ownerValues(),
+    environmentPath: String? = ProcessInfo.processInfo.environment["HISTORY_DB"]
+  ) throws {
+    if HarnessSettings.isAppHistory(
+      options.historyDB, owner: owner, environmentPath: environmentPath)
+    {
+      throw HarnessError.setup("--history-db is this Mac's own dictation history. Use a fixture.")
+    }
     self.options = options
+    self.owner = owner
+    self.environmentPath = environmentPath
     arms = options.arms.compactMap(HarnessArm.named)
     configurations = HarnessSettings.configurations(
       arms: arms, owner: [:], apiKey: apiKey, buildId: buildId, vocabulary: nil)
@@ -76,6 +89,11 @@ final class AnalyzerRunner: BackgroundRunner {
   private func analyze(arm: HarnessArm, config: EngineConfiguration, round: Int) throws
     -> AnalyzerRow
   {
+    if HarnessSettings.isAppHistory(
+      options.historyDB, owner: owner, environmentPath: environmentPath)
+    {
+      throw HarnessError.setup("--history-db is this Mac's own dictation history. Use a fixture.")
+    }
     let model = VocabularyAnalyzer.analysisModel(config)
     let started = ProcessInfo.processInfo.systemUptime
     let (rows, observed) = try VocabularyAnalyzer.loadHistory(

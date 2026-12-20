@@ -102,6 +102,9 @@ final class FloatingHUD: NSObject {
   // keep their own word ("Copied", "Cancelled"); every real failure reads "Error", because
   // a leading word like "No" or "Microphone" says nothing on its own.
   private var lastErrorWord = "Error"
+  // Status notice delivered while still listening (for example, Live falling back to REST);
+  // applied as the processing header when the user releases the key.
+  private var deferredProcessingStatus: String?
 
   static func shortErrorWord(_ message: String) -> String {
     let first = message.split(whereSeparator: { $0 == " " || $0 == "\n" }).first.map(String.init)
@@ -750,6 +753,11 @@ final class FloatingHUD: NSObject {
     transcriptLabel.attributedStringValue = body
   }
 
+  // Plain header text currently displayed in the eyebrow label.
+  var currentHeaderText: String {
+    headerLabel.attributedStringValue.string
+  }
+
   // Plain transcript text with any streaming caret stripped.
   var currentTranscriptText: String {
     var text = transcriptLabel.attributedStringValue.string
@@ -776,6 +784,7 @@ final class FloatingHUD: NSObject {
   func showListening(lockAfter: TimeInterval? = nil) {
     hideWorkItem?.cancel()
     shownTarget = true
+    deferredProcessingStatus = nil
 
     clearLockRing()
     lockPulse.value = 0.0
@@ -969,12 +978,14 @@ final class FloatingHUD: NSObject {
     hideWorkItem?.cancel()
     // Words still queued behind the lock hint are the freshest transcript there is.
     let deferred = deferredLiveText
+    let pendingStatus = deferredProcessingStatus
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .processing
     orbIcon.state = .processing
 
     crossfadeTextChange()
-    setHeader("Finishing", color: Palette.accentLight)
+    setHeader(pendingStatus ?? "Finishing", color: Palette.accentLight)
     // Keep the user's words on screen, just dimmed - wiping them for a status message
     // makes the pill feel like it lost the dictation.
     let existing =
@@ -993,13 +1004,19 @@ final class FloatingHUD: NSObject {
   // Progress inside a long finish, for example a fallback route taking over. Only the
   // eyebrow word changes, so the processing animation and the user's words stay put.
   func updateProcessingStatus(_ text: String) {
+    if notchGlowView.state == .listening {
+      deferredProcessingStatus = text
+      return
+    }
     guard notchGlowView.state == .processing else { return }
+    deferredProcessingStatus = nil
     crossfadeTextChange()
     setHeader(text, color: Palette.accentLight)
   }
 
   func showSuccess(text: String) {
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .success
     orbIcon.state = .success
@@ -1024,6 +1041,7 @@ final class FloatingHUD: NSObject {
   func showCancelled() {
     if !shownTarget { showListening() }
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .processing
     orbIcon.state = .processing
@@ -1044,6 +1062,7 @@ final class FloatingHUD: NSObject {
   func showError(message: String) {
     if !shownTarget { showListening() }
     hideWorkItem?.cancel()
+    deferredProcessingStatus = nil
     clearLockRing()
     notchGlowView.state = .error
     orbIcon.state = .error
@@ -1077,6 +1096,7 @@ final class FloatingHUD: NSObject {
 
   func hide() {
     shownTarget = false
+    deferredProcessingStatus = nil
     clearLockRing()
     // Exits are brisker than entrances: stiffer spring, critically damped, retracing the
     // entrance mapping in reverse (each style exits the way it arrived).

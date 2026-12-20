@@ -31,6 +31,25 @@ final class FrontmostAppCacheTests: XCTestCase {
     }
   }
 
+  func testDirectInsertionRequiresSystemWideElementOwnership() {
+    let helperHosted = FrontmostAppCache(
+      center: NotificationCenter(), initial: editor,
+      focusedProcess: { 41 }, focusedElementProcess: { 99 }, workspaceProcess: { 41 })
+    XCTAssertEqual(helperHosted.verifiedProcessIdentifier(), 41)
+    XCTAssertNil(helperHosted.verifiedDirectInsertionPID())
+
+    let noElement = FrontmostAppCache(
+      center: NotificationCenter(), initial: editor,
+      focusedProcess: { 41 }, focusedElementProcess: { nil }, workspaceProcess: { 41 })
+    XCTAssertEqual(noElement.verifiedProcessIdentifier(), 41)
+    XCTAssertNil(noElement.verifiedDirectInsertionPID())
+
+    let directMatch = FrontmostAppCache(
+      center: NotificationCenter(), initial: editor,
+      focusedProcess: { 41 }, focusedElementProcess: { 41 }, workspaceProcess: { 41 })
+    XCTAssertEqual(directMatch.verifiedDirectInsertionPID(), 41)
+  }
+
   func testTheAnswerDoesNotNeedMain() {
     let focus = FrontmostAppCache(
       center: NotificationCenter(), initial: editor, focusedProcess: { 42 },

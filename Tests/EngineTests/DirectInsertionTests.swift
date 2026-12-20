@@ -56,16 +56,17 @@ final class DirectInsertionTests: XCTestCase {
   }
 
   /// Settles the fresh engine's turn #0, waits out a clipboard wait, and returns its one row.
-  private func deliver(_ harness: Harness, file: StaticString = #filePath, line: UInt = #line)
-    throws -> TurnRecord
-  {
+  private func deliver(
+    _ harness: Harness, text: String = "Fixture words.", file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws -> TurnRecord {
     let engine = harness.engine
     engine.sessionQueue.sync {
       engine.isProcessing = true
       engine.settle(
         turnId: 0, route: "fixture",
         outcome: .success(
-          text: "Fixture words.", transport: "fixture", firstTokenMs: 0, roundtripMs: 0,
+          text: text, transport: "fixture", firstTokenMs: 0, roundtripMs: 0,
           audioDuration: 1, keyUpTime: ProcessInfo.processInfo.systemUptime,
           captureFinalizeMs: 0, fallbackReason: nil, isLiveRoute: false,
           inputTokens: nil, outputTokens: nil))
@@ -223,8 +224,40 @@ final class DirectInsertionTests: XCTestCase {
     let harness = makeHarness(focused: { 77 })
     let record = try deliver(harness)
     XCTAssertTrue(harness.provider.calls.isEmpty)
-    XCTAssertEqual(harness.clipboard.calls, ["copy:Fixture words."])
+    XCTAssertEqual(harness.clipboard.calls, ["await", "copy:Fixture words."])
     XCTAssertEqual(record.deliveryOutcome, "copied")
+  }
+
+  func testUnrestorableClipboardIsPreservedOnDirectRouteCopyOnly() throws {
+    for mode in ["focus", "secure", "revoked"] {
+      let harness = makeHarness(
+        enabled: true, restoreClipboard: true, focused: { mode == "focus" ? 77 : 4242 })
+      if mode == "secure" { harness.engine.isSecureInputActive = { true } }
+      if mode == "revoked" { harness.engine.isAccessibilityTrusted = { false } }
+      harness.clipboard.snapshotReady = .unavailable
+      let record = try deliver(harness)
+      XCTAssertEqual(harness.clipboard.calls, ["await"], "mode=\(mode)")
+      XCTAssertTrue(harness.provider.writtenTexts.isEmpty, "mode=\(mode)")
+      XCTAssertEqual(record.deliveryOutcome, "failed", "mode=\(mode)")
+      XCTAssertTrue(record.error?.contains("restored") == true, "mode=\(mode)")
+    }
+  }
+
+  func testEmptyTranscriptSkipsClipboardWait() throws {
+    let harness = makeHarness(enabled: false, restoreClipboard: true)
+    let record = try deliver(harness, text: "   ")
+    XCTAssertEqual(harness.clipboard.calls, [])
+    XCTAssertEqual(record.outcome, "empty")
+  }
+
+  func testSystemWideElementMismatchFallsBackToClipboardPaste() throws {
+    let harness = makeHarness(enabled: true, restoreClipboard: true, shippedInjector: true)
+    harness.engine.frontmostApps = FrontmostAppCache(
+      center: NotificationCenter(), initial: notes,
+      focusedProcess: { 4242 }, focusedElementProcess: { 99 }, workspaceProcess: { 4242 })
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["await", paste])
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
   }
 
   func testAFocusChangeDuringTheAttemptCopiesWhateverTheRestoreSetting() throws {

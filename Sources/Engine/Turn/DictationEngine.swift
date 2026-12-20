@@ -80,7 +80,7 @@ public final class DictationEngine {
   lazy var directInjector = AXTextInjector(
     provider: SystemAXProvider(currentPID: { [weak self] in
       guard let self, self.mayDeliver else { return nil }
-      return self.frontmostApps.verifiedProcessIdentifier()
+      return self.frontmostApps.verifiedDirectInsertionPID()
     }))
   private var correctionWatcher: CorrectionWatcher?
 
@@ -198,6 +198,10 @@ public final class DictationEngine {
   private var pendingTurnDeadline: DispatchWorkItem?
   // sessionQueue-only: the "still working" notice for a turn that outlives the first beat.
   private var pendingProgressNotice: DispatchWorkItem?
+  // sessionQueue-only: retired live clients and superseded history stores waiting out the
+  // trailing usage grace period after a live settings change. Flushed immediately on stop().
+  private var pendingRetiredCleanups: [UUID: (workItem: DispatchWorkItem, cleanup: () -> Void)] =
+    [:]
   // sessionQueue-only per-route terminal state for the current turn, reset when the turn id
   // increments (audit F21). A failed REST hedge must not end a turn whose live commit is
   // still in flight, so the arbiter needs to know which routes can still answer.
@@ -459,10 +463,18 @@ public final class DictationEngine {
       let oldHistory = keepsHistory ? nil : previous.history
       if let client = previous.client, client.retireForUsage() {
         // Keep the old store available until incoming usage has been queued.
-        sessionQueue.asyncAfter(deadline: .now() + GeminiLiveClient.retiredUsageGraceSeconds) {
+        let id = UUID()
+        let cleanup = {
           client.shutdown()
           oldHistory?.close()
         }
+        let item = DispatchWorkItem { [weak self] in
+          guard let self, self.pendingRetiredCleanups.removeValue(forKey: id) != nil else { return }
+          cleanup()
+        }
+        self.pendingRetiredCleanups[id] = (item, cleanup)
+        self.sessionQueue.asyncAfter(
+          deadline: .now() + GeminiLiveClient.retiredUsageGraceSeconds, execute: item)
       } else {
         previous.client?.shutdown()
         oldHistory?.close()
@@ -743,6 +755,12 @@ public final class DictationEngine {
       self.pendingFallbackTimer?.cancel()
       self.pendingTurnDeadline?.cancel()
       self.pendingProgressNotice?.cancel()
+      let cleanups = Array(self.pendingRetiredCleanups.values)
+      self.pendingRetiredCleanups.removeAll()
+      for entry in cleanups {
+        entry.workItem.cancel()
+        entry.cleanup()
+      }
       self.liveClient?.shutdown()
       self.releaseTurnAudio()
       self.history?.close()
@@ -861,7 +879,8 @@ public final class DictationEngine {
     // the same instant that decides whether the "Getting ready" pill is even scheduled.
     let micWasWarm = audioCapture.isEngineRunning
     // The app in front now is where the text is meant to go; it is compared again right
-    // before the paste.
+    // before the paste. Keep key-down strictly synchronous with NSWorkspace (no AX IPC on main,
+    // and no delayed retargeting that could redirect to an accessory panel opened after key-down).
     pendingTurn = TurnContext(
       turnID: generation,
       target: NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
@@ -2179,11 +2198,6 @@ public final class DictationEngine {
         }
       }
     }
-    // Every restorable paste waits for this turn's snapshot, including late AX fallback.
-    if config.restoreClipboard, !isHeadless, clipboardReadiness == nil, !insertDirectly {
-      resumeWithPreparedClipboard(declinedInsertMs: declinedInsertMs)
-      return
-    }
     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       Log.warn("AI", "Received empty transcription from Gemini.")
@@ -2238,6 +2252,11 @@ public final class DictationEngine {
       DispatchQueue.main.async { [weak self] in self?.scheduleMicIdleRelease() }
       return
     }
+    // Every restorable paste waits for this turn's snapshot, including late AX fallback.
+    if config.restoreClipboard, !isHeadless, clipboardReadiness == nil, !insertDirectly {
+      resumeWithPreparedClipboard(declinedInsertMs: declinedInsertMs)
+      return
+    }
 
     // Deterministic wrong->right enforcement (client-side guarantee on top of boost bias).
     let text: String
@@ -2285,6 +2304,10 @@ public final class DictationEngine {
       deliveryError =
         reason + (config.historyEnabled ? " Text saved in history." : " Nothing pasted.")
     } else if isSecureInputActive() {
+      if config.restoreClipboard, clipboardReadiness == nil {
+        resumeWithPreparedClipboard(declinedInsertMs: 0)
+        return
+      }
       let copyStart = ProcessInfo.processInfo.systemUptime
       if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
@@ -2297,6 +2320,10 @@ public final class DictationEngine {
     } else if turnCopyOnlyRequested {
       // Escape landed after the transcript: the user did not want it in this field, but the
       // words are paid for, so they stay on the clipboard.
+      if config.restoreClipboard, clipboardReadiness == nil {
+        resumeWithPreparedClipboard(declinedInsertMs: 0)
+        return
+      }
       let copyStart = ProcessInfo.processInfo.systemUptime
       if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
@@ -2308,6 +2335,10 @@ public final class DictationEngine {
     } else if !isAccessibilityTrusted() {
       // Accessibility revoked while running: the synthesized Cmd+V would be silently
       // dropped by the system, losing the dictation. Copy instead and say why.
+      if config.restoreClipboard, clipboardReadiness == nil {
+        resumeWithPreparedClipboard(declinedInsertMs: 0)
+        return
+      }
       let copyStart = ProcessInfo.processInfo.systemUptime
       if !clipboard.copyOnly(text, config.trailingSpace) {
         deliveryError = "Clipboard write failed. Text not copied."
@@ -2323,6 +2354,10 @@ public final class DictationEngine {
       let frontPID = frontmostApps.verifiedProcessIdentifier()
 
       if targetPID == nil || targetPID != frontPID {
+        if config.restoreClipboard, clipboardReadiness == nil {
+          resumeWithPreparedClipboard(declinedInsertMs: 0)
+          return
+        }
         let copyStart = ProcessInfo.processInfo.systemUptime
         if !clipboard.copyOnly(text, config.trailingSpace) {
           deliveryError = "Clipboard write failed. Text not copied."

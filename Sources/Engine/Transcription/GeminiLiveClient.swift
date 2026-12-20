@@ -849,12 +849,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   static func closeReasonCategory(_ reason: String) -> String {
     let lowered = reason.lowercased()
     if lowered.isEmpty { return "none" }
-    if mentionsKeyRejection(lowered) { return "key" }
     if ["quota", "rate limit", "resource_exhausted", "resource exhausted"].contains(where: {
       lowered.contains($0)
     }) {
       return "quota"
     }
+    if lowered == "internal"
+      || ["unavailable", "overloaded", "internal error", "internal server"].contains(where: {
+        lowered.contains($0)
+      })
+    {
+      return "transient"
+    }
+    if mentionsKeyRejection(lowered) { return "key" }
     if lowered.contains("inactiv") { return "inactivity" }
     if ["deadline", "timeout", "timed out", "idle"].contains(where: { lowered.contains($0) }) {
       return "timeout"
@@ -888,8 +895,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   private func recordCloseLocked(code: Int, reason: Data?) {
     let text = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
     lastCloseCode = code
-    lastCloseIndicatedRejection = Self.mentionsKeyRejection(text)
-    lastCloseReasonCategory = Self.closeReasonCategory(text)
+    let category = Self.closeReasonCategory(text)
+    lastCloseReasonCategory = category
+    lastCloseIndicatedRejection = category == "key"
   }
 
   private static func mentionsKeyRejection(_ reason: String) -> Bool {
@@ -975,18 +983,18 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     if let errorObj = json["error"] as? [String: Any] {
       let message = (errorObj["message"] as? String) ?? "Unknown server error"
       serverErrorMessage = message
-      lastCloseReasonCategory = Self.closeReasonCategory(message)
-      if Self.mentionsKeyRejection(message) { lastCloseIndicatedRejection = true }
-      if sessionEstablishedAt == 0 {
-        // A service outage or throttling says nothing about the submitted configuration.
-        let code = errorObj["code"] as? Int ?? 0
-        let status = errorObj["status"] as? String ?? ""
-        let transient =
-          [408, 429].contains(code) || (500...599).contains(code)
-          || ["UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"].contains(status)
-        if transient {
-          lastCloseReasonCategory = "transient"
-        } else {
+      let code = errorObj["code"] as? Int ?? 0
+      let status = errorObj["status"] as? String ?? ""
+      let transient =
+        [408, 429].contains(code) || (500...599).contains(code)
+        || ["UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"].contains(status)
+      if transient {
+        lastCloseReasonCategory = "transient"
+      } else {
+        let category = Self.closeReasonCategory(message)
+        lastCloseReasonCategory = category
+        if category == "key" { lastCloseIndicatedRejection = true }
+        if sessionEstablishedAt == 0 {
           setupErrorReceived = true
         }
       }
@@ -1146,6 +1154,9 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
           } else if isUserSpeech {
             // A speculative interim after a final means more content is still
             // streaming - the final we saw wasn't the last one.
+            if usesHybridVad && (!committedTranscript.isEmpty || lastPostCommitFinalTime != nil) {
+              speechAwaitsFinal = true
+            }
             self.lastPostCommitFinalTime = nil
           }
           quietRescheduleElapsedSinceCommit = now - self.turnCommitTime

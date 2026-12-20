@@ -139,10 +139,15 @@ enum HarnessSettings {
     _ path: String, owner: [String: String],
     environmentPath: String? = ProcessInfo.processInfo.environment["HISTORY_DB"]
   ) -> Bool {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Reject SQLite URI filenames outright: SQLite resolves file: URIs directly and can bypass
+    // filesystem path and inode checks.
+    if trimmed.isEmpty || trimmed.lowercased().hasPrefix("file:") { return true }
     func resolved(_ path: String) -> URL {
-      URL(fileURLWithPath: NSString(string: path).expandingTildeInPath).resolvingSymlinksInPath()
+      URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        .standardizedFileURL.resolvingSymlinksInPath()
     }
-    let file = resolved(path)
+    let file = resolved(trimmed)
     let support = resolved("~/Library/Application Support/Tok")
     if file.path.lowercased().hasPrefix(support.path.lowercased() + "/") { return true }
     // Symlink resolution alone cannot distinguish a fixture from a hard link.

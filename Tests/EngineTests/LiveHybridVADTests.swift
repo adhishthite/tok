@@ -344,6 +344,25 @@ final class LiveHybridVADTests: XCTestCase {
     XCTAssertEqual((error as NSError).code, -4)
   }
 
+  func testPostFinalInterimReArmsSpeechAwaitsFinal() {
+    let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
+    defer { client.shutdown() }
+    client.startNewTurn()
+    say(client)
+    let commit = commit(client)
+    // First post-commit final clears speechAwaitsFinal; a second segment's interim must re-arm it.
+    client.fixtureMessage(["inputTranscription": ["text": "First clause."]])
+    client.fixtureMessage(["interimInputTranscription": ["text": "second"]])
+    let quiet = expectation(description: "interim quiet window elapsed")
+    client.settleQueue.asyncAfter(deadline: .now() + 0.75) { quiet.fulfill() }
+    wait(for: [quiet], timeout: 2)
+    XCTAssertNil(commit.outcome(), "speculative interim after a final must not settle early")
+    client.recoveryForceSettleAge()
+    wait(for: [commit.done], timeout: 2)
+    guard case .failure(let error)? = commit.outcome() else { return XCTFail("expected fallback") }
+    XCTAssertEqual((error as NSError).code, -4)
+  }
+
   func testASmartEditAfterAPauseReplacesTheEarlierText() {
     let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
     client.startNewTurn()

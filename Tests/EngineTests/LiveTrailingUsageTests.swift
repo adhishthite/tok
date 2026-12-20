@@ -223,6 +223,28 @@ final class LiveTrailingUsageTests: XCTestCase {
     XCTAssertEqual(old.socketStateAtKeydown.state, "closed")
   }
 
+  func testStopFlushesPendingRetiredCleanupImmediately() throws {
+    let engine = committedEngine()
+    let old = try XCTUnwrap(engine.liveClient)
+    let history = try XCTUnwrap(engine.history)
+    let epoch = old.fixtureConnectionID
+    answerLive(engine)
+    var changed = engine.config
+    changed.chunkMs += 10
+    changed.enableLiveWebSocket = false
+    engine.applyLiveConfiguration(changed)
+    engine.sessionQueue.sync {}
+    // Stopping before the 0.75 s grace window closes the retired client and old history at once.
+    var trailingReported = false
+    old.onTrailingUsageUpdate = { _, _, _ in trailingReported = true }
+    engine.stop()
+    engine.sessionQueue.sync {}
+    old.fixtureServerMessage(usage(1_000, 100), epoch: epoch)
+    XCTAssertEqual(old.socketStateAtKeydown.state, "closed")
+    XCTAssertFalse(trailingReported)
+    history.queue.sync { XCTAssertNil(history.db) }
+  }
+
   func testUsageAfterTheRowIsRecordedReplacesItsEstimate() throws {
     let engine = committedEngine()
     let history = try XCTUnwrap(engine.history)

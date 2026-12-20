@@ -26,6 +26,11 @@ final class HarnessSafetyTests: XCTestCase {
     }
     XCTAssertFalse(
       HarnessSettings.isAppHistory(fixture.path, owner: owner, environmentPath: override.path))
+    for uri in ["file:\(saved.path)", "FILE://\(saved.path)", "file:\(fixture.path)", "", "   "] {
+      XCTAssertTrue(
+        HarnessSettings.isAppHistory(uri, owner: owner, environmentPath: override.path),
+        "SQLite URI or blank path must be refused: \(uri)")
+    }
   }
 
   func testRejectsEmptyAndDuplicateArms() throws {
