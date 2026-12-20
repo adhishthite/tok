@@ -104,6 +104,99 @@ import XCTest
     XCTAssertFalse(hud.isTicking)
   }
 
+  func testDrawableTimeoutRetriesAndRemovesFallbackOnSuccess() async throws {
+    guard let pipeline = HUDRenderer.pipeline else { throw XCTSkip("Metal unavailable") }
+    final class DrawProbe: @unchecked Sendable {
+      private let lock = NSLock()
+      private var attempts = 0
+      let secondAttemptGate = DispatchSemaphore(value: 0)
+      var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempts
+      }
+      func draw() -> Bool {
+        let attempt: Int
+        lock.lock()
+        attempts += 1
+        attempt = attempts
+        lock.unlock()
+        if attempt == 1 { return false }
+        _ = secondAttemptGate.wait(timeout: .now() + 2)
+        return true
+      }
+    }
+    let probe = DrawProbe()
+    let hud = FloatingHUD(reduceMotion: { true }, increaseContrast: { true })
+    defer {
+      probe.secondAttemptGate.signal()
+      hud.renderer.cancelPending()
+      hud.hostPanel.orderOut(nil)
+    }
+    hud.showListening()
+    let fallbackPlate = try XCTUnwrap(hud.renderer.layer?.sublayers?.first)
+    XCTAssertFalse(fallbackPlate is CAMetalLayer)
+    hud.renderer.drawFrame = { _, _, _ in probe.draw() }
+    hud.installPipeline(pipeline)
+    let expected = try XCTUnwrap(hud.renderer.lastFrame)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while probe.count < 2 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertEqual(probe.count, 2, "stationary HUD should retry after drawable timeout")
+    XCTAssertTrue(fallbackPlate.superlayer === hud.renderer.layer)
+    XCTAssertEqual(fallbackPlate.frame, hud.pillWrapper.frame)
+    XCTAssertEqual(fallbackPlate.backgroundColor?.alpha, 1)
+    XCTAssertNil(hud.renderer.lastSubmittedFrame)
+    probe.secondAttemptGate.signal()
+    while (hud.renderer.lastSubmittedFrame != expected || fallbackPlate.superlayer != nil)
+      && ContinuousClock.now < deadline
+    {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertEqual(hud.renderer.lastSubmittedFrame, expected)
+    XCTAssertNil(fallbackPlate.superlayer)
+  }
+
+  func testCancelPendingInvalidatesScheduledDrawableRetry() async throws {
+    guard let pipeline = HUDRenderer.pipeline else { throw XCTSkip("Metal unavailable") }
+    final class DrawProbe: @unchecked Sendable {
+      private let lock = NSLock()
+      private var attempts = 0
+      var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempts
+      }
+      func recordFailure() -> Bool {
+        lock.lock()
+        attempts += 1
+        lock.unlock()
+        return false
+      }
+    }
+    let probe = DrawProbe()
+    let hud = FloatingHUD(reduceMotion: { true }, increaseContrast: { true })
+    defer {
+      hud.renderer.cancelPending()
+      hud.hostPanel.orderOut(nil)
+    }
+    hud.showListening()
+    let fallbackPlate = try XCTUnwrap(hud.renderer.layer?.sublayers?.first)
+    hud.renderer.drawFrame = { _, _, _ in probe.recordFailure() }
+    hud.installPipeline(pipeline)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while probe.count < 1 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertEqual(probe.count, 1)
+    hud.renderer.cancelPending()
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(probe.count, 1, "cancelPending must suppress scheduled retries")
+    XCTAssertNil(hud.renderer.lastFrame)
+    XCTAssertTrue(fallbackPlate.superlayer === hud.renderer.layer)
+  }
+
   func testRetargetAndScreenChangesReplaceActiveDisplayLink() throws {
     let screens = NotificationCenter()
     let hud = FloatingHUD(reduceMotion: { false }, screenNotifications: screens)

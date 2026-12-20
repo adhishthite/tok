@@ -204,4 +204,63 @@ final class HistoryStoreRetiredColumnsTests: XCTestCase {
     sqlite3_exec(reader, "COMMIT", nil, nil, nil)
     XCTAssertTrue(SQLiteConnection.checkpoint(database))
   }
+
+  func testClearWithBlockedReaderRetriesCheckpointAndTruncatesWAL() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var config = EngineConfiguration()
+    config.historyDbPath = directory.appendingPathComponent("history.db").path
+    let marker = "blocked-wal-secret-marker-9c4e"
+    let writer = HistoryStore(config: config)
+    writer.record(Self.turn(marker))
+    writer.queue.sync {}
+    writer.close()
+
+    let dbURL = URL(fileURLWithPath: config.historyDbPath)
+    let walURL = URL(fileURLWithPath: config.historyDbPath + "-wal")
+    XCTAssertNotNil(try Data(contentsOf: dbURL).range(of: Data(marker.utf8)))
+
+    var reader: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(config.historyDbPath, &reader), SQLITE_OK)
+    defer { sqlite3_close(reader) }
+    XCTAssertEqual(
+      sqlite3_exec(reader, "BEGIN; SELECT count(*) FROM transcriptions", nil, nil, nil), SQLITE_OK)
+
+    let repository = HistoryRepository(path: config.historyDbPath)
+    try await repository.clear()
+    XCTAssertTrue(repository.needsSecureCheckpoint)
+    let remaining = try await repository.count()
+    XCTAssertEqual(remaining, 0)
+    XCTAssertTrue(repository.needsSecureCheckpoint)
+
+    XCTAssertEqual(sqlite3_exec(reader, "COMMIT", nil, nil, nil), SQLITE_OK)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while repository.needsSecureCheckpoint && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    XCTAssertFalse(repository.needsSecureCheckpoint)
+    if let walBytes = try? Data(contentsOf: walURL) {
+      XCTAssertEqual(walBytes.count, 0, "WAL must be truncated after secure checkpoint retry")
+      XCTAssertNil(walBytes.range(of: Data(marker.utf8)))
+    }
+    XCTAssertNil(try Data(contentsOf: dbURL).range(of: Data(marker.utf8)))
+  }
+
+  func testNonBlockingSecureCheckpointRestoresInstanceBusyTimeout() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dbPath = directory.appendingPathComponent("history.db").path
+    let customTimeout: Int32 = 750
+    let connection = SQLiteConnection(path: dbPath, busyTimeoutMs: customTimeout)
+    defer { connection.close(checkpoint: nil) }
+    let db = try XCTUnwrap(try connection.open(create: true, readOnlyAllowed: false))
+    connection.noteSecureCheckpointResult(false)
+    XCTAssertTrue(connection.retryPendingSecureCheckpoint(nonBlocking: true))
+
+    var statement: OpaquePointer?
+    XCTAssertEqual(sqlite3_prepare_v2(db, "PRAGMA busy_timeout;", -1, &statement, nil), SQLITE_OK)
+    defer { sqlite3_finalize(statement) }
+    XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+    XCTAssertEqual(sqlite3_column_int(statement, 0), customTimeout)
+  }
 }

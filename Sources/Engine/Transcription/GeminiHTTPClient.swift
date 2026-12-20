@@ -110,7 +110,16 @@ final class CancellableRequest {
   var cancelled = false
   private var task: URLSessionTask?
   var retry: DispatchWorkItem?
+  private var children: [CancellableRequest] = []
   var isCancelled: Bool { lock.withLock { cancelled } }
+  func attach(_ child: CancellableRequest) {
+    guard child !== self else { return }
+    let stop = lock.withLock {
+      if !cancelled { children.append(child) }
+      return cancelled
+    }
+    if stop { child.cancel() }
+  }
   func start(_ task: URLSessionTask) {
     let stop = lock.withLock {
       if !cancelled { self.task = task }
@@ -136,13 +145,19 @@ final class CancellableRequest {
   func completedTask() { clear(cancel: false) }
   func cancel() { clear(cancel: true) }
   private func clear(cancel: Bool) {
-    let (active, timer) = lock.withLock {
+    let (active, timer, attached) = lock.withLock {
       if cancel { cancelled = true }
-      defer { (task, retry) = (nil, nil) }
-      return (task, retry)
+      defer {
+        (task, retry) = (nil, nil)
+        children.removeAll()
+      }
+      return (task, retry, children)
     }
     timer?.cancel()
-    if cancel { active?.cancel() }
+    if cancel {
+      active?.cancel()
+      for child in attached { child.cancel() }
+    }
   }
 }
 
@@ -268,14 +283,14 @@ struct GeminiRestClient {
   @discardableResult static func transcribe(
     audio: Audio, apiKey: String, model: String, languageCodes: [String] = [],
     customVocabulary: [String] = [], smartTranscription: Bool = false, isRetry: Bool = false,
+    scope: CancellableRequest = CancellableRequest(),
     completion: @escaping Completion
   ) -> CancellableRequest {
-    let request = CancellableRequest()
     perform(
       audio: audio, apiKey: apiKey, model: model, languageCodes: languageCodes,
       customVocabulary: customVocabulary, smartTranscription: smartTranscription, isRetry: isRetry,
-      scope: request, completion: completion)
-    return request
+      scope: scope, completion: completion)
+    return scope
   }
   static func perform(
     audio: Audio, apiKey: String, model: String, languageCodes: [String] = [],
@@ -302,6 +317,7 @@ struct GeminiRestClient {
         audio: audio, model: model, languageCodes: languageCodes,
         customVocabulary: customVocabulary, smartTranscription: smartTranscription)
     else { return completion(.failure(tokError(-3, "Failed to serialize REST JSON."))) }
+    guard !scope.isCancelled else { return }
     let request = GeminiHTTPClient.makeRequest(
       url: url, method: "POST", apiKey: apiKey, timeout: 10.0, contentType: "application/json",
       httpBody: body)

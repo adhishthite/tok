@@ -258,6 +258,168 @@ final class AudioCaptureEngineTests: XCTestCase {
     XCTAssertEqual(Int(consumerDropped), producerDropped)
   }
 
+  func testTapRingBufferWakeSourceDrainsReliablyAcrossRepeatedBursts() throws {
+    let format = try XCTUnwrap(
+      AVAudioFormat(
+        commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
+    let ring = try XCTUnwrap(TapRingBuffer(format: format, frameCapacity: 256, slotCount: 8))
+    let consumer = DispatchQueue(label: "tok.tests.ring.wakesource.consumer")
+    let producer = DispatchQueue(label: "tok.tests.ring.wakesource.producer")
+    let wakeSource = DispatchSource.makeUserDataOrSource(queue: consumer)
+    defer { wakeSource.cancel() }
+
+    let total = 500
+    let done = expectation(description: "Wake source drained all items without missed wakeups")
+    let stateLock = NSLock()
+    var accepted = 0
+    var producerDropped = 0
+    var received: [Int] = []
+    var consumerDropped: UInt64 = 0
+    var fulfilled = false
+
+    let finishIfReady: () -> Void = {
+      stateLock.lock()
+      let shouldFulfill =
+        !fulfilled
+        && accepted + producerDropped == total
+        && received.count + Int(consumerDropped) == total
+      if shouldFulfill { fulfilled = true }
+      stateLock.unlock()
+      if shouldFulfill { done.fulfill() }
+    }
+
+    wakeSource.setEventHandler {
+      ring.drain(
+        handler: { buf, _ in
+          let value = Int(buf.floatChannelData![0][0])
+          stateLock.lock()
+          received.append(value)
+          stateLock.unlock()
+        },
+        onDropped: { count in
+          stateLock.lock()
+          consumerDropped += count
+          stateLock.unlock()
+        })
+      finishIfReady()
+    }
+    wakeSource.resume()
+
+    let buffers = try (1...total).map {
+      try makePCMBuffer(format: format, frameCount: 16, fill: Float($0))
+    }
+
+    producer.async {
+      for (index, buffer) in buffers.enumerated() {
+        switch ring.push(buffer: buffer, capturedAt: TimeInterval(index)) {
+        case .pushed(let shouldWake):
+          stateLock.lock()
+          accepted += 1
+          stateLock.unlock()
+          if shouldWake { wakeSource.or(data: 1) }
+        case .dropped(let shouldWake):
+          stateLock.lock()
+          producerDropped += 1
+          stateLock.unlock()
+          if shouldWake { wakeSource.or(data: 1) }
+        case .closed:
+          break
+        }
+        // Vary cadence across idle and busy windows to stress the wakeup handshake.
+        if index % 7 == 0 { usleep(100) } else if index % 3 == 0 { sched_yield() }
+      }
+      finishIfReady()
+    }
+
+    wait(for: [done], timeout: 5)
+    XCTAssertEqual(received.count, accepted)
+    XCTAssertEqual(received, received.sorted())
+    XCTAssertEqual(Int(consumerDropped), producerDropped)
+  }
+
+  func testBuffersCapturedBeforeRecordingStartTimeAreDroppedWithZeroPreRoll() {
+    let capture = AudioCaptureEngine(preRollMs: 0, chunkMs: 20, silenceFlushMs: 0)
+    capture.lifecycle = MicrophoneLifecycle(
+      rebuild: { true }, stop: {}, running: { true }, interrupted: { _ in })
+    capture.lifecycle.start()
+    capture.lifecycle.queue.sync {
+      capture.lifecycle.receivedBufferOnQueue(
+        generation: capture.lifecycle.generation, at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    var streamed: [Data] = []
+    capture.onAudioChunk = { streamed.append($0) }
+
+    // Block audioProcessingQueue to simulate a buffer captured before key-down that arrives late.
+    let gate = DispatchSemaphore(value: 0)
+    let entered = expectation(description: "processing queue blocked")
+    capture.audioProcessingQueue.async {
+      entered.fulfill()
+      _ = gate.wait(timeout: .now() + 2)
+    }
+    wait(for: [entered], timeout: 1)
+
+    let capturedBeforeStart = ProcessInfo.processInfo.systemUptime
+    usleep(2000)
+    XCTAssertTrue(capture.startRecording())
+    let stale = [Int16](repeating: 12_000, count: 320)
+    capture.audioProcessingQueue.async {
+      stale.withUnsafeBufferPointer { capture.receive($0, capturedAt: capturedBeforeStart) }
+    }
+    gate.signal()
+    capture.audioProcessingQueue.sync {}
+
+    let emptyResult = capture.stopRecording(
+      gracePeriodMs: 0, minTrailMs: 0, maxTrailMs: 0, silenceThresholdDb: -40)
+    XCTAssertEqual(emptyResult.pcmData.count, 0)
+    XCTAssertEqual(emptyResult.capturedBytes, 0)
+    XCTAssertEqual(emptyResult.speechFrames, 0)
+    XCTAssertTrue(streamed.isEmpty)
+
+    // Post-key-down samples (>= recordingStartTime) are recorded and streamed normally.
+    capture.audioProcessingQueue.sync {
+      capture.startRecordingOnQueue()
+      let start = capture.recordingStartTime
+      let atStart = [Int16](repeating: 6_000, count: 320)
+      let afterStart = [Int16](repeating: 7_000, count: 320)
+      stale.withUnsafeBufferPointer { capture.receive($0, capturedAt: start - 0.01) }
+      atStart.withUnsafeBufferPointer { capture.receive($0, capturedAt: start) }
+      afterStart.withUnsafeBufferPointer { capture.receive($0, capturedAt: start + 0.02) }
+    }
+    let result = capture.stopRecording(
+      gracePeriodMs: 0, minTrailMs: 0, maxTrailMs: 0, silenceThresholdDb: -40)
+    let expectedAtStart = [Int16](repeating: 6_000, count: 320).withUnsafeBytes { Data($0) }
+    let expectedAfterStart = [Int16](repeating: 7_000, count: 320).withUnsafeBytes { Data($0) }
+    XCTAssertEqual(result.capturedBytes, 1280)
+    XCTAssertEqual(result.speechFrames, 2)
+    XCTAssertEqual(streamed, [expectedAtStart, expectedAfterStart])
+  }
+
+  func testPreRollWindowAcceptsInFlightBufferWithinConfiguredPreRollAndDropsOlder() {
+    let capture = AudioCaptureEngine(preRollMs: 200, chunkMs: 20, silenceFlushMs: 0)
+    var streamed: [Data] = []
+    capture.onAudioChunk = { streamed.append($0) }
+
+    let tooOld = [Int16](repeating: 12_000, count: 320)
+    let insidePreRoll = [Int16](repeating: 5_000, count: 320)
+    let afterStart = [Int16](repeating: 7_000, count: 320)
+    capture.audioProcessingQueue.sync {
+      capture.startRecordingOnQueue()
+      let start = capture.recordingStartTime
+      tooOld.withUnsafeBufferPointer { capture.receive($0, capturedAt: start - 0.25) }
+      insidePreRoll.withUnsafeBufferPointer { capture.receive($0, capturedAt: start - 0.05) }
+      afterStart.withUnsafeBufferPointer { capture.receive($0, capturedAt: start + 0.02) }
+    }
+
+    let result = capture.stopRecording(
+      gracePeriodMs: 0, minTrailMs: 0, maxTrailMs: 0, silenceThresholdDb: -40)
+    let expectedPreRoll = insidePreRoll.withUnsafeBytes { Data($0) }
+    let expectedAfter = afterStart.withUnsafeBytes { Data($0) }
+    XCTAssertEqual(result.capturedBytes, 1280)
+    XCTAssertEqual(result.speechFrames, 2)
+    XCTAssertEqual(streamed, [expectedPreRoll, expectedAfter])
+  }
+
   func testChunkDataIndependenceAcrossMultipleFlushes() {
     // 20 ms chunks (640 bytes = 320 samples).
     let capture = AudioCaptureEngine(preRollMs: 0, chunkMs: 20, silenceFlushMs: 0)
@@ -585,6 +747,12 @@ final class AudioCaptureEngineTests: XCTestCase {
         }
       }
     }
+    func setSettledVolume(_ newValue: Float32) {
+      lock.withLock {
+        stale = nil
+        level = (newValue * steps).rounded() / steps
+      }
+    }
     var hal: AudioDucker.HAL {
       AudioDucker.HAL(
         defaultOutputDevice: { 42 }, volumeElements: { _ in [0] },
@@ -601,19 +769,36 @@ final class AudioCaptureEngineTests: XCTestCase {
     }
   }
 
+  @discardableResult
+  private func waitUntil(
+    timeout: TimeInterval = 2.0,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ condition: () -> Bool
+  ) -> Bool {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    while !condition() {
+      if ProcessInfo.processInfo.systemUptime >= deadline {
+        XCTFail("Timed out waiting for condition after \(timeout)s", file: file, line: line)
+        return false
+      }
+      usleep(200)
+    }
+    return true
+  }
+
   func testDuckingRestoresOutputsWithSteppedVolume() {
     for lateReads in [false, true] {
-      // A late driver hides the rounded level, so a coarse step cannot be told from a change.
-      for steps: Float32 in lateReads ? [64] : [16, 32, 64] {
+      for steps: Float32 in [16, 32, 64] {
         for start: Float32 in [0.9, 0.8, 0.55, 0.3] {
           let output = SteppedOutput(steps: steps, level: start, lateReads: lateReads)
           let original = output.volume
-          let ducker = AudioDucker(hal: output.hal)
+          let ducker = AudioDucker(hal: output.hal, confirmationDelay: 0.001)
           ducker.duck(toFraction: 0.27)
-          while !ducker.isDucked { usleep(200) }
           let label = "steps=\(steps) start=\(start) late=\(lateReads)"
+          guard waitUntil({ ducker.isDucked }) else { return }
           XCTAssertLessThan(output.volume, original, label)
-          XCTAssertTrue(ducker.restoreAndWait(timeout: 1))
+          XCTAssertTrue(ducker.restoreAndWait(timeout: 1), label)
           XCTAssertEqual(output.volume, original, accuracy: 0.0001, label)
         }
       }
@@ -624,10 +809,56 @@ final class AudioCaptureEngineTests: XCTestCase {
     let output = SteppedOutput(steps: 64, level: 0.75)
     let ducker = AudioDucker(hal: output.hal)
     ducker.duck(toFraction: 0.27)
-    while !ducker.isDucked { usleep(200) }
+    guard waitUntil({ ducker.isDucked }) else { return }
     let changed = output.volume + 1 / 64
     output.volume = changed
     XCTAssertTrue(ducker.restoreAndWait(timeout: 1))
     XCTAssertEqual(output.volume, changed, "one step of a 64-step output is the user's choice")
+  }
+
+  func testAVolumeChangeDuringTheTurnIsKeptOnLateReadSteppedOutput() {
+    let output = SteppedOutput(steps: 16, level: 0.55, lateReads: true)
+    let ducker = AudioDucker(hal: output.hal, confirmationDelay: 0.001)
+    ducker.duck(toFraction: 0.27)
+    guard waitUntil({ ducker.isDucked }) else { return }
+    let changed = output.volume + 1 / 16
+    output.setSettledVolume(changed)
+    XCTAssertTrue(ducker.restoreAndWait(timeout: 1))
+    XCTAssertEqual(output.volume, changed, accuracy: 0.0001)
+  }
+
+  func testRestoreDuringConfirmationWaitStillRestoresLateSteppedOutput() {
+    let output = SteppedOutput(steps: 16, level: 0.55, lateReads: true)
+    let original = output.volume
+    let stateLock = NSLock()
+    var readCount = 0
+    let confirmEntered = expectation(description: "confirmation re-read started")
+    let gate = DispatchSemaphore(value: 0)
+    let baseHAL = output.hal
+    let hal = AudioDucker.HAL(
+      defaultOutputDevice: baseHAL.defaultOutputDevice,
+      volumeElements: baseHAL.volumeElements,
+      readVolume: { device, element in
+        stateLock.lock()
+        readCount += 1
+        let count = readCount
+        stateLock.unlock()
+        if count == 3 {
+          // 1: initial read, 2: stale immediate read-back, 3: confirmation re-read.
+          confirmEntered.fulfill()
+          _ = gate.wait(timeout: .now() + 2)
+        }
+        return baseHAL.readVolume(device, element)
+      },
+      writeVolume: baseHAL.writeVolume)
+
+    let ducker = AudioDucker(hal: hal, confirmationDelay: 0.001)
+    ducker.duck(toFraction: 0.27)
+    wait(for: [confirmEntered], timeout: 2)
+    ducker.restore()
+    gate.signal()
+    XCTAssertTrue(ducker.restoreAndWait(timeout: 2))
+    XCTAssertFalse(ducker.isDucked)
+    XCTAssertEqual(output.volume, original, accuracy: 0.0001)
   }
 }

@@ -382,4 +382,127 @@ final class TurnArbiterTests: XCTestCase {
     XCTAssertEqual(kinds, events)
     XCTAssertEqual(client.socketStateAtKeydown.state, "closed")
   }
+
+  func testCancelledScopePreventsRestRequestAndPropagatesToChildren() {
+    // Cancelling before GeminiRestClient.perform never starts a network request.
+    let cancelledScope = CancellableRequest()
+    cancelledScope.cancel()
+    let returned = GeminiRestClient.transcribe(
+      audio: (Data([0, 1, 2, 3]), "audio/wav"), apiKey: "fixture-key",
+      model: "gemini-fixture-flash", scope: cancelledScope
+    ) { _ in
+      XCTFail("cancelled scope must not complete or start a request")
+    }
+    XCTAssertTrue(returned === cancelledScope)
+    XCTAssertTrue(cancelledScope.isCancelled)
+
+    // Cancelling a parent scope cancels attached children, and late children cancel immediately.
+    let parent = CancellableRequest()
+    let child = CancellableRequest()
+    parent.attach(parent)
+    parent.attach(child)
+    XCTAssertFalse(child.isCancelled)
+    parent.cancel()
+    XCTAssertTrue(child.isCancelled)
+    let lateChild = CancellableRequest()
+    parent.attach(lateChild)
+    XCTAssertTrue(lateChild.isCancelled)
+
+    // Cancelling during injected restTranscribe handoff cancels the child synchronously on restQueue.
+    let (engine, _) = makeEngine(live: false)
+    defer { engine.stop() }
+    let request = CancellableRequest()
+    engine.restTranscribe = { _, _ in
+      engine.sessionQueue.sync { engine.cancelTurn(source: "escape") }
+      return request
+    }
+    engine.audioCapture.fixtureSpokenCapture(seconds: 1)
+    engine.processingLock.withLock { engine.isProcessing = true }
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+    engine.restQueue.sync {}
+    XCTAssertTrue(request.isCancelled)
+    engine.sessionQueue.sync { XCTAssertNil(engine.pendingRestRequest) }
+  }
+
+  func testProductionRestPathUsesGateAsScopeAndSkipsUploadOnCancel() {
+    let (engine, recorder) = makeEngine(live: false)
+    defer { engine.stop() }
+    engine.restTranscribe = nil
+    let held = DispatchSemaphore(value: 0)
+    engine.restQueue.async { held.wait() }
+    engine.audioCapture.fixtureSpokenCapture(seconds: 1)
+    engine.processingLock.withLock { engine.isProcessing = true }
+    var gate: CancellableRequest?
+    engine.sessionQueue.sync {
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+      gate = engine.pendingRestRequest
+      XCTAssertNotNil(gate)
+      engine.cancelTurn(source: "escape")
+    }
+    XCTAssertTrue(gate?.isCancelled == true)
+    held.signal()
+    engine.drainRest()
+    XCTAssertEqual(outcomes(recorder), ["cancelled"])
+    engine.sessionQueue.sync { XCTAssertNil(engine.pendingRestRequest) }
+  }
+
+  func testStaleRejectedTurnDoesNotOverwriteNewListeningTurn() {
+    for silent in [false, true] {
+      let (engine, recorder) = makeEngine(live: false)
+      defer { engine.stop() }
+      var delayedUI: (() -> Void)?
+      engine.scheduleRejectedTurnUI = { delayedUI = $0 }
+
+      // Turn 1 starts at generation 1 and is rejected before its UI callback executes.
+      engine.captureGeneration = 1
+      engine.sessionQueue.sync {
+        engine.turn = TurnContext(
+          turnID: 1, target: nil, configuration: engine.config, settings: engine.hot,
+          liveClient: nil, keyDownUptime: ProcessInfo.processInfo.systemUptime)
+        engine.audioCapture.fixtureRejectedCapture(silent: silent)
+        engine.processingLock.withLock { engine.isProcessing = true }
+        engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+      }
+      XCTAssertNotNil(delayedUI)
+      XCTAssertFalse(engine.processingLock.withLock { engine.isProcessing })
+
+      // Turn 2 starts synchronously on a warm mic, advancing captureGeneration and emitting .listening.
+      engine.captureGeneration = 2
+      engine.delegate?.engineDidEmit(.listening(lockAfter: nil))
+      let eventsBefore = recorder.events.count
+
+      delayedUI?()
+
+      let emittedAfter = Array(recorder.events.dropFirst(eventsBefore))
+      XCTAssertTrue(
+        emittedAfter.isEmpty,
+        "stale rejected turn (silent=\(silent)) must not emit over a new listening turn: \(emittedAfter)"
+      )
+    }
+
+    // Matching generation still emits the rejection event.
+    let (engine, recorder) = makeEngine(live: false)
+    defer { engine.stop() }
+    var delayedUI: (() -> Void)?
+    engine.scheduleRejectedTurnUI = { delayedUI = $0 }
+    engine.captureGeneration = 3
+    engine.sessionQueue.sync {
+      engine.turn = TurnContext(
+        turnID: 3, target: nil, configuration: engine.config, settings: engine.hot,
+        liveClient: nil, keyDownUptime: ProcessInfo.processInfo.systemUptime)
+      engine.audioCapture.fixtureRejectedCapture(silent: false)
+      engine.processingLock.withLock { engine.isProcessing = true }
+      engine.runTurnPipeline(keyUpTime: ProcessInfo.processInfo.systemUptime)
+    }
+    let eventsBefore = recorder.events.count
+    delayedUI?()
+    let emittedAfter = Array(recorder.events.dropFirst(eventsBefore))
+    if case .hidden = emittedAfter.first {
+      // Expected (.hidden may be followed by .microphoneReleased from scheduleMicIdleRelease).
+    } else {
+      XCTFail("expected .hidden first for matching generation, got \(emittedAfter)")
+    }
+  }
 }

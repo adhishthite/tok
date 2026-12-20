@@ -104,12 +104,12 @@ final class TapRingBuffer: @unchecked Sendable {
       slot.byteSizes[i] = srcSize
     }
     (slot.frameLength, slot.capturedAt) = (frames, capturedAt)
-    writeIndex.store(w &+ 1, ordering: .releasing)
+    writeIndex.store(w &+ 1, ordering: .sequentiallyConsistent)
     // SeqCst pairs with drain()'s SeqCst clear/recheck so no wakeup is lost on ARM64.
     return .pushed(shouldWake: !wakeupPending.exchange(true, ordering: .sequentiallyConsistent))
   }
   private func recordDrop() -> PushResult {
-    droppedCount.add(1, ordering: .releasing)
+    droppedCount.add(1, ordering: .sequentiallyConsistent)
     return .dropped(shouldWake: !wakeupPending.exchange(true, ordering: .sequentiallyConsistent))
   }
   /// Consumer-only (serial processing queue). Drains one snapshot of published slots and drops.
@@ -201,6 +201,7 @@ final class AudioCaptureEngine {
   private var audioConverter: AVAudioConverter?
   private var reusableOutputBuffer: AVAudioPCMBuffer?
   private var activeTapRing: TapRingBuffer?
+  private var activeTapWakeSource: DispatchSourceUserDataOr?
   private let targetFormat: AVAudioFormat
   let audioProcessingQueue = DispatchQueue(
     label: "com.adhishthite.tok.audioProcessing", qos: .userInteractive)
@@ -271,6 +272,7 @@ final class AudioCaptureEngine {
   private var deferred: [Chunk]?
   private var chunkTurnEpoch: UInt64 = 0
   var preRollRing: PreRollRing
+  private let preRollSeconds: TimeInterval
   private var preRollBytesInTurn = 0
   private var preRollFrameCountInTurn = 0
   // Streaming chunk accumulator, kept uniquely referenced so removeAll(keepingCapacity:) never
@@ -339,6 +341,7 @@ final class AudioCaptureEngine {
     self.targetFormat = AVAudioFormat(
       commonFormat: .pcmFormatInt16, sampleRate: 16000.0, channels: 1, interleaved: true)!
     self.preRollRing = PreRollRing(capacity: max(0, preRollMs * 16))
+    self.preRollSeconds = Double(max(0, preRollMs)) / 1000.0
     let chunkTarget = Self.chunkBytes(milliseconds: chunkMs)
     self.streamingChunkTargetBytes = chunkTarget
     self.silenceFlushBytes = Self.silenceBytes(milliseconds: silenceFlushMs)
@@ -373,20 +376,18 @@ final class AudioCaptureEngine {
   }
   deinit {
     for observer in notificationObservers { NotificationCenter.default.removeObserver(observer) }
+    activeTapWakeSource?.cancel()
+    activeTapWakeSource = nil
   }
   private func installTap(
-    on inputNode: AVAudioInputNode, format: AVAudioFormat, ring: TapRingBuffer
+    on inputNode: AVAudioInputNode, format: AVAudioFormat, ring: TapRingBuffer,
+    wakeSource: DispatchSourceUserDataOr
   ) {
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
       let capturedAt = ProcessInfo.processInfo.systemUptime
-      let result = ring.push(buffer: buffer, capturedAt: capturedAt)
-      switch result {
+      switch ring.push(buffer: buffer, capturedAt: capturedAt) {
       case .pushed(let shouldWake), .dropped(let shouldWake):
-        guard shouldWake, let self else { return }
-        self.audioProcessingQueue.async { [weak self] in
-          guard let self, self.activeTapRing === ring else { return }
-          self.drainTapRing(ring, loopUntilEmpty: true)
-        }
+        if shouldWake { wakeSource.or(data: 1) }
       case .closed: return
       }
     }
@@ -443,6 +444,8 @@ final class AudioCaptureEngine {
     // Close the ring before clearing on audioProcessingQueue so late tap callbacks return cleanly.
     audioProcessingQueue.sync {
       activeTapRing?.close()
+      activeTapWakeSource?.cancel()
+      activeTapWakeSource = nil
       lock.lock()
       bufferEpoch &+= 1
       chunkTurnEpoch &+= 1
@@ -472,19 +475,35 @@ final class AudioCaptureEngine {
       Log.warn("MIC", "Microphone buffer allocation failed; recovery will retry.")
       return false
     }
-    audioProcessingQueue.sync {
+    let wakeSource = audioProcessingQueue.sync {
+      let source = DispatchSource.makeUserDataOrSource(queue: audioProcessingQueue)
+      source.setEventHandler { [weak self] in
+        guard let self, self.activeTapRing === ring else { return }
+        self.drainTapRing(ring, loopUntilEmpty: true)
+      }
+      source.resume()
       self.activeTapRing?.close()
+      self.activeTapWakeSource?.cancel()
       self.activeTapRing = ring
+      self.activeTapWakeSource = source
       self.audioConverter = converter
+      return source
     }
-    installTap(on: inputNode, format: inputFormat, ring: ring)
+    installTap(on: inputNode, format: inputFormat, ring: ring, wakeSource: wakeSource)
     tapInstalled = true
     audioEngine.prepare()
     do {
       try audioEngine.start()
       return true
     } catch {
-      ring.close()
+      audioProcessingQueue.sync {
+        ring.close()
+        if self.activeTapRing === ring {
+          self.activeTapWakeSource?.cancel()
+          self.activeTapWakeSource = nil
+          self.activeTapRing = nil
+        }
+      }
       Log.warn("MIC", "Microphone start failed; recovery will retry.")
       return false
     }
@@ -583,7 +602,9 @@ final class AudioCaptureEngine {
     guard status != .error, error == nil else { return discardFailedBuffer() }
     if outputBuffer.frameLength > 0, let int16Pointer = outputBuffer.int16ChannelData?[0] {
       healthDelivery.submit((generation, capturedAt))
-      receive(UnsafeBufferPointer(start: int16Pointer, count: Int(outputBuffer.frameLength)))
+      receive(
+        UnsafeBufferPointer(start: int16Pointer, count: Int(outputBuffer.frameLength)),
+        capturedAt: capturedAt)
     }
   }
   private func takeChunkLocked() -> Chunk? {
@@ -594,11 +615,12 @@ final class AudioCaptureEngine {
     guard analyzer.drainChunkPeak() > 0 else { return nil }
     return (pendingChunkBuffer.withUnsafeBytes { Data($0) }, levels)
   }
-  func receive(_ samples: UnsafeBufferPointer<Int16>) {
+  func receive(_ samples: UnsafeBufferPointer<Int16>, capturedAt: TimeInterval? = nil) {
     var chunk: Chunk?
     var meter: (db: Double, elapsed: Double, kb: Double, count: Int)?
     lock.withLock {
       guard isRecording else { return preRollRing.append(samples) }
+      if let capturedAt, capturedAt < recordingStartTime - preRollSeconds { return }
       guard !turnInterrupted else { return }
       let bytes = UnsafeRawBufferPointer(samples)
       let count = appendRecording(bytes)

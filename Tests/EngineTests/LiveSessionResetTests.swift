@@ -933,6 +933,50 @@ final class LiveSessionResetTests: XCTestCase {
     client.shutdown()
   }
 
+  func testConversationalInputThenOutputTranscriptionDoesNotConcatenate() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage(["inputTranscription": ["text": "send it"]])
+    let audio = ["inlineData": ["mimeType": "audio/pcm", "data": "AAAA"]]
+    client.fixtureMessage([
+      "modelTurn": ["parts": [audio]],
+      "outputTranscription": ["text": "Send it."],
+      "turnComplete": true,
+    ])
+    XCTAssertEqual(delivered, "Send it.")
+    client.shutdown()
+  }
+
+  func testConversationalLateInputTranscriptionDoesNotOverwriteOutputTranscription() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var updates: [String] = []
+    client.onLiveTextUpdate = { updates.append($0) }
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage(["outputTranscription": ["text": "Send it."]])
+    client.fixtureMessage(["inputTranscription": ["text": "send it"], "turnComplete": true])
+    XCTAssertEqual(delivered, "Send it.")
+    XCTAssertEqual(updates, ["Send it."])
+    client.shutdown()
+  }
+
+  func testConversationalSameFrameInputAndOutputTranscriptionUsesOutput() {
+    let (client, _) = offlineClient(model: Self.conversationalModel)
+    client.fixtureOpen()
+    var delivered: String?
+    client.fixtureCompletion { if case .success(let value) = $0 { delivered = value.text } }
+    client.fixtureMessage([
+      "inputTranscription": ["text": "send it"],
+      "outputTranscription": ["text": "Send it."],
+      "turnComplete": true,
+    ])
+    XCTAssertEqual(delivered, "Send it.")
+    client.shutdown()
+  }
+
   // MARK: Standby prewarmed SMART socket
 
   private func standbyClient() -> (
@@ -1281,5 +1325,49 @@ final class LiveSessionResetTests: XCTestCase {
       tasks += connects().map(\.task)
     }
     assertCloses(tasks)
+  }
+
+  func testRapidConsecutiveSmartCompletionsEvictOldRetiredSocketAndCapAtTwo() {
+    let (client, standbyB, connects, _, _) = openTurnWithStandby()
+    let socketA = connects()[0].task
+    let epochA = connectionID(client)
+    client.fixtureServerMessage(["setupComplete": [:]], epoch: standbyB.epoch)
+
+    func liveSocketCount() -> Int {
+      client.lock.withLock {
+        (client.webSocketTask != nil ? 1 : 0) + client.retiredSessions.count
+          + (client.standby != nil ? 1 : 0)
+      }
+    }
+
+    // Complete turn 1: A is retired, standby B is promoted to primary.
+    finishTurnOne(client)
+    XCTAssertTrue(client.webSocketTask === standbyB.task)
+    XCTAssertEqual(client.retiredSessions.count, 1)
+    XCTAssertNotNil(client.retiredSessions[epochA])
+    XCTAssertEqual(liveSocketCount(), 2)
+
+    // Before A's 750 ms grace expires, start and complete turn 2: B is retired, C is dialed.
+    let epochB = connectionID(client)
+    client.startNewTurn()
+    XCTAssertEqual(connects().count, 2, "no standby while A is retired")
+    client.fixtureDrainWrites()
+    client.fixtureCompletion { _ in }
+    client.fixtureMessage(["inputTranscription": ["text": "Turn two."], "turnComplete": true])
+    client.settleQueue.sync {}
+
+    XCTAssertEqual(connects().count, 3)
+    XCTAssertTrue(client.webSocketTask === connects()[2].task)
+    XCTAssertEqual(client.retiredSessions.count, 1, "at most one retired socket stays open")
+    XCTAssertNil(client.retiredSessions[epochA], "socket A must be evicted")
+    XCTAssertNotNil(client.retiredSessions[epochB], "only socket B stays retired")
+    XCTAssertLessThanOrEqual(liveSocketCount(), 2)
+    assertCloses([socketA])
+
+    // A stale expiry callback for A must not touch B.
+    client.expireRetiredSession(epoch: epochA)
+    XCTAssertEqual(client.retiredSessions.count, 1)
+    XCTAssertNotNil(client.retiredSessions[epochB])
+    client.shutdown()
   }
 }

@@ -89,7 +89,7 @@ public final class DictationEngine: @unchecked Sendable {
   /// False after a refused key-down, whose key-up must not paste the previous buffer again.
   private var captureActive = false
   private var capturePending = false
-  private var captureGeneration: UInt64 = 0
+  var captureGeneration: UInt64 = 0
   private var pendingTurn: TurnContext
   /// The hold outlasted HOLD_TO_LOCK: its release is ignored and the next key-down finishes.
   private var turnLocked = false
@@ -418,7 +418,13 @@ public final class DictationEngine: @unchecked Sendable {
     powerObservers.removeAll()
     hotkeyManager?.stop()
     audioCapture.stopEngine()
-    if terminating { AudioDucker.shared.restoreAndWait() } else { AudioDucker.shared.restore() }
+    if terminating {
+      AudioDucker.shared.restoreAndWait()
+      TextInjector.flushOnTermination(timeout: 0.5)
+    } else {
+      AudioDucker.shared.restore()
+    }
+    let done = terminating ? DispatchSemaphore(value: 0) : nil
     sessionQueue.async { [self] in
       retireTurn()
       for entry in pendingRetiredCleanups.values {
@@ -429,7 +435,9 @@ public final class DictationEngine: @unchecked Sendable {
       liveClient?.shutdown()
       releaseTurnAudio()
       history?.close()
+      done?.signal()
     }
+    if let done { _ = done.wait(timeout: .now() + 0.5) }
   }
 
   // MARK: - Microphone release (main thread)
@@ -695,7 +703,7 @@ public final class DictationEngine: @unchecked Sendable {
     lastKeyUpTime = handlerTime
     // Busy from this instant: a re-press during the drain would reuse the buffers being finalized.
     processingLock.withLock { isProcessing = true }
-    emitOnMain(.processing)
+    emitOnMain(.processing, forGeneration: context.turnID)
     onSession { $0.finalizeTurn(context) }
   }
 
@@ -737,7 +745,10 @@ public final class DictationEngine: @unchecked Sendable {
   private func finishAtLimit(_ finish: String) {
     turnLocked = false
     handleKeyUp(finish: finish)
-    if isBusy { emitOnMain(.processingStatus("Time limit reached, finishing")) }
+    if isBusy {
+      emitOnMain(
+        .processingStatus("Time limit reached, finishing"), forGeneration: captureGeneration)
+    }
   }
 
   // MARK: - Finishing a capture (sessionQueue)
@@ -822,12 +833,14 @@ public final class DictationEngine: @unchecked Sendable {
   }
 
   private func rejectTurn(showing event: EngineEvent) {
+    let generation = turn.turnID
     turn.liveClient?.abandonTurn()
     releaseTurnAudio()
     processingLock.withLock { isProcessing = false }
     scheduleRejectedTurnUI { [weak self] in
-      self?.emit(event)
-      self?.scheduleMicIdleRelease()
+      guard let self else { return }
+      if self.captureGeneration == generation { self.emit(event) }
+      self.scheduleMicIdleRelease()
     }
   }
 
@@ -847,7 +860,9 @@ public final class DictationEngine: @unchecked Sendable {
       $0.settleAtDeadline(turnId: turnId, duration: capture.duration)
     }
     arm(\.pendingProgressNotice, after: 1.5, on: sessionQueue) { engine in
-      if engine.isOpen(turnId) { engine.emitOnMain(.processingStatus("Still working")) }
+      if engine.isOpen(turnId) {
+        engine.emitOnMain(.processingStatus("Still working"), forGeneration: engine.turn.turnID)
+      }
     }
     let size = "\(capture.chunkCount) chunks, \(capture.pcmData.count / 1024) KB"
     Log.info(
@@ -969,12 +984,15 @@ public final class DictationEngine: @unchecked Sendable {
   ) {
     guard isOpen(turnId) else { return }
     if backupRoute { evidence.hedgeFired = true }
-    if backupRoute, !isRetry { emitOnMain(.processingStatus("Using backup route")) }
+    if backupRoute, !isRetry {
+      emitOnMain(.processingStatus("Using backup route"), forGeneration: turn.turnID)
+    }
     if isRetry { (restResent, restTerminal, restReturnedEmpty) = (true, false, false) }
     let start = restAttemptStart ?? Self.now
     restAttemptStart = start
     let (pcm, encoded) = (turnPCM ?? Data(), turnRestAudio)
-    let transcribe = restTranscribe ?? Self.restCall(turn.configuration)
+    let injectedTranscribe = restTranscribe
+    let configuration = turn.configuration
     // Exists before restQueue starts, so a cancel that lands first keeps the audio on this Mac.
     let gate = CancellableRequest()
     pendingRestRequest = gate
@@ -983,11 +1001,18 @@ public final class DictationEngine: @unchecked Sendable {
       let audio = encoded ?? Self.encodeForRest(pcm)
       self?.onSession { if $0.isOpen(turnId) { $0.turnRestAudio = audio } }
       guard !gate.isCancelled else { return }
-      let request = transcribe(audio) { result in
+      let completion: (RestResult) -> Void = { result in
         self?.onSession {
           $0.handleRestResult(
             result, turnId: turnId, start: start, reason: reason, backupRoute: backupRoute)
         }
+      }
+      let request: CancellableRequest
+      if let injectedTranscribe {
+        request = injectedTranscribe(audio, completion)
+        gate.attach(request)
+      } else {
+        request = Self.restCall(configuration, scope: gate)(audio, completion)
       }
       guard let self else { return request.cancel() }
       self.sessionQueue.async {
@@ -1001,12 +1026,14 @@ public final class DictationEngine: @unchecked Sendable {
     }
   }
 
-  private static func restCall(_ config: EngineConfiguration) -> RestTranscribe {
+  private static func restCall(_ config: EngineConfiguration, scope: CancellableRequest)
+    -> RestTranscribe
+  {
     { audio, completion in
       GeminiRestClient.transcribe(
         audio: audio, apiKey: config.geminiApiKey, model: config.geminiModel,
         languageCodes: config.languageCodes, customVocabulary: config.recognitionVocabulary,
-        smartTranscription: config.smartTranscription, completion: completion)
+        smartTranscription: config.smartTranscription, scope: scope, completion: completion)
     }
   }
 
@@ -1097,15 +1124,16 @@ public final class DictationEngine: @unchecked Sendable {
       cancelledWhileFinalizing = true
       audioCapture.cancelTrailingCapture()
       turn.liveClient?.abandonTurn()
-      return emitOnMain(.cancelled)
+      return emitOnMain(.cancelled, forGeneration: turn.turnID)
     }
+    let generation = turn.turnID
     retireTurn()
     (wsCommitInFlight, wsTerminal, restTerminal) = (false, true, true)
     turn.liveClient?.abandonTurn()
     recordCancelledTurn()
     releaseTurnAudio()
     endBusy { engine in
-      engine.emit(.cancelled)
+      if engine.captureGeneration == generation { engine.emit(.cancelled) }
       // A cancelled turn earns no warm hold, even when its capture already armed one.
       engine.releaseOnDemandMicrophone()
     }
@@ -1175,7 +1203,7 @@ public final class DictationEngine: @unchecked Sendable {
     _ outcome: String, route: String, showing message: String, _ audioSeconds: Double?,
     error: String? = nil
   ) {
-    emitOnMain(.failure(message))
+    emitOnMain(.failure(message), forGeneration: turn.turnID)
     var record = makeRecord(outcome)
     (record.transport, record.audioSeconds, record.error) = (route, audioSeconds, error)
     record.totalMs = Self.ms(since: turn.releaseUptime)
@@ -1191,7 +1219,8 @@ public final class DictationEngine: @unchecked Sendable {
       return Log.warn("MIC", "3 consecutive no-speech turns - check the selected input device.")
     }
     Log.error("MIC", Self.microphoneOff)
-    emitOnMain(.failure("Microphone access lost. Check System Settings."))
+    emitOnMain(
+      .failure("Microphone access lost. Check System Settings."), forGeneration: turn.turnID)
   }
 
   private static func hudMessage(for error: Error) -> String {
@@ -1245,7 +1274,7 @@ public final class DictationEngine: @unchecked Sendable {
     let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       Log.warn("AI", "Received empty transcription from Gemini.")
-      emitOnMain(.failure(Self.noSpeechMessage))
+      emitOnMain(.failure(Self.noSpeechMessage), forGeneration: turn.turnID)
       recordTurn(makeRecord("empty", result: result))
       return endBusy()
     }
@@ -1364,7 +1393,8 @@ public final class DictationEngine: @unchecked Sendable {
       report = DeliveryReport(latencyMs: copy.latencyMs)
       switch copy.outcome {
       case .copied: report.copied = reason
-      case .clipboardUnavailable: report.error = clipboardError(.timedOut)
+      case .clipboardUnavailable:
+        report.error = config.restoreClipboard ? clipboardError(.timedOut) : clipboardChangedError()
       default: report.error = "Clipboard write failed. Text not copied."
       }
     } else if let pid {
@@ -1380,6 +1410,11 @@ public final class DictationEngine: @unchecked Sendable {
   private func clipboardError(_ readiness: ClipboardReadiness) -> String {
     let reason = readiness == .timedOut ? "Clipboard busy." : "Clipboard item can’t be restored."
     return reason
+      + (turn.configuration.historyEnabled ? " Text saved in history." : " Nothing pasted.")
+  }
+
+  private func clipboardChangedError() -> String {
+    "Clipboard changed."
       + (turn.configuration.historyEnabled ? " Text saved in history." : " Nothing pasted.")
   }
 
@@ -1409,7 +1444,8 @@ public final class DictationEngine: @unchecked Sendable {
         isSecureInputActive()
         ? .secureInput
         : !isAccessibilityTrusted() ? .accessibilityRevoked : .focusChanged
-    case .clipboardUnavailable: report.error = clipboardError(.timedOut)
+    case .clipboardUnavailable:
+      report.error = config.restoreClipboard ? clipboardError(.timedOut) : clipboardChangedError()
     case .dispatchCancelled: report.error = "Dictation stopped. Text not copied."
     case .failed: report.error = "Paste failed. Text not pasted."
     }
@@ -1509,6 +1545,12 @@ public final class DictationEngine: @unchecked Sendable {
 
   private func emit(_ event: EngineEvent) { delegate?.engineDidEmit(event) }
   private func emitOnMain(_ event: EngineEvent) { onMain { $0.emit(event) } }
+  private func emitOnMain(_ event: EngineEvent, forGeneration generation: UInt64) {
+    onMain { engine in
+      guard engine.captureGeneration == generation else { return }
+      engine.emit(event)
+    }
+  }
   private func onMain(_ work: @escaping (DictationEngine) -> Void) {
     DispatchQueue.main.async { [weak self] in if let self { work(self) } }
   }

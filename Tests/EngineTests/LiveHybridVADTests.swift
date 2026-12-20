@@ -397,6 +397,123 @@ final class LiveHybridVADTests: XCTestCase {
     client.shutdown()
   }
 
+  func testEarlierSegmentFinalDuringBlockedAudioWriteDoesNotSettleEarly() {
+    let probe = LiveWriteProbe()
+    let client = GeminiLiveClient(
+      apiKey: "fixture-key", model: "gemini-transcribe-live-1", smartTranscription: true,
+      vadMode: "hybrid", endpointAligned: true)
+    client.connectTransport = { _, _ in }
+    client.writeTransport = { _, text, completion in probe.accept(text, completion) }
+    client.connect()
+    client.recoveryReady()
+    client.startNewTurn()
+
+    // First speech chunk completes normally.
+    say(client)
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 1)
+    probe.finish(0)
+    client.recoveryDrain()
+
+    // Second speech chunk stays blocked in flight when commitTurn runs.
+    say(client)
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 2)
+
+    let done = expectation(description: "commit waits for final segment")
+    let lock = NSLock()
+    var outcome: Outcome?
+    client.commitTurn { value in
+      lock.lock()
+      XCTAssertNil(outcome, "a turn settles once")
+      outcome = value
+      lock.unlock()
+      done.fulfill()
+    }
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 2, "audioStreamEnd waits behind the blocked audio write")
+
+    // An earlier segment final and turnComplete arrive before final audio is sent.
+    client.fixtureMessage(["inputTranscription": ["text": "first words"], "turnComplete": true])
+
+    // Unblock audio 2 and complete the queued audioStreamEnd frame.
+    probe.finish(1)
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 3)
+    XCTAssertTrue(probe.sent[2].contains("audioStreamEnd"))
+    probe.finish(2)
+    client.recoveryDrain()
+
+    let afterWrites: Outcome? = lock.withLock { outcome }
+    XCTAssertNil(afterWrites, "must not settle early with only the earlier segment")
+
+    client.fixtureMessage([
+      "inputTranscription": ["text": "first words and final words"], "turnComplete": true,
+    ])
+    wait(for: [done], timeout: 2)
+    XCTAssertEqual(text(lock.withLock { outcome }), "first words and final words")
+    XCTAssertEqual(client.lastSettlePath, "server_turn_complete")
+    client.shutdown()
+  }
+
+  func testPreTerminalFinalWithNoUnsentSpeechSettlesImmediatelyOnCommit() {
+    let probe = LiveWriteProbe()
+    let client = GeminiLiveClient(
+      apiKey: "fixture-key", model: "gemini-transcribe-live-1", smartTranscription: true,
+      vadMode: "hybrid", endpointAligned: true)
+    client.connectTransport = { _, _ in }
+    client.writeTransport = { _, text, completion in probe.accept(text, completion) }
+    client.connect()
+    client.recoveryReady()
+    client.startNewTurn()
+
+    // Speech and initial trailing pause both complete before commit.
+    say(client)
+    client.recoveryDrain()
+    probe.finish(0)
+    client.recoveryDrain()
+    pause(client, milliseconds: 500)
+    client.recoveryDrain()
+    probe.finish(1)
+    client.recoveryDrain()
+
+    // A final trailing silence chunk stays in flight when commitTurn runs.
+    pause(client, milliseconds: 200)
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 3)
+
+    let done = expectation(description: "commit settles immediately on pre-terminal final")
+    let lock = NSLock()
+    var outcome: Outcome?
+    client.commitTurn { value in
+      lock.lock()
+      XCTAssertNil(outcome, "a turn settles once")
+      outcome = value
+      lock.unlock()
+      done.fulfill()
+    }
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 3, "audioStreamEnd waits behind the silence write")
+
+    // Final covering all spoken audio arrives before audioStreamEnd goes in flight.
+    client.fixtureMessage([
+      "inputTranscription": ["text": "All spoken words."], "turnComplete": true,
+    ])
+
+    // Unblock trailing silence and complete audioStreamEnd; must settle immediately without timeout.
+    probe.finish(2)
+    client.recoveryDrain()
+    XCTAssertEqual(probe.sent.count, 4)
+    XCTAssertTrue(probe.sent[3].contains("audioStreamEnd"))
+    probe.finish(3)
+    client.recoveryDrain()
+
+    wait(for: [done], timeout: 0.5)
+    XCTAssertEqual(text(lock.withLock { outcome }), "All spoken words.")
+    XCTAssertEqual(client.lastSettlePath, "pre_release_final")
+    client.shutdown()
+  }
+
   func testStateFromOneTurnDoesNotCarryIntoTheNext() {
     let client = readyClient(LiveWriteProbe(), vadMode: "hybrid", smart: false)
     client.startNewTurn()

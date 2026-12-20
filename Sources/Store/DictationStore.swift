@@ -277,16 +277,24 @@ final class DictationStore: DictationEngineDelegate {
   }
 
   func stop(terminating: Bool = false) {
+    let wasActive = dictationActive
     hud?.hide()
     engine?.stop(terminating: terminating)
     engine = nil
+    finishDictationIfEnded(wasActive: wasActive)
   }
 
   func setPaused(_ paused: Bool) {
     isPaused = paused
     guard paused else { return refreshPermissions() }
+    let wasActive = dictationActive
     stop()
     status = .paused
+    finishDictationIfEnded(wasActive: wasActive)
+  }
+
+  private func finishDictationIfEnded(wasActive: Bool) {
+    if wasActive, !dictationActive { updates.dictationEnded() }
   }
 
   func refreshPermissions() {
@@ -301,9 +309,12 @@ final class DictationStore: DictationEngineDelegate {
           accessibility: permissions.accessibility, inputMonitoring: permissions.inputMonitoring,
           apiKey: settings.hasAPIKey))
     }
-    if engine != nil, !permissions.allGranted {
+    if !permissions.allGranted, engine != nil || dictationActive {
+      let wasActive = dictationActive
       stop()
-      return show(.setup, Self.permissionsMessage)
+      show(.setup, Self.permissionsMessage)
+      finishDictationIfEnded(wasActive: wasActive)
+      return
     }
     guard engine == nil, !isPaused else { return }
     if settings.loadError != nil { settings.load() }
@@ -464,7 +475,7 @@ final class DictationStore: DictationEngineDelegate {
     case .captureStarted: errorReset?.cancel()
     case .audioLevel: break
     }
-    if wasActive, !dictationActive { updates.dictationEnded() }
+    finishDictationIfEnded(wasActive: wasActive)
     applyPendingSettings()
   }
 

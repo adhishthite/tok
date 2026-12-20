@@ -64,6 +64,14 @@ enum Palette {
   private var activePipeline: MTLRenderPipelineState?
   var usesMetal: Bool { activePipeline != nil }
   private var submitting = false
+  private var hasPresentedMetal = false
+  private var renderGeneration: UInt64 = 0
+  private var retryCount = 0
+  private var retryWorkItem: DispatchWorkItem?
+  private static let maxDrawableRetries = 3
+  private static let drawableRetryDelay: TimeInterval = 0.016
+  var drawFrame: @Sendable (Uniforms, CAMetalLayer, MTLRenderPipelineState) -> Bool =
+    HUDRenderer.draw
   private(set) var lastFrame: Uniforms?
   private(set) var lastSubmittedFrame: Uniforms?
   private let metal = CAMetalLayer(), fallback = CALayer()
@@ -88,10 +96,27 @@ enum Palette {
     metal.isOpaque = false
     metal.presentsWithTransaction = false
     metal.allowsNextDrawableTimeout = true
-    layer?.replaceSublayer(fallback, with: metal)
+    hasPresentedMetal = false
+    // Keep fallback visible underneath until the first Metal presentation succeeds,
+    // while keeping CAMetalLayer at index 0.
+    layer?.insertSublayer(metal, at: 0)
   }
 
-  func cancelPending() { lastFrame = nil }
+  func cancelPending() {
+    lastFrame = nil
+    renderGeneration &+= 1
+    retryCount = 0
+    retryWorkItem?.cancel()
+    retryWorkItem = nil
+  }
+
+  private func updateFallback(_ geometry: HUDGeometry, base: CGFloat, tint: NSColor) {
+    fallback.frame = geometry.rect
+    fallback.cornerRadius = geometry.radius
+    fallback.backgroundColor = Palette.fallbackPlate.withAlphaComponent(base).cgColor
+    fallback.borderColor = tint.cgColor
+    fallback.borderWidth = 1
+  }
 
   static func packed(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat) -> SIMD4<UInt8> {
     func byte(_ value: CGFloat) -> UInt8 {
@@ -104,7 +129,7 @@ enum Palette {
   func render(_ geometry: HUDGeometry, state: HUDState) {
     let scale = window?.backingScaleFactor ?? 1
     guard bounds.width > 0, bounds.height > 0, scale > 0 else {
-      lastFrame = nil
+      cancelPending()
       return
     }
     let rect = geometry.rect
@@ -112,14 +137,10 @@ enum Palette {
       state == .success || state == .error ? state.color : Palette.listeningColor(at: phase * 0.072)
     let energy = state.recording ? 0.30 + 0.70 * audio : 0.55
     let base: CGFloat = opaquePlate ? 1 : (notch.width > 0 ? 0.97 : 0.80)
-    guard let pipeline = activePipeline else {
-      fallback.frame = rect
-      fallback.cornerRadius = geometry.radius
-      fallback.backgroundColor = Palette.fallbackPlate.withAlphaComponent(base).cgColor
-      fallback.borderColor = tint.cgColor
-      fallback.borderWidth = 1
-      return
+    if !hasPresentedMetal {
+      updateFallback(geometry, base: base, tint: tint)
     }
+    guard let pipeline = activePipeline else { return }
     let angle = state == .listening ? (phase * 0.6).truncatingRemainder(dividingBy: 1) : 0
     func packed(_ color: NSColor) -> SIMD4<UInt8> {
       let c = color.usingColorSpace(.displayP3) ?? Palette.accentLight
@@ -137,6 +158,9 @@ enum Palette {
         Float(energy), Float(base), state == .listening ? Float(audio) : -1, Float(angle)),
       tint: packed(tint), first: lobe(0), second: lobe(1), third: lobe(2))
     guard frame != lastFrame else { return }
+    retryWorkItem?.cancel()
+    retryWorkItem = nil
+    retryCount = 0
     lastFrame = frame
     if !submitting { submit(frame, pipeline: pipeline) }
   }
@@ -153,20 +177,49 @@ enum Palette {
       }
     }
     // Keep nextDrawable() off-main with single-flight coalescing so the latest tick wins.
+    let gen = renderGeneration
+    let drawFn = drawFrame
     submitting = true
     nonisolated(unsafe) let surface = metal
     DispatchQueue.global(qos: .userInteractive).async { [weak self] in
       let submitted = autoreleasepool {
-        Self.draw(frame, on: surface, pipeline: pipeline)
+        drawFn(frame, surface, pipeline)
       }
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.submitting = false
-        if submitted { self.lastSubmittedFrame = frame }
-        if let latest = self.lastFrame, latest != frame {
+        if submitted {
+          self.lastSubmittedFrame = frame
+          self.retryCount = 0
+          if !self.hasPresentedMetal {
+            self.hasPresentedMetal = true
+            self.fallback.removeFromSuperlayer()
+          }
+        }
+        if let latest = self.lastFrame,
+          latest != frame || (!submitted && gen != self.renderGeneration)
+        {
+          self.retryCount = 0
           self.submit(latest, pipeline: pipeline)
         } else if !submitted {
-          self.lastFrame = nil
+          if gen == self.renderGeneration, self.lastFrame == frame,
+            self.retryCount < Self.maxDrawableRetries
+          {
+            self.retryCount += 1
+            self.retryWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+              guard let self else { return }
+              self.retryWorkItem = nil
+              guard self.renderGeneration == gen, self.lastFrame == frame, !self.submitting,
+                let p = self.activePipeline
+              else { return }
+              self.submit(frame, pipeline: p)
+            }
+            self.retryWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.drawableRetryDelay, execute: item)
+          } else if gen == self.renderGeneration {
+            self.lastFrame = nil
+          }
         }
       }
     }

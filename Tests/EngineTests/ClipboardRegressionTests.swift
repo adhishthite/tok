@@ -145,7 +145,7 @@ final class ClipboardRegressionTests: XCTestCase {
           XCTAssertEqual(result.outcome, .dispatched)
           XCTAssertEqual(board.string(forType: .string), text)
         }
-        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(checks, 4)
         if externalCopy {
           board.clearContents()
           XCTAssertTrue(board.setString("other", forType: .string))
@@ -283,6 +283,159 @@ final class ClipboardRegressionTests: XCTestCase {
       changingPrep.take()?.contents == "new copy",
       "concurrent copy uses new contents rather than partial snapshot")
 
+  }
+
+  func testDeliveryRevokedAfterClipboardWriteCancelsKeyPostAndKeepsDictation() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    XCTAssertTrue(board.setString("original", forType: .string))
+    var postedEvents = 0
+    let keys = KeyPressDispatcher(pasteboard: board) { _ in postedEvents += 1 }
+    TextInjector.$keys.withValue(keys) {
+      TextInjector.prepareClipboard()
+      keys.preparation.queue.sync {}
+      var calls = 0
+      let result = TextInjector.inject(text: "dictation", completionSound: false) {
+        calls += 1
+        return calls == 1 ? .paste : .copy
+      }
+      XCTAssertEqual(calls, 2)
+      XCTAssertEqual(result.outcome, .copied)
+      XCTAssertEqual(postedEvents, 0)
+      XCTAssertEqual(board.string(forType: .string), "dictation")
+      let drained = expectation(description: "past the restoration deadline")
+      let delay = TextInjector.restoreDelay(forPayloadLength: "dictation".count)
+      keys.queue.asyncAfter(deadline: .now() + delay + 0.1) { drained.fulfill() }
+      wait(for: [drained], timeout: 2)
+      XCTAssertEqual(board.string(forType: .string), "dictation")
+    }
+  }
+
+  func testExternalClipboardOverwriteAfterWriteCancelsKeyPostAndPreservesExternal() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    XCTAssertTrue(board.setString("original", forType: .string))
+    var postedEvents = 0
+    let keys = KeyPressDispatcher(pasteboard: board) { _ in postedEvents += 1 }
+    TextInjector.$keys.withValue(keys) {
+      TextInjector.prepareClipboard()
+      keys.preparation.queue.sync {}
+      var calls = 0
+      let result = TextInjector.inject(text: "dictation", completionSound: false) {
+        calls += 1
+        if calls == 2 {
+          board.clearContents()
+          XCTAssertTrue(board.setString("external", forType: .string))
+        }
+        return .paste
+      }
+      XCTAssertEqual(calls, 2)
+      XCTAssertEqual(result.outcome, .dispatchCancelled)
+      XCTAssertEqual(postedEvents, 0)
+      XCTAssertEqual(board.string(forType: .string), "external")
+      let drained = expectation(description: "past the restoration deadline")
+      let delay = TextInjector.restoreDelay(forPayloadLength: "dictation".count)
+      keys.queue.asyncAfter(deadline: .now() + delay + 0.1) { drained.fulfill() }
+      wait(for: [drained], timeout: 2)
+      XCTAssertEqual(board.string(forType: .string), "external")
+    }
+  }
+
+  func testLateCancelAfterClipboardWriteCancelsKeyPostAndRestoresOriginal() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    XCTAssertTrue(board.setString("original", forType: .string))
+    var postedEvents = 0
+    let keys = KeyPressDispatcher(pasteboard: board) { _ in postedEvents += 1 }
+    TextInjector.$keys.withValue(keys) {
+      TextInjector.prepareClipboard()
+      keys.preparation.queue.sync {}
+      var calls = 0
+      let result = TextInjector.inject(text: "dictation", completionSound: false) {
+        calls += 1
+        return calls == 1 ? .paste : .cancel
+      }
+      XCTAssertEqual(calls, 2)
+      XCTAssertEqual(result.outcome, .dispatchCancelled)
+      XCTAssertEqual(postedEvents, 0)
+      XCTAssertEqual(board.string(forType: .string), "original")
+    }
+  }
+
+  func testFlushOnTerminationWaitsForKeyUpAndRestoresPendingClipboard() {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    XCTAssertTrue(board.setString("original", forType: .string))
+    let lock = NSLock()
+    var eventTypes: [CGEventType] = []
+    let keys = KeyPressDispatcher(pasteboard: board) { event in
+      lock.withLock { eventTypes.append(event.type) }
+    }
+    TextInjector.$keys.withValue(keys) {
+      TextInjector.prepareClipboard()
+      keys.preparation.queue.sync {}
+      let result = TextInjector.inject(text: "dictation", completionSound: false)
+      XCTAssertEqual(result.outcome, .dispatched)
+      XCTAssertEqual(board.string(forType: .string), "dictation")
+      TextInjector.flushOnTermination(timeout: 0.5)
+      let types = lock.withLock { eventTypes }
+      XCTAssertEqual(types, [.keyDown, .keyUp])
+      XCTAssertEqual(board.string(forType: .string), "original")
+    }
+  }
+
+  func testUnreadableRepresentationIsNotCachedWhileDeterministicSkipsAreCached() {
+    var version = 1
+    var reads = 0
+    let outcomes: [ClipboardSnapshotPolicy.Saved] = [
+      .skipped(reason: .unreadableRepresentation),
+      .captured([[.init(type: "public.utf8-plain-text", data: Data("recovered".utf8))]]),
+      .skipped(reason: .promisedFileFlavor),
+      .skipped(reason: .sizeLimitExceeded),
+    ]
+    let prep = ClipboardPreparation<ClipboardSnapshotPolicy.Saved>(
+      version: { version },
+      read: {
+        let index = reads
+        reads += 1
+        return outcomes[index]
+      },
+      isRestorable: { $0.isRestorable },
+      isCacheable: { $0.isCacheable }
+    )
+    func awaitResult() -> ClipboardReadiness? {
+      let done = expectation(description: "awaitPrepared")
+      var value: ClipboardReadiness?
+      prep.awaitPrepared(timeout: 1.0) { ready in
+        value = ready
+        done.fulfill()
+      }
+      wait(for: [done], timeout: 2.0)
+      return value
+    }
+    // Transient unreadable failure notifies .unavailable but is not cached.
+    XCTAssertEqual(awaitResult(), .unavailable)
+    XCTAssertEqual(reads, 1)
+    XCTAssertFalse(prep.hasReadySnapshot())
+    // Next await on the same version retries and succeeds when the provider recovers.
+    XCTAssertEqual(awaitResult(), .ready)
+    XCTAssertEqual(reads, 2)
+    XCTAssertTrue(prep.hasReadySnapshot())
+    // Deterministic skips stay cached for the same clipboard version.
+    version = 2
+    XCTAssertEqual(awaitResult(), .unavailable)
+    XCTAssertEqual(reads, 3)
+    XCTAssertEqual(awaitResult(), .unavailable)
+    XCTAssertEqual(reads, 3)
+    version = 3
+    XCTAssertEqual(awaitResult(), .unavailable)
+    XCTAssertEqual(reads, 4)
+    XCTAssertEqual(awaitResult(), .unavailable)
+    XCTAssertEqual(reads, 4)
   }
 
   func testRestoreDelayScalesToThreeSeconds() {

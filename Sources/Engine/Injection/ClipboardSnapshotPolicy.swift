@@ -23,6 +23,10 @@ enum ClipboardSnapshotPolicy {
       if case .skipped = self { return false }
       return true
     }
+    var isCacheable: Bool {
+      if case .skipped(reason: .unreadableRepresentation) = self { return false }
+      return true
+    }
   }
   static func isPromisedFileFlavor(_ rawType: String) -> Bool {
     let type = rawType.lowercased()

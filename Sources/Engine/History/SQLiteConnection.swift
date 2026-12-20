@@ -77,6 +77,7 @@ final class SQLiteConnection {
   private(set) var handle: OpaquePointer?
   private(set) var identity: SQLiteFileIdentity?
   private(set) var isReadOnly = false
+  private(set) var needsSecureCheckpoint = false
   private var sidecars: SQLiteFileSidecars?
   private var statementCache: [String: OpaquePointer] = [:]
   init(path: String, busyTimeoutMs: Int32 = defaultBusyTimeoutMs) {
@@ -200,18 +201,45 @@ final class SQLiteConnection {
   func close(checkpoint mode: Int32?) {
     finalizeStatements()
     if let db = handle {
-      if let mode {
+      if needsSecureCheckpoint, !isReadOnly {
+        if Self.checkpoint(db) {
+          sidecars = nil
+        } else {
+          Log.warn(
+            "HISTORY",
+            "Secure checkpoint still blocked on close; deleted content may remain in WAL.")
+        }
+      } else if let mode {
         sqlite3_wal_checkpoint_v2(db, nil, mode, nil, nil)
         sidecars = nil
       }
       sqlite3_close(db)
     }
+    needsSecureCheckpoint = false
     (handle, identity, isReadOnly) = (nil, nil, false)
+  }
+  func noteSecureCheckpointResult(_ succeeded: Bool) {
+    needsSecureCheckpoint = !succeeded
+  }
+  @discardableResult
+  func retryPendingSecureCheckpoint(nonBlocking: Bool = false) -> Bool {
+    guard needsSecureCheckpoint, let db = handle, !isReadOnly else {
+      return !needsSecureCheckpoint
+    }
+    let succeeded = Self.checkpoint(
+      db, nonBlocking: nonBlocking, restoreBusyTimeoutMs: busyTimeoutMs)
+    if succeeded { needsSecureCheckpoint = false }
+    return succeeded
   }
   /// Moves securely deleted pages out of the journal. Until it succeeds, the old content can
   /// remain readable in the WAL or in database pages the WAL has not overwritten.
   @discardableResult
-  static func checkpoint(_ db: OpaquePointer) -> Bool {
+  static func checkpoint(
+    _ db: OpaquePointer, nonBlocking: Bool = false,
+    restoreBusyTimeoutMs: Int32 = defaultBusyTimeoutMs
+  ) -> Bool {
+    if nonBlocking { sqlite3_busy_timeout(db, 0) }
+    defer { if nonBlocking { sqlite3_busy_timeout(db, restoreBusyTimeoutMs) } }
     let code = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
     if code != SQLITE_OK {
       Log.warn(
@@ -305,15 +333,16 @@ final class SQLiteConnection {
         ? HistoryRepositoryError.databaseUnavailable : HistoryRepositoryError.queryFailed
     }
   }
+  @discardableResult
   static func transaction(_ db: OpaquePointer, secure: Bool = false, _ body: () throws -> Void)
-    throws
+    throws -> Bool
   {
     if secure { sqlite3_exec(db, "PRAGMA secure_delete=ON", nil, nil, nil) }
     try exec(db, "BEGIN IMMEDIATE")
     defer { if sqlite3_get_autocommit(db) == 0 { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
     try body()
     try exec(db, "COMMIT")
-    if secure { checkpoint(db) }
+    return secure ? checkpoint(db) : true
   }
   static func withRetry(_ attempt: () -> Int32) -> Bool {
     for delay: UInt32 in [0, 50_000, 200_000] {

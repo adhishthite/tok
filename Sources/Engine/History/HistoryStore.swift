@@ -195,6 +195,8 @@ public final class HistoryStore {
 public final class HistoryRepository: @unchecked Sendable {
   private let connection: SQLiteConnection
   private let queue = DispatchQueue(label: "com.adhishthite.tok.history-query", qos: .userInitiated)
+  private var checkpointRetryScheduled = false
+  var needsSecureCheckpoint: Bool { queue.sync { connection.needsSecureCheckpoint } }
   public static let maxRows = 10_000
   public init(path: String) {
     connection = SQLiteConnection(path: HistoryStore.expand(path))
@@ -315,14 +317,30 @@ public final class HistoryRepository: @unchecked Sendable {
   private func mutate(_ body: @escaping (OpaquePointer) throws -> Void) async throws {
     try await access((), write: true) { db in
       do {
-        try SQLiteConnection.transaction(db, secure: true) { try body(db) }
+        let checkpointed = try SQLiteConnection.transaction(db, secure: true) { try body(db) }
         self.connection.captureSidecars()
+        self.connection.noteSecureCheckpointResult(checkpointed)
+        if !checkpointed {
+          self.scheduleSecureCheckpointRetry()
+        }
       } catch {
         if SQLiteConnection.isReadOnlyError(db) {
           self.connection.clearSidecarsIfUnchanged()
           self.connection.close(checkpoint: nil)
         }
         throw HistoryRepositoryError.queryFailed
+      }
+    }
+  }
+  private func scheduleSecureCheckpointRetry(remaining: Int = 15) {
+    guard !checkpointRetryScheduled, remaining > 0 else { return }
+    checkpointRetryScheduled = true
+    queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+      guard let self else { return }
+      self.checkpointRetryScheduled = false
+      guard self.connection.needsSecureCheckpoint else { return }
+      if !self.connection.retryPendingSecureCheckpoint(nonBlocking: true) {
+        self.scheduleSecureCheckpointRetry(remaining: remaining - 1)
       }
     }
   }
@@ -337,6 +355,9 @@ public final class HistoryRepository: @unchecked Sendable {
             do {
               let db = try self.connection.open(
                 create: false, readOnlyAllowed: !write, migrate: HistorySchema.migrate)
+              if self.connection.needsSecureCheckpoint {
+                _ = self.connection.retryPendingSecureCheckpoint(nonBlocking: true)
+              }
               return try db.map(body) ?? empty
             } catch SQLiteOpenError.migrationFailed(let error) {
               throw error

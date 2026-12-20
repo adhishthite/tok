@@ -16,6 +16,7 @@ final class ClipboardPreparation<Contents> {
   private let version: () -> Int
   private let read: () -> Contents?
   private let isRestorable: (Contents) -> Bool
+  private let isCacheable: (Contents) -> Bool
   private let lock = NSLock()
   private var prepared: Snapshot?
   private var request: UUID?
@@ -23,13 +24,15 @@ final class ClipboardPreparation<Contents> {
   init(
     version: @escaping () -> Int, read: @escaping () -> Contents?,
     queue: DispatchQueue = DispatchQueue(label: "tok.clipboard", qos: .userInitiated),
-    lifetime: TimeInterval = 60, isRestorable: @escaping (Contents) -> Bool = { _ in true }
+    lifetime: TimeInterval = 60, isRestorable: @escaping (Contents) -> Bool = { _ in true },
+    isCacheable: @escaping (Contents) -> Bool = { _ in true }
   ) {
     self.lifetime = lifetime
     self.version = version
     self.read = read
     self.queue = queue
     self.isRestorable = isRestorable
+    self.isCacheable = isCacheable
   }
   func hasReadySnapshot() -> Bool {
     guard let cached = lock.withLock({ prepared }) else { return false }
@@ -47,9 +50,10 @@ final class ClipboardPreparation<Contents> {
     Snapshot(version: version, contents: contents, expiresAt: .now() + lifetime)
   }
   private func replace(_ snapshot: Snapshot?, unless current: Int? = nil) {
+    let cacheable = snapshot.map { isCacheable($0.contents) } ?? false
     lock.lock()
     if let current, prepared?.version == current { return lock.unlock() }
-    finish(snapshot, fromPasteQueue: snapshot != nil)
+    finish(snapshot, cacheable: cacheable, fromPasteQueue: snapshot != nil)
   }
   func take() -> Snapshot? {
     lock.lock()
@@ -93,21 +97,24 @@ final class ClipboardPreparation<Contents> {
       let before = version()
       let contents = read()
       let stable = before == version()
+      let snapshot = stable ? contents.map { snapshot(version: before, contents: $0) } : nil
+      let cacheable = snapshot.map { isCacheable($0.contents) } ?? false
       lock.lock()
       guard token == request, stable || waiters.isEmpty else { continue }
-      return finish(stable ? contents.map { snapshot(version: before, contents: $0) } : nil)
+      return finish(snapshot, cacheable: cacheable)
     }
     lock.unlock()
   }
   // Consumes the lock. A callback may request another snapshot.
-  private func finish(_ snapshot: Snapshot?, fromPasteQueue: Bool = false) {
+  private func finish(_ snapshot: Snapshot?, cacheable: Bool, fromPasteQueue: Bool = false) {
     request = nil
-    prepared = snapshot
+    let cached = cacheable ? snapshot : nil
+    prepared = cached
     let callbacks = waiters.values
     waiters.removeAll()
     lock.unlock()
     // Evict even when the clipboard is idle. The timer must not retain the contents.
-    if let deadline = snapshot?.expiresAt {
+    if let deadline = cached?.expiresAt {
       DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) { [weak self] in
         guard let self else { return }
         self.lock.withLock {

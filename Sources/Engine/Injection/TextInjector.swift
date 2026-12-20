@@ -109,12 +109,26 @@ public struct TextInjector {
         return .failed
       }
       guard decision == .paste, let (down, up) = events else { return .copied }
+      let finalDecision = shouldDispatch()
+      let stillOwned = pb.changeCount == version
+      if !stillOwned {
+        // Another app overwrote the clipboard after our write.
+        return .dispatchCancelled
+      }
+      if finalDecision == .cancel {
+        if let previous { restore(previous.contents, version: version, keys: keys) }
+        return .dispatchCancelled
+      }
+      if finalDecision == .copy {
+        // Focus, permission, or secure input changed during the write while we still own it.
+        return .copied
+      }
       keys.press(down, up)
       if let previous {
-        keys.pendingRestoration = version
+        keys.pendingRestoration = (version: version, contents: previous.contents)
         keys.preparation.reuse(previous.contents, version: version)
         keys.queue.asyncAfter(deadline: .now() + restoreDelay(forPayloadLength: payload.count)) {
-          guard keys.pendingRestoration == version else { return }
+          guard keys.pendingRestoration?.version == version else { return }
           keys.pendingRestoration = nil
           restore(previous.contents, version: version, keys: keys)
         }
@@ -123,6 +137,16 @@ public struct TextInjector {
     }
     if outcome == .dispatched && completionSound { SoundManager.playCommitSound() }
     return result(outcome)
+  }
+  static func flushOnTermination(timeout: TimeInterval = 0.5) {
+    let keys = Self.keys
+    let keyUpWait = min(max(0, timeout), 0.1)
+    guard keys.keyUpGroup.wait(timeout: .now() + keyUpWait) == .success else { return }
+    keys.queue.sync {
+      guard let pending = keys.pendingRestoration else { return }
+      keys.pendingRestoration = nil
+      restore(pending.contents, version: pending.version, keys: keys)
+    }
   }
   static func restoreDelay(forPayloadLength length: Int) -> Double {
     min(3.0, 1.0 + Double(max(0, length)) * 0.001)
@@ -133,9 +157,10 @@ final class KeyPressDispatcher {
   static let defaultKeyHoldDuration = 0.010
   let queue = DispatchQueue(label: "tok.paste", qos: .userInteractive)
   let release = DispatchQueue(label: "tok.keypress", qos: .userInteractive)
+  let keyUpGroup = DispatchGroup()
   let pasteboard: NSPasteboard
   let preparation: ClipboardPreparation<ClipboardSnapshotPolicy.Saved>
-  fileprivate var pendingRestoration: Int?
+  fileprivate var pendingRestoration: (version: Int, contents: ClipboardSnapshotPolicy.Saved)?
   private let post: (CGEvent) -> Void
   init(
     pasteboard: NSPasteboard = .general,
@@ -150,16 +175,18 @@ final class KeyPressDispatcher {
           Log.debug("INJECT", "Clipboard snapshot skipped: \(reason.rawValue)")
         }
         return saved
-      }, isRestorable: { $0.isRestorable })
+      }, isRestorable: { $0.isRestorable }, isCacheable: { $0.isCacheable })
     self.post = post
   }
   // Only the next mutation waits for key-up. The caller returns at key-down.
   func press(_ down: CGEvent, _ up: CGEvent) {
     post(down)
+    keyUpGroup.enter()
     queue.suspend()
     release.asyncAfter(deadline: .now() + Self.defaultKeyHoldDuration) { [self] in
       post(up)
       queue.resume()
+      keyUpGroup.leave()
     }
   }
 }

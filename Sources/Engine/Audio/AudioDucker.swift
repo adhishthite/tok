@@ -55,12 +55,16 @@ final class AudioDucker: @unchecked Sendable {
   private static let userChangeTolerance: Float32 = 0.015
   private let queue = DispatchQueue(label: "com.adhishthite.tok.ducker", qos: .userInitiated)
   private let hal: HAL
+  private let confirmationDelay: TimeInterval
   private let ducked = Atomic<Bool>(false)
   private let generation = Atomic<UInt64>(0)
   // Confined to `queue`.
   private var state: DuckedState?
   var isDucked: Bool { ducked.load(ordering: .acquiring) }
-  init(hal: HAL = .system) { self.hal = hal }
+  init(hal: HAL = .system, confirmationDelay: TimeInterval = 0.025) {
+    self.hal = hal
+    self.confirmationDelay = max(0, confirmationDelay)
+  }
   func duck(toFraction fraction: Float) {
     let token = generation.load(ordering: .acquiring)
     queue.async { [self] in
@@ -73,23 +77,44 @@ final class AudioDucker: @unchecked Sendable {
       }
       // Preserve per-channel levels so DACs without master volume keep stereo balance.
       var levels: [ElementLevel] = []
+      var unconfirmed: [Int] = []
       for element in elements {
         guard let current = hal.readVolume(deviceID, element) else { continue }
         let target = min(max(current * fraction, 0), 1)
         var applied = current
         if target < current, hal.writeVolume(deviceID, element, target) {
-          // Some drivers apply a write late and still report the old level here. Trust only a
-          // read-back that shows the duck, or restore() would see it as a change by the user.
-          let readBack = hal.readVolume(deviceID, element) ?? target
-          applied = readBack < current ? readBack : target
+          // Some drivers apply a write late and still report the old level here. Record stale
+          // read-backs so we can re-read once after `confirmationDelay` before trusting `target`.
+          let readBack = hal.readVolume(deviceID, element)
+          if let readBack, readBack < current {
+            applied = readBack
+          } else {
+            applied = target
+            unconfirmed.append(levels.count)
+          }
         }
         levels.append(ElementLevel(element: element, original: current, applied: applied))
+      }
+      if !unconfirmed.isEmpty {
+        if confirmationDelay > 0 { Thread.sleep(forTimeInterval: confirmationDelay) }
+        for index in unconfirmed {
+          let existing = levels[index]
+          if let readBack = hal.readVolume(deviceID, existing.element), readBack < existing.original
+          {
+            levels[index] = ElementLevel(
+              element: existing.element, original: existing.original, applied: readBack)
+          }
+        }
       }
       guard levels.contains(where: { $0.applied < $0.original }) else {
         Log.debug("DUCK", "Output volume unchanged - skipping duck.")
         return
       }
       state = DuckedState(deviceID: deviceID, levels: levels)
+      // If restore() arrived after writes began, it is already queued right behind us on this
+      // serial queue. Leaving `state` populated lets it restore the confirmed hardware levels
+      // without exposing a transient `isDucked == true`.
+      guard generation.load(ordering: .acquiring) == token else { return }
       ducked.store(true, ordering: .releasing)
       let detail = levels.map { String(format: "%.2f -> %.2f", $0.original, $0.applied) }.joined(
         separator: ", ")
