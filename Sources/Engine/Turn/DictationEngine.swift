@@ -424,7 +424,7 @@ public final class DictationEngine: @unchecked Sendable {
     } else {
       AudioDucker.shared.restore()
     }
-    let done = terminating ? DispatchSemaphore(value: 0) : nil
+    let done: DispatchSemaphore? = terminating ? DispatchSemaphore(value: 0) : nil
     sessionQueue.async { [self] in
       retireTurn()
       for entry in pendingRetiredCleanups.values {

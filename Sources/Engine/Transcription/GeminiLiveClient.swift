@@ -1199,7 +1199,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     return encodeAudioChunkFrame(pcmChunk, into: &buffer)
   }
   func sendAudioChunk(_ pcmChunk: Data, frameLevels: [Double]? = nil) {
-    let levels =
+    let levels: [Double]? =
       usesHybridVad
       ? (frameLevels.map { $0.filter { $0 > -170.0 } } ?? LiveSpeechTracker.levels(pcm: pcmChunk))
       : nil

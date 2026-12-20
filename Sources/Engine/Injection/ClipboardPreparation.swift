@@ -97,7 +97,8 @@ final class ClipboardPreparation<Contents> {
       let before = version()
       let contents = read()
       let stable = before == version()
-      let snapshot = stable ? contents.map { snapshot(version: before, contents: $0) } : nil
+      let snapshot: Snapshot? =
+        stable ? contents.map { snapshot(version: before, contents: $0) } : nil
       let cacheable = snapshot.map { isCacheable($0.contents) } ?? false
       lock.lock()
       guard token == request, stable || waiters.isEmpty else { continue }
@@ -108,7 +109,7 @@ final class ClipboardPreparation<Contents> {
   // Consumes the lock. A callback may request another snapshot.
   private func finish(_ snapshot: Snapshot?, cacheable: Bool, fromPasteQueue: Bool = false) {
     request = nil
-    let cached = cacheable ? snapshot : nil
+    let cached: Snapshot? = cacheable ? snapshot : nil
     prepared = cached
     let callbacks = waiters.values
     waiters.removeAll()
