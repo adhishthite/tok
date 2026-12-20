@@ -36,7 +36,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
   /// The handshake in flight is leaving the parked state. A turn may commit behind it: the
   /// turn's audio waits in pendingWrites until setupComplete.
   private var wakingFromPark = false
-  /// Set once by shutdown() and never cleared. No connect creates a task afterwards.
+  /// Set at retirement or shutdown and never cleared. No connect creates a task afterwards.
   private var isShutDown = false
   /// Serializes task creation with the session invalidation in shutdown(), because URLSession
   /// raises an exception for a task created on an invalidated session.
@@ -977,7 +977,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       serverErrorMessage = message
       lastCloseReasonCategory = Self.closeReasonCategory(message)
       if Self.mentionsKeyRejection(message) { lastCloseIndicatedRejection = true }
-      if sessionEstablishedAt == 0 { setupErrorReceived = true }
+      if sessionEstablishedAt == 0 {
+        // A service outage or throttling says nothing about the submitted configuration.
+        let code = errorObj["code"] as? Int ?? 0
+        let status = errorObj["status"] as? String ?? ""
+        let transient =
+          [408, 429].contains(code) || (500...599).contains(code)
+          || ["UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"].contains(status)
+        if transient {
+          lastCloseReasonCategory = "transient"
+        } else {
+          setupErrorReceived = true
+        }
+      }
     }
 
     // 0b. Usage metadata can accompany any server message; keep the latest counts.
@@ -1554,7 +1566,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         expectsFinalAfterCommit ? Self.settleInterimQuietManual : Self.settleQuietWindow
       let quietSincePostToken = now - postTime
       settleWithText =
-        elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
+        !speechAwaitsFinal && elapsedCommit >= Self.settleMinPostCommitWait && !text.isEmpty
         && quietSincePostToken >= quietWindow
       firedRule = "quiet_window"
     } else if holdFinalIsComplete {
@@ -2206,6 +2218,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
       reconnectEnabled = true
       authRejectionCount = 0
       setupRejectionCount = 0
+      vocabularyOmitted = false
     }
     settleWorkItem?.cancel()
     settleWorkItem = nil
@@ -2233,6 +2246,30 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         NSError(
           domain: "Tok", code: -4,
           userInfo: [NSLocalizedDescriptionKey: "Live connection closed."])))
+  }
+
+  /// Called between turns when settings replace the client. Invalidate every live callback
+  /// immediately. Only completed turns may continue reporting usage until shutdown.
+  func retireForUsage() -> Bool {
+    lock.lock()
+    isShutDown = true
+    reconnectEnabled = false
+    cancelConnectionTimersLocked()
+    var unused = webSocketTask
+    if let task = webSocketTask, let token = completedTurnToken, readyState {
+      retiredSessions[connectionID] = RetiredSession(
+        task: task, turnToken: token, usageMeter: usageMeter)
+      unused = nil
+    }
+    connectionID &+= 1
+    webSocketTask = nil
+    readyState = false
+    connectedState = false
+    parked = false
+    let waiting = !retiredSessions.isEmpty
+    lock.unlock()
+    unused?.cancel(with: .goingAway, reason: nil)
+    return waiting
   }
 
   /// Ends the client for good. Every later connect or wake is ignored.

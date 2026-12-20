@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import TokEngine
+
+@testable import TokEngine
 
 /// Builds the engine configuration for one arm: the owner's installed-app settings, read
 /// from its preferences domain, then the harness safety overrides, then the arm's own
@@ -134,16 +135,27 @@ enum HarnessSettings {
 
   /// Whether a path is the installed app's own history, or sits beside it. Benchmarks take a
   /// fixture, never the owner's dictations.
-  static func isAppHistory(_ path: String, owner: [String: String]) -> Bool {
+  static func isAppHistory(
+    _ path: String, owner: [String: String],
+    environmentPath: String? = ProcessInfo.processInfo.environment["HISTORY_DB"]
+  ) -> Bool {
     func resolved(_ path: String) -> URL {
       URL(fileURLWithPath: NSString(string: path).expandingTildeInPath).resolvingSymlinksInPath()
     }
     let file = resolved(path)
-    if let configured = owner["HISTORY_DB"], !configured.isEmpty, resolved(configured) == file {
-      return true
+    let support = resolved("~/Library/Application Support/Tok")
+    if file.path.lowercased().hasPrefix(support.path.lowercased() + "/") { return true }
+    // Symlink resolution alone cannot distinguish a fixture from a hard link.
+    let identity = SQLiteFileIdentity(url: file)
+    let paths: [String?] = [
+      owner["HISTORY_DB"], environmentPath, support.appendingPathComponent("history.db").path,
+    ]
+    for path in paths.compactMap({ $0 }) where !path.isEmpty {
+      let appFile = resolved(path)
+      if appFile == file { return true }
+      if let identity, identity == SQLiteFileIdentity(url: appFile) { return true }
     }
-    let support = resolved("~/Library/Application Support/Tok").path
-    return file.path.lowercased().hasPrefix(support.lowercased() + "/")
+    return false
   }
 
   /// The settings that differ between arms or matter for reading results, for the run log.

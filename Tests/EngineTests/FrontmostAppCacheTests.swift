@@ -10,16 +10,9 @@ final class FrontmostAppCacheTests: XCTestCase {
   private let editor = FrontmostApp(
     processIdentifier: 41, name: "Editor", bundleIdentifier: "fixture.editor")
 
-  private func makeCache(
-    center: NotificationCenter = NotificationCenter(), focused: pid_t?, regular: Bool = true
-  ) -> FrontmostAppCache {
-    FrontmostAppCache(
-      center: center, initial: editor, focusedProcess: { focused }, isRegularApp: { _ in regular })
-  }
-
   func testAnActivationReplacesTheCachedApp() {
     let center = NotificationCenter()
-    let cache = makeCache(center: center, focused: nil)
+    let cache = FrontmostAppCache(center: center, initial: editor)
     XCTAssertEqual(cache.current, editor)
     center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
     XCTAssertEqual(cache.current, editor, "a notification without an app changes nothing")
@@ -29,17 +22,22 @@ final class FrontmostAppCacheTests: XCTestCase {
     XCTAssertEqual(cache.current, FrontmostApp(.current))
   }
 
-  func testTheLiveAnswerBeatsTheCacheUnlessItIsMissingOrAPanel() {
-    XCTAssertEqual(makeCache(focused: 42).verifiedProcessIdentifier(), 42)
-    XCTAssertEqual(makeCache(focused: nil).verifiedProcessIdentifier(), 41)
-    XCTAssertEqual(makeCache(focused: 42, regular: false).verifiedProcessIdentifier(), 41)
+  func testRequiresAgreementWithTheLiveKeyboardFocus() {
+    for focused: pid_t? in [nil, 42, 41] {
+      let focus = FrontmostAppCache(
+        center: NotificationCenter(), initial: editor, focusedProcess: { focused },
+        workspaceProcess: { 41 })
+      XCTAssertEqual(focus.verifiedProcessIdentifier(), focused == 41 ? 41 : nil)
+    }
   }
 
   func testTheAnswerDoesNotNeedMain() {
-    let cache = makeCache(focused: 42)
+    let focus = FrontmostAppCache(
+      center: NotificationCenter(), initial: editor, focusedProcess: { 42 },
+      workspaceProcess: { 42 })
     let answered = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-      if cache.verifiedProcessIdentifier() == 42, cache.current != nil { answered.signal() }
+      if focus.verifiedProcessIdentifier() == 42 { answered.signal() }
     }
     // Main is blocked here for the whole query.
     XCTAssertEqual(answered.wait(timeout: .now() + 5), .success)

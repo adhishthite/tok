@@ -15,20 +15,20 @@ final class FrontmostAppCache: @unchecked Sendable {
   private let center: NotificationCenter
   private var observer: NSObjectProtocol?
   private let focusedProcess: () -> pid_t?
-  private let isRegularApp: (pid_t) -> Bool
+  private let workspaceProcess: () -> pid_t?
 
   init(
     center: NotificationCenter = NSWorkspace.shared.notificationCenter,
     initial: FrontmostApp? = NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
-    focusedProcess: @escaping () -> pid_t? = FrontmostAppCache.focusedApplicationPID,
-    isRegularApp: @escaping (pid_t) -> Bool = {
-      NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular
+    focusedProcess: @escaping () -> pid_t? = FrontmostAppCache.focusedElementPID,
+    workspaceProcess: @escaping () -> pid_t? = {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier
     }
   ) {
     self.center = center
     self.latest = initial
     self.focusedProcess = focusedProcess
-    self.isRegularApp = isRegularApp
+    self.workspaceProcess = workspaceProcess
     // No queue: the update happens on the posting thread, with no extra hop to fall behind.
     observer = center.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
@@ -58,15 +58,11 @@ final class FrontmostAppCache: @unchecked Sendable {
     lock.unlock()
   }
 
-  /// Any thread but main: the query is a round trip to another process. The process a paste
-  /// would reach right now.
-  ///
-  /// A launcher or Spotlight panel holds keyboard focus without becoming the frontmost app, and
-  /// the turn recorded the frontmost app, so an answer that is not a regular app defers to the
-  /// cache. So does a query that fails, which some apps cause while they are busy.
+  /// A panel may own keyboard focus while the workspace still names the app behind it.
+  /// A missing or conflicting answer cannot authorize delivery.
   func verifiedProcessIdentifier() -> pid_t? {
-    if let focused = focusedProcess(), isRegularApp(focused) { return focused }
-    return current?.processIdentifier
+    guard let pid = focusedProcess(), pid > 0, workspaceProcess() == pid else { return nil }
+    return pid
   }
 
   /// How long an unresponsive app may hold up the query. The default is several seconds.
@@ -81,11 +77,11 @@ final class FrontmostAppCache: @unchecked Sendable {
     return element
   }()
 
-  static func focusedApplicationPID() -> pid_t? {
+  static func focusedElementPID() -> pid_t? {
     var value: CFTypeRef?
     guard
       AXUIElementCopyAttributeValue(
-        systemWide, kAXFocusedApplicationAttribute as CFString, &value) == .success,
+        systemWide, kAXFocusedUIElementAttribute as CFString, &value) == .success,
       let value, CFGetTypeID(value) == AXUIElementGetTypeID()
     else { return nil }
     var pid: pid_t = 0

@@ -9,7 +9,7 @@ import Foundation
 final class ClipboardDeliveryRecorder: @unchecked Sendable {
   private let lock = NSLock()
   private var recorded: [String] = []
-  var snapshotReady = true
+  var snapshotReady = ClipboardReadiness.ready
   /// Runs while the engine waits for the snapshot.
   var onAwait: (() -> Void)?
 
@@ -35,10 +35,12 @@ final class ClipboardDeliveryRecorder: @unchecked Sendable {
       },
       paste: { text, restore, _, appendSpace, shouldDispatch in
         // Match the checks before writing the clipboard and before posting the key.
-        let allowed = shouldDispatch() && shouldDispatch()
+        let decision = shouldDispatch()
+        let allowed = decision == .paste && shouldDispatch() == .paste
         self.record("paste:\(text) restore=\(restore) space=\(appendSpace) allowed=\(allowed)")
         return TextInjector.InjectionResult(
-          outcome: allowed ? .dispatched : .dispatchCancelled, latencyMs: 1)
+          outcome: allowed ? .dispatched : (decision == .cancel ? .dispatchCancelled : .copied),
+          latencyMs: 1)
       },
       copyOnly: { text, _ in
         self.record("copy:\(text)")

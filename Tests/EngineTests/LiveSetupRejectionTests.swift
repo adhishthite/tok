@@ -119,6 +119,32 @@ final class LiveSetupRejectionTests: XCTestCase {
     client.shutdown()
   }
 
+  func testTransientSetupErrorsKeepVocabularyAndAllowTheNextWake() {
+    let client = connectingClient(vocabulary: ["Zebrafish"])
+    defer { client.shutdown() }
+    for _ in 0..<2 {
+      client.fixtureServerMessage([
+        "error": ["code": 503, "status": "UNAVAILABLE", "message": "Service unavailable"]
+      ])
+      XCTAssertEqual(client.socketStateAtKeydown.state, "parked")
+      XCTAssertTrue(sendsVocabulary(client))
+      client.wakeIfParked()
+      XCTAssertNotNil(client.webSocketTask)
+    }
+    XCTAssertEqual(setupRejections, 0)
+  }
+
+  func testSystemWakeRetriesTheOriginalVocabularyAfterSetupStops() {
+    let client = connectingClient(vocabulary: ["Zebrafish"])
+    defer { client.shutdown() }
+    reject(client)
+    reject(client)
+    XCTAssertFalse(sendsVocabulary(client))
+    client.parkAfterSystemWake()
+    client.wakeIfParked()
+    XCTAssertTrue(sendsVocabulary(client))
+  }
+
   func testAKeyRejectionKeepsTheThreeStrikeStop() {
     let client = connectingClient(vocabulary: ["Zebrafish"])
     client.fixtureServerClose(code: .invalidFramePayloadData, reason: "API key not valid.")

@@ -18,6 +18,13 @@ public struct HotSettings: Sendable {
   public var micWarmHoldSeconds: Int
   public var axInjectionEnabled: Bool
 
+  func transcriptionCostUSD(inputTokens: Int, outputTokens: Int, isLiveRoute: Bool) -> Double {
+    let inputPrice = isLiveRoute ? liveInputPricePer1M : restInputPricePer1M
+    let outputPrice = isLiveRoute ? liveOutputPricePer1M : restOutputPricePer1M
+    return Double(inputTokens) / 1_000_000 * inputPrice + Double(outputTokens) / 1_000_000
+      * outputPrice
+  }
+
   public init(_ config: EngineConfiguration) {
     soundFeedback = config.soundFeedback
     releaseSound = config.releaseSound

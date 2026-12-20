@@ -100,6 +100,41 @@ final class TurnArbiterTests: XCTestCase {
     engine.stop()
   }
 
+  func testDirectRestDiscardsQueuedLiveAudioBeforeHandshakeCompletes() throws {
+    let (engine, recorder) = makeEngine()
+    defer { engine.stop() }
+    let client = try XCTUnwrap(engine.liveClient)
+    client.abandonTurn()
+    client.connect()
+    let epoch = client.fixtureConnectionID
+    client.writeTransport = { _, _, _ in XCTFail("exclusive REST must not send live audio") }
+    client.startNewTurn(token: engine.currentTurnToken)
+    client.sendAudioChunk(Data([1, 0]))
+    XCTAssertGreaterThan(client.recoveryPending, 0)
+    runTurn(engine, seconds: 1)
+    XCTAssertEqual(client.recoveryPending, 0)
+    client.recoveryReady()
+    drain(engine)
+    answerRest(engine, 0, text("REST only"))
+    XCTAssertEqual(outcomes(recorder), ["success"])
+    XCTAssertEqual(client.fixtureConnectionID, epoch)
+  }
+
+  func testForeignMinusTwoAfterEmptyHedgeStillRetries() throws {
+    let (engine, _) = makeEngine()
+    defer { engine.stop() }
+    runTurn(engine, seconds: 2.5)
+    drain(engine)
+    answerRest(engine, 0, empty)
+    let client = try XCTUnwrap(engine.liveClient)
+    client.connectionFailed(
+      epoch: client.fixtureConnectionID, error: NSError(domain: "fixture", code: -2))
+    drain(engine)
+    XCTAssertEqual(restCalls.count, 2)
+    answerRest(engine, 1, text("Resent"))
+    XCTAssertEqual(pasted.count, 1)
+  }
+
   func testAnEmptyHedgeDoesNotEndAViableLiveTurn() {
     let (engine, recorder) = makeEngine()
     runTurn(engine, seconds: 2.5)

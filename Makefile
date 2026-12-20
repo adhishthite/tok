@@ -48,9 +48,9 @@ harness-direct: harness-build
 harness-rest: harness-build
 	@$(HARNESS_RUN) --seconds 7200 --label harness-rest -- "$$bin" --rest $(ARGS)
 
-# HISTORY_DB names a fixture history, never this Mac's own. Add ARGS=--offline to send nothing.
+# FIXTURE_DB names a fixture history, never this Mac's own. Add ARGS=--offline to send nothing.
 harness-analyze: harness-build
-	@$(HARNESS_RUN) --seconds 1800 --label harness-analyze -- "$$bin" --analyze --history-db "$(HISTORY_DB)" $(ARGS)
+	@$(HARNESS_RUN) --seconds 1800 --label harness-analyze -- "$$bin" --analyze --history-db "$(FIXTURE_DB)" $(ARGS)
 
 harness-report:
 	python3 Scripts/bounded_run.py --seconds 60 --label harness-report -- python3 Scripts/harness_report.py $(ARGS)

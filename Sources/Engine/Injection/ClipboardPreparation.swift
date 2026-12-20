@@ -24,7 +24,7 @@ final class ClipboardPreparation<Contents> {
   private var reading = false
   private var readingGeneration: UInt64 = 0
   var prepared: Snapshot?
-  var waiters: [UUID: (Bool) -> Void] = [:]
+  var waiters: [UUID: (ClipboardReadiness) -> Void] = [:]
 
   init(
     version: @escaping () -> Int,
@@ -58,7 +58,7 @@ final class ClipboardPreparation<Contents> {
     let callbacks = Array(waiters.values)
     waiters.removeAll()
     lock.unlock()
-    for callback in callbacks { callback(false) }
+    for callback in callbacks { callback(.unavailable) }
   }
 
   func take() -> Snapshot? {
@@ -75,7 +75,7 @@ final class ClipboardPreparation<Contents> {
     return snapshot
   }
 
-  func awaitPrepared(timeout: Double, completion: @escaping (Bool) -> Void) {
+  func awaitPrepared(timeout: Double, completion: @escaping (ClipboardReadiness) -> Void) {
     let currentVersion = version()
     let id = UUID()
     lock.lock()
@@ -91,7 +91,7 @@ final class ClipboardPreparation<Contents> {
     if start { running = true }
     lock.unlock()
     if let cached = cached {
-      completion(isRestorable(cached.contents))
+      completion(isRestorable(cached.contents) ? .ready : .unavailable)
       return
     }
     if start { queue.async { self.run() } }
@@ -99,7 +99,7 @@ final class ClipboardPreparation<Contents> {
       self.lock.lock()
       let callback = self.waiters.removeValue(forKey: id)
       self.lock.unlock()
-      callback?(false)
+      callback?(.timedOut)
     }
   }
 
@@ -134,7 +134,7 @@ final class ClipboardPreparation<Contents> {
       if current && !retry { waiters.removeAll() }
       lock.unlock()
       let ready = stored.map(isRestorable) ?? false
-      for callback in callbacks { callback(ready) }
+      for callback in callbacks { callback(ready ? .ready : .unavailable) }
     }
   }
 }

@@ -64,7 +64,8 @@ public enum SettingCatalog {
     },
     SettingDefinition(
       key: "RESTORE_CLIPBOARD", title: "Restore clipboard",
-      help: "Put your previous clipboard back after pasting, unless you copied something new.",
+      help:
+        "Restore the clipboard unless you copied something new. Tok skips the paste if it can’t save the clipboard, including file promises and items over 5 MiB.",
       group: .general, section: "Pasting", kind: .toggle, defaultValue: "true"
     ) { config, value in
       config.restoreClipboard = (value.lowercased() == "true" || value == "1")

@@ -21,20 +21,27 @@ public enum ServiceProbe {
   }
 
   public static func validate(configuration: EngineConfiguration) async throws {
+    try await validate(configuration: configuration, requestStatus: status)
+  }
+
+  static func validate(
+    configuration: EngineConfiguration, requestStatus: (URL, String) async throws -> Int
+  ) async throws {
     guard !configuration.geminiApiKey.isEmpty else {
       throw NSError(
         domain: "Tok.Setup", code: 1,
         userInfo: [NSLocalizedDescriptionKey: "Enter an API key first."])
     }
     // Key first, so a bad key is reported as a bad key and not as a missing model.
-    let keyStatus = try await status(
-      of: GeminiEndpoint.modelListURL, apiKey: configuration.geminiApiKey)
+    let keyStatus = try await requestStatus(GeminiEndpoint.modelListURL, configuration.geminiApiKey)
     if let problem = message(forStatus: keyStatus) {
       throw failure(code: keyStatus, message: problem)
     }
-    // Check transcription and enabled cleanup first, then on-demand vocabulary analysis.
+    // On-demand analysis validates its own model when the user requests it.
     for model in modelsToProbe(configuration) {
-      switch try await modelStatus(for: model, apiKey: configuration.geminiApiKey) {
+      switch try await modelStatus(
+        for: model, apiKey: configuration.geminiApiKey, requestStatus: requestStatus)
+      {
       case .available: break
       case .invalidModelID:
         throw failure(code: 5, message: "The model name \"\(model)\" is not valid.")
@@ -53,9 +60,15 @@ public enum ServiceProbe {
   /// Checks model availability through metadata only. Transport and cancellation errors throw.
   public static func modelStatus(for model: String, apiKey: String) async throws -> ModelProbeStatus
   {
+    try await modelStatus(for: model, apiKey: apiKey, requestStatus: status)
+  }
+
+  private static func modelStatus(
+    for model: String, apiKey: String, requestStatus: (URL, String) async throws -> Int
+  ) async throws -> ModelProbeStatus {
     guard !apiKey.isEmpty else { return .missingAPIKey }
     guard let url = modelURL(for: model) else { return .invalidModelID }
-    return ModelProbeStatus(httpStatus: try await status(of: url, apiKey: apiKey))
+    return ModelProbeStatus(httpStatus: try await requestStatus(url, apiKey))
   }
 
   static func modelsToProbe(_ configuration: EngineConfiguration) -> [String] {
@@ -63,7 +76,6 @@ public enum ServiceProbe {
     if configuration.enableLiveWebSocket { models.append(configuration.geminiLiveModel) }
     models.append(configuration.geminiModel)
     if configuration.postProcessEnabled { models.append(configuration.postProcessModel) }
-    models.append(VocabularyAnalyzer.analysisModel(configuration))
     var seen: Set<String> = []
     return models.filter { !$0.isEmpty && seen.insert($0).inserted }
   }

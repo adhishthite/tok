@@ -160,6 +160,69 @@ final class LiveTrailingUsageTests: XCTestCase {
     drain(engine)
   }
 
+  func testPriceChangeDoesNotRepriceUsageAcrossRetirementAndInsertion() throws {
+    for smart in [true, false] {
+      for duringCleanup in [true, false] {
+        var finishCleanup: ((PostProcessingResult) -> Void)?
+        let engine = committedEngine(
+          configure: {
+            $0.smartTranscription = smart
+            $0.postProcessEnabled = true
+            $0.postProcessTimeoutMs = 60_000
+          },
+          cleanup: { _, _, _, _, completion in
+            finishCleanup = completion
+            return CancellableRequest()
+          })
+        let client = try XCTUnwrap(engine.liveClient)
+        let history = try XCTUnwrap(engine.history)
+        let epoch = client.fixtureConnectionID
+        answerLive(engine)
+        client.settleQueue.sync {}
+        XCTAssertEqual(client.fixtureConnectionID != epoch, smart)
+        var changed = engine.config
+        changed.liveInputPricePer1M = 100
+        changed.liveOutputPricePer1M = 200
+        engine.applyHotSettings(from: changed)
+        if duringCleanup { client.fixtureServerMessage(usage(1_000, 100), epoch: epoch) }
+        let finish = try XCTUnwrap(finishCleanup)
+        finish(
+          PostProcessingResult(
+            text: "Clean words.",
+            metrics: PostProcessingMetrics(status: "completed", costUSD: 0.002)))
+        drain(engine)
+        if !duringCleanup {
+          history.queue.sync {}
+          client.fixtureServerMessage(usage(1_000, 100), epoch: epoch)
+        }
+        let rows = try history.fixtureUsage(text: "Clean words.")
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(try XCTUnwrap(rows.first?.transcriptionCost), 0.003, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(rows.first?.totalCost), 0.005, accuracy: 1e-12)
+      }
+    }
+  }
+
+  func testReplacingClientDrainsOnlyUsageIntoOriginalHistory() throws {
+    let engine = committedEngine()
+    let old = try XCTUnwrap(engine.liveClient)
+    let history = try XCTUnwrap(engine.history)
+    let epoch = old.fixtureConnectionID
+    answerLive(engine)
+    var changed = engine.config
+    changed.chunkMs += 10
+    changed.enableLiveWebSocket = false
+    engine.applyLiveConfiguration(changed)
+    engine.sessionQueue.sync {}
+    XCTAssertFalse(engine.history === history)
+    XCTAssertEqual(old.socketStateAtKeydown.state, "closed")
+    old.fixtureServerMessage(usage(1_000, 100), epoch: epoch)
+    let row = try XCTUnwrap(history.fixtureUsage(text: "Words.").first)
+    XCTAssertEqual(try XCTUnwrap(row.transcriptionCost), 0.003, accuracy: 1e-12)
+    old.connect()
+    XCTAssertEqual(old.socketStateAtKeydown.state, "closed")
+  }
+
   func testUsageAfterTheRowIsRecordedReplacesItsEstimate() throws {
     let engine = committedEngine()
     let history = try XCTUnwrap(engine.history)

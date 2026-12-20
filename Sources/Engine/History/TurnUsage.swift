@@ -10,6 +10,14 @@ struct TurnUsage: Sendable {
 
   var isMetered: Bool { inputTokens != nil && outputTokens != nil }
 
+  func priced(using prices: HotSettings?) -> TurnUsage {
+    guard let prices, let inputTokens, let outputTokens else { return self }
+    return TurnUsage(
+      inputTokens: inputTokens, outputTokens: outputTokens,
+      transcriptionCostUSD: prices.transcriptionCostUSD(
+        inputTokens: inputTokens, outputTokens: outputTokens, isLiveRoute: true))
+  }
+
   /// Replaces the transcription usage of a record that is not stored yet. The cleanup usage is
   /// kept, and a cleanup that ran without a known cost keeps the total unknown.
   func apply(to record: inout TurnRecord) {

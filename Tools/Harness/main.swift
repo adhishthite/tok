@@ -55,7 +55,7 @@ if options.analyze {
 }
 if !options.liveModel.isEmpty { owner["GEMINI_LIVE_MODEL"] = options.liveModel }
 let buildId = ProcessInfo.processInfo.environment["TOK_BUILD_ID"] ?? "harness"
-let vocabulary = HarnessSettings.vocabularyText(owner: owner)
+let vocabulary = options.analyze ? nil : HarnessSettings.vocabularyText(owner: owner)
 
 // A default arm contrasts with the baseline whichever way this Mac is set.
 if !options.armsGiven {
@@ -67,6 +67,13 @@ if !duplicates.isEmpty {
   print(
     "Skipping arms that match baseline on this Mac: \(duplicates.sorted().joined(separator: ", "))")
   options.arms.removeAll { duplicates.contains($0) }
+}
+
+do {
+  try HarnessOptions.validateArms(options.arms)
+} catch {
+  FileHandle.standardError.write(Data("\(error)\n".utf8))
+  exit(64)
 }
 
 if options.direct || options.rest || options.analyze {

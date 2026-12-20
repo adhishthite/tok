@@ -64,7 +64,7 @@ final class ServiceProbeTests: XCTestCase {
     XCTAssertNil(ServiceProbe.modelURL(for: ""))
   }
 
-  func testConfiguredModelsIncludeEnabledCleanupAndAnalysisInOrder() {
+  func testOnlyDictationAndEnabledCleanupGateKeySetup() {
     var configuration = EngineConfiguration()
     configuration.geminiLiveModel = "live-model"
     configuration.geminiModel = "rest-model"
@@ -72,14 +72,28 @@ final class ServiceProbeTests: XCTestCase {
     configuration.postProcessModel = "cleanup-model"
     configuration.analyzeModel = "analysis-model"
     XCTAssertEqual(
-      ServiceProbe.modelsToProbe(configuration), ["live-model", "rest-model", "analysis-model"])
+      ServiceProbe.modelsToProbe(configuration), ["live-model", "rest-model"])
     configuration.postProcessEnabled = true
     XCTAssertEqual(
       ServiceProbe.modelsToProbe(configuration),
-      ["live-model", "rest-model", "cleanup-model", "analysis-model"])
+      ["live-model", "rest-model", "cleanup-model"])
     configuration.enableLiveWebSocket = false
     XCTAssertEqual(
-      ServiceProbe.modelsToProbe(configuration), ["rest-model", "cleanup-model", "analysis-model"])
+      ServiceProbe.modelsToProbe(configuration), ["rest-model", "cleanup-model"])
+  }
+
+  func testKeySetupDoesNotRequireAccessToTheAnalyzer() async throws {
+    var configuration = EngineConfiguration()
+    configuration.geminiApiKey = "fixture"
+    configuration.postProcessEnabled = false
+    configuration.enableLiveWebSocket = true
+    configuration.analyzeModel = "analysis-only"
+    var requested: [String] = []
+    try await ServiceProbe.validate(configuration: configuration) { url, _ in
+      requested.append(url.lastPathComponent)
+      return url.lastPathComponent == "analysis-only" ? 403 : 200
+    }
+    XCTAssertEqual(requested, ["models", configuration.geminiLiveModel, configuration.geminiModel])
   }
 
   func testProbesSkipEmptyModelsAndKeepFirstOccurrence() {
@@ -93,7 +107,7 @@ final class ServiceProbeTests: XCTestCase {
     configuration.geminiLiveModel = ""
     configuration.postProcessModel = configuration.geminiModel
     XCTAssertEqual(
-      ServiceProbe.modelsToProbe(configuration), ["gemini-transcribe-1", "gemini-helium"])
+      ServiceProbe.modelsToProbe(configuration), ["gemini-transcribe-1"])
   }
 
   func testModelProbeStatusMapsHTTPResponses() {

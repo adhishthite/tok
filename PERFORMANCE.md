@@ -396,7 +396,7 @@ make harness ARGS="--arms baseline,flush700 --turns-per-arm 80"
 make harness-direct ARGS="--arms baseline,aligned,flush700 --repeats 2"
 make harness-direct ARGS="--arms baseline,hybrid-vad --live-model gemini-transcribe-live-1 --tail-ms 1200"
 make harness-rest    # default: this Mac's REST model against gemini-transcribe-1
-make harness-analyze HISTORY_DB=build/harness/history.db ARGS="--repeats 5"  # add --offline to send nothing
+make harness-analyze FIXTURE_DB=build/harness/history.db ARGS="--repeats 5"  # add --offline to send nothing
 make harness-report  # add ARGS="--min-turns 20" to drop smoke runs
 ```
 

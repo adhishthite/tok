@@ -173,10 +173,16 @@ struct HarnessOptions {
       if options.rest { options.arms = ["baseline", "rest-transcribe-1"] }
       if options.analyze { options.arms = ["baseline", "analyze-helium"] }
     }
+    try validateArms(options.arms)
     for arm in options.arms where HarnessArm.named(arm) == nil {
       throw HarnessError.usage("unknown arm \(arm)")
     }
     return options
+  }
+
+  static func validateArms(_ arms: [String]) throws {
+    guard !arms.isEmpty else { throw HarnessError.usage("choose at least one distinct arm") }
+    guard Set(arms).count == arms.count else { throw HarnessError.usage("duplicate arm name") }
   }
 
   private static func positive(_ text: String, _ flag: String) throws -> Int {

@@ -40,7 +40,9 @@ public struct TextInjector {
 
   static func prepareClipboard() { preparation.prepare() }
   static func discardPreparedClipboard() { preparation.discard() }
-  static func awaitPreparedClipboard(timeout: Double = 0.15, completion: @escaping (Bool) -> Void) {
+  static func awaitPreparedClipboard(
+    timeout: Double = 0.15, completion: @escaping (ClipboardReadiness) -> Void
+  ) {
     preparation.awaitPrepared(timeout: timeout, completion: completion)
   }
 
@@ -124,7 +126,7 @@ public struct TextInjector {
 
   static func injectAsync(
     text: String, restorePreviousClipboard: Bool = true, completionSound: Bool = true,
-    appendSpace: Bool = false, shouldDispatch: @escaping () -> Bool = { true },
+    appendSpace: Bool = false, shouldDispatch: @escaping () -> ClipboardDelivery.Decision,
     completion: @escaping (InjectionResult) -> Void
   ) {
     let start = ProcessInfo.processInfo.systemUptime
@@ -156,10 +158,10 @@ public struct TextInjector {
       return
     }
     let pb = NSPasteboard.general
-    // Recheck after the caller's focus check: it may need a main-thread hop.
-    // Keep shouldDispatch outside mutationQueue so a main.sync check cannot block pasteboard work.
-    let targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    guard shouldDispatch() else {
+    // A revoked destination can still receive a copy-only result. Use the same
+    // version-checked write so a newer user copy always wins.
+    let decision = shouldDispatch()
+    guard decision != .cancel else {
       completion(makeResult(.dispatchCancelled))
       return
     }
@@ -191,7 +193,7 @@ public struct TextInjector {
     dispatchWrittenPaste(
       payloadLength: payload.count, completionSound: completionSound,
       shouldDispatch: {
-        shouldDispatch() && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        decision == .paste && shouldDispatch() == .paste
       },
       clipboardMatches: {
         mutationQueue.sync { pb.changeCount == ourChangeCount }
@@ -252,7 +254,7 @@ public struct TextInjector {
 
   static func inject(
     text: String, restorePreviousClipboard: Bool = true, completionSound: Bool = true,
-    appendSpace: Bool = false, shouldDispatch: @escaping () -> Bool = { true }
+    appendSpace: Bool = false, shouldDispatch: @escaping () -> ClipboardDelivery.Decision
   ) -> InjectionResult {
     let semaphore = DispatchSemaphore(value: 0)
     var outcome = InjectionResult(outcome: .failed, latencyMs: 0)

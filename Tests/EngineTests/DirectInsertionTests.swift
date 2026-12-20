@@ -46,7 +46,7 @@ final class DirectInsertionTests: XCTestCase {
     engine.isAccessibilityTrusted = { true }
     engine.frontmostApps = FrontmostAppCache(
       center: NotificationCenter(), initial: target, focusedProcess: focused,
-      isRegularApp: { _ in true })
+      workspaceProcess: { 4242 })
     let provider = FakeAXProvider()
     if !shippedInjector { engine.directInjector = AXTextInjector(provider: provider) }
     engine.turn = TurnContext(
@@ -78,6 +78,75 @@ final class DirectInsertionTests: XCTestCase {
     }
     XCTAssertEqual(records.count, 1, file: file, line: line)
     return try XCTUnwrap(records.first, file: file, line: line)
+  }
+
+  func testUnverifiedDestinationNeverReceivesText() throws {
+    for direct in [true, false] {
+      for (focused, workspace): (pid_t?, pid_t) in [(nil, 4242), (77, 4242), (4242, 77), (77, 77)] {
+        let harness = makeHarness(enabled: direct)
+        harness.engine.frontmostApps = FrontmostAppCache(
+          center: NotificationCenter(), initial: notes,
+          focusedProcess: { focused }, workspaceProcess: { workspace })
+        let record = try deliver(harness)
+        XCTAssertEqual(record.deliveryOutcome, "copied")
+        XCTAssertTrue(harness.provider.writtenTexts.isEmpty)
+        XCTAssertFalse(harness.clipboard.calls.contains { $0.hasPrefix("paste:") })
+      }
+    }
+  }
+
+  func testStaleCacheDefersSnapshotButCannotSkipIt() throws {
+    let harness = makeHarness(enabled: false)
+    harness.engine.frontmostApps.update(nil)
+    harness.engine.prepareClipboard(for: notes)
+    let record = try deliver(harness)
+    XCTAssertEqual(harness.clipboard.calls, ["await", paste])
+    XCTAssertEqual(record.deliveryOutcome, "dispatched")
+  }
+
+  func testPreparedPasteRechecksPermissionsAtBothGates() throws {
+    for failOn in [2, 3] {
+      for secure in [true, false] {
+        let harness = makeHarness(enabled: false)
+        var checks = 0
+        if secure {
+          harness.engine.isSecureInputActive = {
+            checks += 1
+            return checks >= failOn
+          }
+        } else {
+          harness.engine.isAccessibilityTrusted = {
+            checks += 1
+            return checks < failOn
+          }
+        }
+        let record = try deliver(harness)
+        XCTAssertEqual(record.deliveryOutcome, "copied")
+        XCTAssertEqual(
+          harness.clipboard.calls.last, "paste:Fixture words. restore=true space=true allowed=false"
+        )
+      }
+    }
+  }
+
+  func testUnrestorableClipboardIsPreserved() throws {
+    for type in ["public.file-promise", "public.png"] {
+      let harness = makeHarness(enabled: false)
+      let result = ClipboardSnapshotPolicy.capture(itemTypes: [[type]]) { _, _ in
+        XCTAssertEqual(type, "public.png")
+        return Data(count: 5 * 1024 * 1024 + 1)
+      }
+      harness.clipboard.snapshotReady = result.isRestorable ? .ready : .unavailable
+      let record = try deliver(harness)
+      XCTAssertEqual(harness.clipboard.calls, ["await"])
+      XCTAssertEqual(record.deliveryOutcome, "failed")
+      XCTAssertTrue(record.error?.contains("restored") == true)
+      XCTAssertEqual(record.text, "Fixture words.")
+    }
+    let harness = makeHarness(enabled: false)
+    harness.clipboard.snapshotReady = .timedOut
+    XCTAssertTrue(try deliver(harness).error?.contains("busy") == true)
+    XCTAssertEqual(harness.clipboard.calls, ["await"])
   }
 
   func testOffPastesFromTheClipboardAndNeverAsksAccessibility() throws {

@@ -157,7 +157,7 @@ final class ClipboardSnapshotPolicyTests: XCTestCase {
     let firstDone = expectation(description: "first awaitPrepared")
     var firstReady = true
     prep.awaitPrepared(timeout: 1.0) { ready in
-      firstReady = ready
+      firstReady = ready == .ready
       firstDone.fulfill()
     }
     wait(for: [firstDone], timeout: 2.0)
@@ -168,7 +168,7 @@ final class ClipboardSnapshotPolicyTests: XCTestCase {
     let secondDone = expectation(description: "second awaitPrepared")
     var secondReady = true
     prep.awaitPrepared(timeout: 1.0) { ready in
-      secondReady = ready
+      secondReady = ready == .ready
       secondDone.fulfill()
     }
     wait(for: [secondDone], timeout: 2.0)

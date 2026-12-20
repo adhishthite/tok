@@ -130,7 +130,7 @@ History retention is changed through a confirmation in Settings. An empty vocabu
 | Locked recording limit | <code>LOCK_LIMIT</code> | <code>120.0</code> | 0.0 to 600.0 | Maximum seconds for hands-free recording. Zero removes the limit. Every dictation still ends before the 10 minute live session limit. |
 | Play dictation sounds | <code>SOUND_FEEDBACK</code> | <code>false</code> | true, false | Quiet cues when recording starts, finishes, locks, or fails. |
 | Play a release cue | <code>RELEASE_SOUND</code> | <code>false</code> | true, false | An additional short cue when you release the shortcut. |
-| Restore clipboard | <code>RESTORE_CLIPBOARD</code> | <code>true</code> | true, false | Put your previous clipboard back after pasting, unless you copied something new. |
+| Restore clipboard | <code>RESTORE_CLIPBOARD</code> | <code>true</code> | true, false | Restore the clipboard unless you copied something new. Tok skips the paste if it can’t save the clipboard, including file promises and items over 5 MiB. |
 | Add a trailing space | <code>TRAILING_SPACE</code> | <code>true</code> | true, false | Keep consecutive dictations separated. |
 | Insert directly when supported | <code>AX_INJECTION_ENABLED</code> | <code>false</code> | true, false | Insert text through Accessibility in apps that support it, without using the clipboard. Other apps still get a normal paste. |
 | Typing speed | <code>TYPING_WPM</code> | <code>40</code> | 10 to 200 | Your typing speed. Stats uses it to estimate the time dictation saves. |

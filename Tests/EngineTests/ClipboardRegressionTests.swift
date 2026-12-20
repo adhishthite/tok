@@ -87,7 +87,7 @@ final class ClipboardRegressionTests: XCTestCase {
       let done = DispatchSemaphore(value: 0)
       var ready = false
       prep.awaitPrepared(timeout: timeout) { value in
-        ready = value
+        ready = value == .ready
         done.signal()
       }
       _ = done.wait(timeout: .now() + timeout + 1)
@@ -164,7 +164,7 @@ final class ClipboardRegressionTests: XCTestCase {
     let discardedDone = DispatchSemaphore(value: 0)
     var discardedReady = true
     clipboardPrep.awaitPrepared(timeout: 1) { value in
-      discardedReady = value
+      discardedReady = value == .ready
       discardedDone.signal()
     }
     clipboardPrep.discard()
@@ -183,7 +183,7 @@ final class ClipboardRegressionTests: XCTestCase {
     let changingDone = DispatchSemaphore(value: 0)
     var changingReady = false
     changingPrep.awaitPrepared(timeout: 1) { value in
-      changingReady = value
+      changingReady = value == .ready
       changingDone.signal()
     }
     changingFixture.lock.lock()

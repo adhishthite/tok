@@ -35,7 +35,7 @@ public final class HistoryStore {
   private let dbPath: String
   private let sessionId = UUID().uuidString
   private let isoFormatter = ISO8601DateFormatter()
-  private var recentTurns: [(token: UUID, rowID: Int64)] = []
+  private var recentTurns: [(token: UUID, rowID: Int64, prices: HotSettings?)] = []
   /// Usage whose row does not exist yet, oldest first. On `queue`.
   private var pendingUsage: [(token: UUID, usage: TurnUsage)] = []
   private static let recentTurnLimit = 64
@@ -284,13 +284,13 @@ public final class HistoryStore {
 
   /// `token` is the turn's identity, which lets updateTurnUsage find the row later. Usage that
   /// arrived before the row is written with it, in the same insert.
-  public func record(_ entry: TurnRecord, token: UUID? = nil) {
+  public func record(_ entry: TurnRecord, token: UUID? = nil, prices: HotSettings? = nil) {
     queue.async { [weak self] in
       guard let self = self else { return }
       var entry = entry
       if let token, let index = self.pendingUsage.firstIndex(where: { $0.token == token }) {
         let usage = self.pendingUsage.remove(at: index).usage
-        if entry.isLiveRoute == true { usage.apply(to: &entry) }
+        if entry.isLiveRoute == true { usage.priced(using: prices).apply(to: &entry) }
       }
       self.openIfNeeded()
       guard let db = self.db else {
@@ -300,7 +300,7 @@ public final class HistoryStore {
       let ok = self.withInsertRetry { self.insertTranscription(db, entry) }
       if ok, let token {
         self.recentTurns.removeAll { $0.token == token }
-        self.recentTurns.append((token, sqlite3_last_insert_rowid(db)))
+        self.recentTurns.append((token, sqlite3_last_insert_rowid(db), prices))
         if self.recentTurns.count > Self.recentTurnLimit { self.recentTurns.removeFirst() }
       }
       self.report(success: ok)
@@ -323,7 +323,10 @@ public final class HistoryStore {
       guard let db = self.db else { return }
       let turn = self.recentTurns.remove(at: index)
       self.recentTurns.append(turn)
-      self.report(success: self.withInsertRetry { self.updateUsage(db, turn.rowID, usage) })
+      self.report(
+        success: self.withInsertRetry {
+          self.updateUsage(db, turn.rowID, usage.priced(using: turn.prices))
+        })
     }
   }
 

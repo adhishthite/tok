@@ -328,6 +328,22 @@ final class LiveHybridVADTests: XCTestCase {
     client.shutdown()
   }
 
+  func testPostCommitInterimCannotAnswerOutstandingSpeech() {
+    let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
+    defer { client.shutdown() }
+    let commit = turnWithOpenInterim(client)
+    client.fixtureMessage(["interimInputTranscription": ["text": "send it"]])
+    // Allow the 600 ms quiet timer to fire before the 2.2 s hard deadline.
+    let quiet = expectation(description: "interim quiet window elapsed")
+    client.settleQueue.asyncAfter(deadline: .now() + 0.75) { quiet.fulfill() }
+    wait(for: [quiet], timeout: 2)
+    XCTAssertNil(commit.outcome())
+    client.recoveryForceSettleAge()
+    wait(for: [commit.done], timeout: 2)
+    guard case .failure(let error)? = commit.outcome() else { return XCTFail("expected fallback") }
+    XCTAssertEqual((error as NSError).code, -4)
+  }
+
   func testASmartEditAfterAPauseReplacesTheEarlierText() {
     let client = readyClient(LiveWriteProbe(), vadMode: "hybrid")
     client.startNewTurn()

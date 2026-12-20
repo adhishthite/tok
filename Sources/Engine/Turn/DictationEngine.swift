@@ -366,23 +366,13 @@ public final class DictationEngine {
     }
   }
 
-  /// Usage the service reports after the turn settled. The store applies it only to a row the
-  /// live route settled, so the live prices are the right ones. Both counts are needed for a
-  /// price; without them the row keeps the estimate it was recorded with. The client is paired
-  /// with the store that holds its rows, which a later settings change may replace.
+  /// History pairs late counts with the prices recorded under the same turn token.
   private func wireUsage(_ client: GeminiLiveClient, history: HistoryStore?) {
-    client.onTrailingUsageUpdate = { [weak self, weak history] token, inputTokens, outputTokens in
-      guard let self else { return }
-      var cost: Double?
-      if let inputTokens, let outputTokens {
-        cost = Self.transcriptionCostUSD(
-          inputTokens: inputTokens, outputTokens: outputTokens, isLiveRoute: true,
-          prices: self.hot)
-      }
+    client.onTrailingUsageUpdate = { [weak history] token, inputTokens, outputTokens in
       history?.updateTurnUsage(
         token: token,
         usage: TurnUsage(
-          inputTokens: inputTokens, outputTokens: outputTokens, transcriptionCostUSD: cost))
+          inputTokens: inputTokens, outputTokens: outputTokens, transcriptionCostUSD: nil))
     }
   }
 
@@ -392,24 +382,30 @@ public final class DictationEngine {
       self?.feedback.updateLiveText(text)
     }
     client.onLiveTextUpdate = { text in textDelivery.submit(text) }
-    // A key the service keeps refusing stops the live route; say so once instead of
-    // leaving every turn to the backup route in silence.
-    client.onAuthRejected = { [weak self] in
-      DispatchQueue.main.async {
-        self?.feedback.showError(message: "API key rejected. Check the key in Settings.")
-      }
+    client.onAuthRejected = { [weak self, weak client] in
+      self?.reportLiveRejection(client, message: "API key rejected. Check the key in Settings.")
     }
-    client.onSetupRejected = { [weak self] in
-      DispatchQueue.main.async {
-        self?.feedback.showError(
-          message: "Live setup rejected. Check the live model and vocabulary in Settings.")
-      }
+    client.onSetupRejected = { [weak self, weak client] in
+      self?.reportLiveRejection(
+        client, message: "Live setup rejected. Check the live model and vocabulary in Settings.")
     }
     // Connection lifecycle telemetry: async on the history queue, never shown in
     // UI. May fire from main, sendQueue, or settleQueue; recordConnectionEvent only ever
     // does queue.async, so this never blocks whichever thread the event happened on.
     client.onConnectionEvent = { [weak self] kind, turnOpen, socketAgeS in
       self?.history?.recordConnectionEvent(kind: kind, turnOpen: turnOpen, socketAgeS: socketAgeS)
+    }
+  }
+
+  // Only the turn arbiter may end an active dictation. REST is still available.
+  private func reportLiveRejection(_ client: GeminiLiveClient?, message: String) {
+    DispatchQueue.main.async { [weak self, weak client] in
+      guard let self, let client, client === self.liveClient, !self.isStopping else { return }
+      if self.capturePending || self.captureActive || self.isBusy {
+        self.feedback.showProcessingStatus("Live unavailable. Using backup route.")
+      } else {
+        self.feedback.showError(message: message)
+      }
     }
   }
 
@@ -460,8 +456,17 @@ public final class DictationEngine {
     // Closing a store waits for its queue, so it must not happen on main.
     sessionQueue.async { [self] in
       turn = Self.idleTurn(next)
-      previous.client?.shutdown()
-      if !keepsHistory { previous.history?.close() }
+      let oldHistory = keepsHistory ? nil : previous.history
+      if let client = previous.client, client.retireForUsage() {
+        // Keep the old store available until incoming usage has been queued.
+        sessionQueue.asyncAfter(deadline: .now() + GeminiLiveClient.retiredUsageGraceSeconds) {
+          client.shutdown()
+          oldHistory?.close()
+        }
+      } else {
+        previous.client?.shutdown()
+        oldHistory?.close()
+      }
     }
   }
 
@@ -703,7 +708,7 @@ public final class DictationEngine {
       stamped.socketStateAtKeydown = turn.socketStateAtKeydown
     }
     if stamped.socketAgeMs == nil { stamped.socketAgeMs = turn.socketAgeMs }
-    history?.record(stamped, token: turn.turnToken)
+    history?.record(stamped, token: turn.turnToken, prices: turn.settings)
     delegate?.engineDidEmit(.turnSettled(stamped))
   }
 
@@ -1194,7 +1199,8 @@ public final class DictationEngine {
   /// alone; if that is declined after all, the fallback takes its snapshot then.
   func prepareClipboard(for target: FrontmostApp?) {
     guard config.restoreClipboard, !isHeadless, !insertsDirectly(into: target) else { return }
-    clipboard.prepare()
+    // A stale activation can only defer the snapshot. Delivery always waits for it.
+    if frontmostApps.current?.processIdentifier == target?.processIdentifier { clipboard.prepare() }
   }
 
   private func insertsDirectly(into target: FrontmostApp?) -> Bool {
@@ -1653,7 +1659,10 @@ public final class DictationEngine {
               }
               // REST heard nothing and the live route adds no text. A second opinion is only
               // worth a request when the live route broke, not when it heard nothing either.
-              if (error as NSError).code != -2, self.shouldResendEmptyRest(duration: duration) {
+              let failure = error as NSError
+              if !(failure.domain == "Tok" && failure.code == -2),
+                self.shouldResendEmptyRest(duration: duration)
+              {
                 self.executeRestFallback(
                   turnId: turnId, pcmData: pcmData, duration: duration, keyUpTime: keyUpTime,
                   captureFinalizeMs: captureFinalizeMs,
@@ -1715,7 +1724,8 @@ public final class DictationEngine {
           captureFinalizeMs: captureFinalizeMs, reason: hedgeReason, backupRoute: true)
       }
     } else {
-      // Direct REST
+      // Exclusive REST: discard queued audio before a late handshake can upload it.
+      liveClient?.abandonTurn()
       let reason =
         !config.enableLiveWebSocket
         ? "Live WebSockets Disabled in EngineConfiguration"
@@ -2115,15 +2125,6 @@ public final class DictationEngine {
     }
   }
 
-  private static func transcriptionCostUSD(
-    inputTokens: Int, outputTokens: Int, isLiveRoute: Bool, prices: HotSettings
-  ) -> Double {
-    let inputPrice = isLiveRoute ? prices.liveInputPricePer1M : prices.restInputPricePer1M
-    let outputPrice = isLiveRoute ? prices.liveOutputPricePer1M : prices.restOutputPricePer1M
-    return Double(inputTokens) / 1_000_000.0 * inputPrice
-      + Double(outputTokens) / 1_000_000.0 * outputPrice
-  }
-
   /// Runs on sessionQueue (called only from settle). isProcessing is cleared here at the end,
   /// which is now a sessionQueue-only write.
   private func handleTranscribedText(
@@ -2138,10 +2139,7 @@ public final class DictationEngine {
     isLiveRoute: Bool = true,
     inputTokens: Int? = nil,
     outputTokens: Int? = nil,
-    clipboardPrepared: Bool = false,
-    // False when the prepared snapshot never arrived inside awaitPreparedClipboard's wait.
-    // The paste still happens; only the clipboard restore is given up (audit F27).
-    clipboardSnapshotReady: Bool = true,
+    clipboardReadiness: ClipboardReadiness? = nil,
     // Set once Accessibility declined this text: how long the attempt took. It is never retried.
     declinedInsertMs: Double? = nil,
     postProcessing: PostProcessingMetrics = .off
@@ -2156,14 +2154,16 @@ public final class DictationEngine {
     let insertDirectly = declinedInsertMs == nil && insertsDirectly(into: turn.target)
     // Starts over for the clipboard route, so every check runs again, focus included.
     // Takes the engine as an argument so the clipboard wait below does not keep it alive.
-    func resume(_ engine: DictationEngine, snapshotReady: Bool, declinedInsertMs: Double?) {
+    func resume(
+      _ engine: DictationEngine, snapshotReady: ClipboardReadiness, declinedInsertMs: Double?
+    ) {
       engine.handleTranscribedText(
         rawText, transport: transport,
         firstTokenMs: firstTokenMs, roundtripMs: roundtripMs,
         audioDuration: audioDuration, totalStartTime: totalStartTime,
         captureFinalizeMs: captureFinalizeMs, fallbackReason: fallbackReason,
         isLiveRoute: isLiveRoute, inputTokens: inputTokens, outputTokens: outputTokens,
-        clipboardPrepared: true, clipboardSnapshotReady: snapshotReady,
+        clipboardReadiness: snapshotReady,
         declinedInsertMs: declinedInsertMs, postProcessing: postProcessing)
     }
     // Leaves sessionQueue and comes back here with the snapshot.
@@ -2179,11 +2179,8 @@ public final class DictationEngine {
         }
       }
     }
-    // The cached answer is enough to prepare: the paste itself asks again before it commits.
-    if config.restoreClipboard, !isHeadless, !clipboardPrepared, !insertDirectly,
-      !isSecureInputActive(), isAccessibilityTrusted(),
-      frontmostApps.current?.processIdentifier == targetPID
-    {
+    // Every restorable paste waits for this turn's snapshot, including late AX fallback.
+    if config.restoreClipboard, !isHeadless, clipboardReadiness == nil, !insertDirectly {
       resumeWithPreparedClipboard(declinedInsertMs: declinedInsertMs)
       return
     }
@@ -2278,6 +2275,15 @@ public final class DictationEngine {
       deliver(config.trailingSpace ? text + " " : text)
       injectMs = (ProcessInfo.processInfo.systemUptime - sinkStart) * 1000.0
       injected = true
+    } else if let clipboardReadiness, clipboardReadiness != .ready {
+      // A skipped snapshot must not turn into an irreversible write, even if focus changed.
+      injected = false
+      injectMs = declinedInsertMs ?? 0
+      let reason =
+        clipboardReadiness == .timedOut
+        ? "Clipboard busy." : "Clipboard item can’t be restored."
+      deliveryError =
+        reason + (config.historyEnabled ? " Text saved in history." : " Nothing pasted.")
     } else if isSecureInputActive() {
       let copyStart = ProcessInfo.processInfo.systemUptime
       if !clipboard.copyOnly(text, config.trailingSpace) {
@@ -2316,17 +2322,14 @@ public final class DictationEngine {
     } else {
       let frontPID = frontmostApps.verifiedProcessIdentifier()
 
-      if let targetPID, let frontPID, targetPID != frontPID {
+      if targetPID == nil || targetPID != frontPID {
         let copyStart = ProcessInfo.processInfo.systemUptime
         if !clipboard.copyOnly(text, config.trailingSpace) {
           deliveryError = "Clipboard write failed. Text not copied."
         }
         injectMs = (ProcessInfo.processInfo.systemUptime - copyStart) * 1000.0
         injected = false
-        Log.warn(
-          "INJECT",
-          "Focus moved from \(turn.target?.name ?? "?") to \(NSRunningApplication(processIdentifier: frontPID)?.localizedName ?? "?") mid-turn - text copied, not pasted."
-        )
+        Log.warn("INJECT", "Could not verify the original destination. Using copy-only delivery.")
         copyOnlyReason = "focus changed"
       } else {
         let insertStart = ProcessInfo.processInfo.systemUptime
@@ -2360,29 +2363,26 @@ public final class DictationEngine {
           if config.restoreClipboard {
             resumeWithPreparedClipboard(declinedInsertMs: insertMs)
           } else {
-            resume(self, snapshotReady: false, declinedInsertMs: insertMs)
+            resume(self, snapshotReady: .ready, declinedInsertMs: insertMs)
           }
           return
         case nil:
-          // No snapshot means the previous clipboard cannot be put back, but refusing the
-          // paste would lose the dictation instead - the worse trade (audit F27). The
-          // dictation simply stays on the clipboard afterwards.
-          let restorePrevious = config.restoreClipboard && clipboardSnapshotReady
-          if config.restoreClipboard, !clipboardSnapshotReady {
-            Log.warn(
-              "INJECT",
-              "Clipboard snapshot unavailable; pasted without restoring the previous clipboard")
-          }
           let result = clipboard.paste(
-            text, restorePrevious, hot.soundFeedback, config.trailingSpace,
+            text, config.restoreClipboard, hot.soundFeedback, config.trailingSpace,
             {
-              self.mayDeliver && self.frontmostApps.verifiedProcessIdentifier() == targetPID
+              if self.isStopping { return .cancel }
+              return self.mayDeliver && self.frontmostApps.verifiedProcessIdentifier() == targetPID
+                ? .paste : .copy
             })
           injected = result.outcome == .dispatched
           injectMs = result.latencyMs + (declinedInsertMs ?? 0)
           switch result.outcome {
           case .dispatched: break
-          case .copied: copyOnlyReason = "focus changed"
+          case .copied:
+            copyOnlyReason =
+              isSecureInputActive()
+              ? "secure input"
+              : !isAccessibilityTrusted() ? "accessibility revoked" : "focus changed"
           case .clipboardUnavailable:
             deliveryError =
               config.historyEnabled
@@ -2438,9 +2438,9 @@ public final class DictationEngine {
     let usageMetered = inputTokens != nil && outputTokens != nil
     let effectiveInputTokens = inputTokens ?? Int((audioDuration + 1.0) * 25.0)
     let effectiveOutputTokens = outputTokens ?? max(1, text.count / 4)
-    let turnCostUSD = Self.transcriptionCostUSD(
+    let turnCostUSD = turn.settings.transcriptionCostUSD(
       inputTokens: effectiveInputTokens, outputTokens: effectiveOutputTokens,
-      isLiveRoute: isLiveRoute, prices: turn.settings)
+      isLiveRoute: isLiveRoute)
     statsLock.lock()
     sessionTurns += 1
     sessionInputTokens += (inputTokens ?? 0) + (postProcessing.inputTokens ?? 0)

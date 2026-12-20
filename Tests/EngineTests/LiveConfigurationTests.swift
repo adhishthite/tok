@@ -80,6 +80,38 @@ final class LiveConfigurationTests: XCTestCase {
 
   // MARK: - Swapping the live client
 
+  func testSetupRejectionWhileBusyDoesNotEndTheTurnOrApplyPendingSettings() throws {
+    var config = configuration()
+    let (engine, recorder) = makeEngine(config)
+    engine.pipelineStarted = true
+    engine.applyLiveConfiguration(config)
+    let client = try XCTUnwrap(engine.liveClient)
+    setBusy(engine, true)
+    config.vadMode = "auto"
+    engine.applyLiveConfiguration(config)
+    for _ in 0..<2 {
+      client.fixtureServerClose(code: .invalidFramePayloadData, reason: "Invalid argument")
+    }
+    drain(engine)
+    XCTAssertTrue(isBusy(engine))
+    XCTAssertTrue(engine.liveClient === client)
+    XCTAssertFalse(
+      recorder.events.contains {
+        if case .failure = $0 { return true }
+        return false
+      })
+    XCTAssertTrue(
+      recorder.events.contains {
+        if case .processingStatus = $0 { return true }
+        return false
+      })
+    engine.sessionQueue.sync {
+      engine.settle(turnId: 0, route: "REST", outcome: .empty(audioDuration: 1))
+    }
+    drain(engine)
+    XCTAssertEqual(engine.config.vadMode, "auto")
+  }
+
   func testAnIdleEngineSwapsTheClientAndLeavesTheMicrophoneAlone() throws {
     var config = configuration()
     let (engine, _) = makeEngine(config)
