@@ -159,7 +159,7 @@ metrics and do not rename dispatch latency as visible-text latency.
 - `make profile-microphone` builds and uses `Scripts/run.sh` to launch a microphone
   readiness probe under a bounded Instruments attach. It changes the running app
   and briefly captures audio. It is not a window/frame benchmark or a fresh setup.
-- `Sources/Support/RuntimeReport.swift` and History timing can identify build and
+- `Sources/Support/SystemSupport.swift` (`RuntimeReport`) and History timing can identify build and
   engine state; use only explicit metadata fields. No existing reviewed helper
   establishes destination-frame presentation.
 
