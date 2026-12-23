@@ -14,27 +14,27 @@ final class FrontmostAppCache: @unchecked Sendable {
   private var latest: FrontmostApp?
   private let center: NotificationCenter
   private var observer: NSObjectProtocol?
-  private let focusedProcess: () -> pid_t?
+  private let focusedProcess: (DispatchTime) -> Focus
   private let focusedElementProcess: () -> pid_t?
   private let workspaceProcess: () -> pid_t?
-
-  convenience init() {
-    self.init(
-      focusedProcess: Self.focusedApplicationPID, focusedElementProcess: Self.focusedElementPID,
-      workspaceProcess: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
-  }
 
   init(
     center: NotificationCenter = NSWorkspace.shared.notificationCenter,
     initial: FrontmostApp? = NSWorkspace.shared.frontmostApplication.map(FrontmostApp.init),
-    focusedProcess: @escaping () -> pid_t?,
+    focusedProcess: (() -> pid_t?)? = nil,
     focusedElementProcess: (() -> pid_t?)? = nil,
-    workspaceProcess: @escaping () -> pid_t?
+    workspaceProcess: @escaping () -> pid_t? = {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier
+    },
+    query: AXFocusQuery = AXFocusQuery()
   ) {
     self.center = center
     self.latest = initial
-    self.focusedProcess = focusedProcess
-    self.focusedElementProcess = focusedElementProcess ?? focusedProcess
+    self.focusedProcess = { deadline in
+      if let focusedProcess { return Focus(status: .success, pid: focusedProcess()) }
+      return Self.applicationFocus(query, deadline: deadline)
+    }
+    self.focusedElementProcess = focusedElementProcess ?? focusedProcess ?? query.focusedElementPID
     self.workspaceProcess = workspaceProcess
     // No queue: the update happens on the posting thread, with no extra hop to fall behind.
     observer = center.addObserver(
@@ -75,16 +75,24 @@ final class FrontmostAppCache: @unchecked Sendable {
     return verifiedProcessIdentifier(timeout: timeout)
   }
 
-  func verifiedProcessIdentifier() -> pid_t? {
-    verifiedProcessIdentifier(timeout: Self.focusBudget)
-  }
-
-  func verifiedProcessIdentifier(timeout: Float) -> pid_t? {
+  func verifiedProcessIdentifier(timeout: Float = queryTimeout, expected: pid_t? = nil) -> pid_t? {
     let budget = min(timeout, Self.focusBudget)
     guard budget > 0 else { return nil }
     let deadline = DispatchTime.now() + Double(budget)
+    let focus = focusedProcess(deadline)
+    let workspace = workspaceProcess()
+    let late = DispatchTime.now() >= deadline
     // Accessory panels can hold keyboard focus without becoming the active workspace app.
-    guard let pid = focusedProcess(), pid > 0, workspaceProcess() == pid, .now() < deadline else {
+    guard let pid = focus.pid, pid > 0, workspace == pid, expected == nil || expected == pid,
+      focus.rejection == nil, !late
+    else {
+      if let expected {
+        let reason = late ? "deadline" : focus.rejection ?? "PID mismatch"
+        Log.debug(
+          "INJECT",
+          "Paste declined (\(reason)) target=\(expected) workspace=\(workspace.map(String.init) ?? "nil")"
+            + " axStatus=\(focus.status.rawValue) axPID=\(focus.pid.map(String.init) ?? "nil")")
+      }
       return nil
     }
     return pid
@@ -96,34 +104,106 @@ final class FrontmostAppCache: @unchecked Sendable {
 
   func verifiedDirectInsertionPID() -> pid_t? {
     let deadline = DispatchTime.now() + Double(Self.focusBudget)
-    guard let pid = verifiedProcessIdentifier(), ownsFocusedElement(pid), .now() < deadline
+    guard let pid = verifiedProcessIdentifier(), .now() < deadline, ownsFocusedElement(pid),
+      .now() < deadline
     else { return nil }
     return pid
   }
 
-  // This timeout is process-wide. Use the same fixed default as PermissionHealthProbe.
-  // The injector checks its own deadline again after the query, before any write.
-  private static let timeoutStatus = AXUIElementSetMessagingTimeout(
-    AXUIElementCreateSystemWide(), queryTimeout)
-
   static func focusedApplicationPID() -> pid_t? {
-    focusedPID(kAXFocusedApplicationAttribute as CFString)
+    AXFocusQuery().strictPID(kAXFocusedApplicationAttribute)
   }
 
-  static func focusedElementPID() -> pid_t? {
-    focusedPID(kAXFocusedUIElementAttribute as CFString)
+  private struct Focus {
+    let status: AXError
+    let pid: pid_t?
+    var rejection: String?
   }
 
-  private static func focusedPID(_ attribute: CFString) -> pid_t? {
-    guard focusBudget > 0, timeoutStatus == .success else { return nil }
-    let systemWide = AXUIElementCreateSystemWide()
-    var value: CFTypeRef?
-    guard
-      AXUIElementCopyAttributeValue(systemWide, attribute, &value) == .success,
-      let value, CFGetTypeID(value) == AXUIElementGetTypeID()
-    else { return nil }
+  private static func applicationFocus(_ query: AXFocusQuery, deadline: DispatchTime) -> Focus {
+    let (status, value) = query.system(kAXFocusedApplicationAttribute)
+    guard status == .success || status == .noValue, let pid = AXFocusQuery.pid(value) else {
+      return Focus(status: status, pid: nil, rejection: "AX application unavailable")
+    }
+    var focus = Focus(status: status, pid: pid)
+    guard status == .noValue else { return focus }
+
+    // Chromium can return the focused application before it exposes a focused field.
+    // Never substitute the workspace app here. It may be behind a non-activating panel.
+    let (check, frontmost) = query.frontmost(value, deadline: deadline)
+    guard check == .success, frontmost, DispatchTime.now() < deadline else {
+      focus.rejection =
+        check == .success ? "AXFrontmost=false" : "AXFrontmost status=\(check.rawValue)"
+      return focus
+    }
+    // A panel may have acquired keyboard focus during the extra round trip.
+    // Any conflicting owner vetoes paste. Only .success can establish direct insertion.
+    let (elementStatus, element) = query.system(kAXFocusedUIElementAttribute)
+    if elementStatus == .noValue && element == nil { return focus }
+    let owner = AXFocusQuery.pid(element)
+    if (elementStatus != .success && elementStatus != .noValue) || owner != pid {
+      focus.rejection =
+        "AX element status=\(elementStatus.rawValue) pid=\(owner.map(String.init) ?? "nil")"
+    }
+    return focus
+  }
+}
+
+/// Shared read-only AX queries. The permission probe can check reachability even when
+/// the focus information is insufficient to authorize a paste.
+struct AXFocusQuery {
+  typealias Reply = (AXError, CFTypeRef?)
+
+  // A system-wide timeout changes the process default. Never shorten it for one caller.
+  private static let timeoutStatus = AXUIElementSetMessagingTimeout(
+    AXUIElementCreateSystemWide(), FrontmostAppCache.queryTimeout)
+
+  var system: (String) -> Reply = { attribute in
+    guard timeoutStatus == .success else { return (timeoutStatus, nil) }
+    return read(AXUIElementCreateSystemWide(), attribute)
+  }
+  var setTimeout: (AXUIElement, Float) -> AXError = AXUIElementSetMessagingTimeout
+  var readFrontmost: (AXUIElement) -> Reply = { read($0, kAXFrontmostAttribute) }
+
+  private static func read(_ element: AXUIElement, _ attribute: String) -> Reply {
+    // The SDK marks the out parameter CF_RETURNS_RETAINED, including a populated .noValue.
+    var value: CFTypeRef? = nil
+    let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    return (status, value)
+  }
+
+  static func pid(_ value: CFTypeRef?) -> pid_t? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
     var pid: pid_t = 0
     guard AXUIElementGetPid(value as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
     return pid
+  }
+
+  func focusedElementPID() -> pid_t? {
+    strictPID(kAXFocusedUIElementAttribute)
+  }
+
+  func strictPID(_ attribute: String) -> pid_t? {
+    guard FrontmostAppCache.focusBudget > 0 else { return nil }
+    let (status, value) = system(attribute)
+    return status == .success ? Self.pid(value) : nil
+  }
+
+  func frontmost(_ value: CFTypeRef?, deadline: DispatchTime) -> (AXError, Bool) {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+      return (.invalidUIElement, false)
+    }
+    let application = value as! AXUIElement
+    let now = DispatchTime.now()
+    guard now < deadline else { return (.cannotComplete, false) }
+    let remaining = Float(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+    let timeout = setTimeout(application, remaining)
+    guard timeout == .success else { return (timeout, false) }
+    guard DispatchTime.now() < deadline else { return (.cannotComplete, false) }
+    let (status, flag) = readFrontmost(application)
+    guard DispatchTime.now() < deadline else { return (.cannotComplete, false) }
+    guard status == .success else { return (status, false) }
+    guard let flag, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return (.noValue, false) }
+    return (.success, CFEqual(flag, kCFBooleanTrue))
   }
 }

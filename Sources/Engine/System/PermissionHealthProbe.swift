@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AVFoundation
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -64,15 +65,27 @@ public final class PermissionHealthProbe: Sendable {
     }
     return .healthy
   }
-  private static func probeFocusedApplication() -> AXError {
-    let system = AXUIElementCreateSystemWide()
-    // On this element the timeout is the process default, which FrontmostAppCache sets once.
-    let timeout = AXUIElementSetMessagingTimeout(system, FrontmostAppCache.queryTimeout)
-    guard timeout == .success else { return timeout }
-    var application: CFTypeRef?
-    let status = AXUIElementCopyAttributeValue(
-      system, kAXFocusedApplicationAttribute as CFString, &application)
-    return status == .success && application == nil ? .noValue : status
+  static func probeFocusedApplication(
+    query: AXFocusQuery = AXFocusQuery(),
+    workspacePID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+  ) -> AXError {
+    let deadline = DispatchTime.now() + Double(FrontmostAppCache.queryTimeout)
+    let (status, value) = query.system(kAXFocusedApplicationAttribute)
+    guard DispatchTime.now() < deadline else { return .cannotComplete }
+    guard status == .noValue else {
+      return status == .success && AXFocusQuery.pid(value) == nil ? .noValue : status
+    }
+    // A readable Boolean proves AX works even if the app has since lost focus.
+    // Only this permission check may substitute the workspace app for a missing value.
+    let application: CFTypeRef
+    if let value {
+      guard AXFocusQuery.pid(value) != nil else { return .invalidUIElement }
+      application = value
+    } else {
+      guard let pid = workspacePID(), pid > 0 else { return .noValue }
+      application = AXUIElementCreateApplication(pid)
+    }
+    return query.frontmost(application, deadline: deadline).0
   }
   private static func probeListenOnlyTap() -> Bool {
     guard

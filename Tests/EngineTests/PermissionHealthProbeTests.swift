@@ -7,6 +7,65 @@ import XCTest
 @testable import TokEngine
 
 final class PermissionHealthProbeTests: XCTestCase {
+  private func checkAX(_ status: AXError) async -> PermissionHealthProbe.Result {
+    await PermissionHealthProbe(
+      accessibilityGranted: { true }, inputMonitoringGranted: { true },
+      focusedApplicationProbe: { status }, listenOnlyProbe: { true }
+    ).check()
+  }
+
+  func testNoValueVerifiesTheReturnedApplicationOrUsesWorkspaceOnlyWhenMissing() async {
+    for returned in [true, false] {
+      let query = AXFocusQuery(
+        system: { attribute in
+          XCTAssertEqual(attribute, kAXFocusedApplicationAttribute)
+          return (.noValue, returned ? AXUIElementCreateApplication(41) : nil)
+        },
+        setTimeout: { _, timeout in
+          XCTAssertGreaterThan(timeout, 0)
+          XCTAssertLessThanOrEqual(timeout, FrontmostAppCache.queryTimeout)
+          return .success
+        },
+        readFrontmost: { application in
+          XCTAssertEqual(AXFocusQuery.pid(application), returned ? 41 : 42)
+          return (.success, returned ? kCFBooleanTrue : kCFBooleanFalse)
+        })
+      let status = PermissionHealthProbe.probeFocusedApplication(query: query) {
+        XCTAssertFalse(returned)
+        return 42
+      }
+      let result = await checkAX(status)
+      XCTAssertEqual(result, .healthy)
+    }
+  }
+
+  func testRealAXFailuresAndBrokenFallbackRemainStale() async {
+    for error: AXError in [.cannotComplete, .apiDisabled] {
+      for initial: AXError in [error, .noValue] {
+        let query = AXFocusQuery(
+          system: { _ in (initial, AXUIElementCreateApplication(41)) },
+          setTimeout: { _, _ in .success },
+          readFrontmost: { _ in
+            XCTAssertEqual(initial, .noValue)
+            return (error, nil)
+          })
+        let result = await checkAX(PermissionHealthProbe.probeFocusedApplication(query: query))
+        XCTAssertEqual(
+          result,
+          .staleGrant(detail: "Accessibility focus probe failed (status \(error.rawValue))."))
+      }
+    }
+    let missing = AXFocusQuery(
+      system: { _ in (.noValue, nil) }, setTimeout: { _, _ in .success },
+      readFrontmost: { _ in (.success, nil) })
+    for pid: pid_t? in [nil, 42] {
+      let status = PermissionHealthProbe.probeFocusedApplication(query: missing) { pid }
+      let result = await checkAX(status)
+      XCTAssertEqual(
+        result, .staleGrant(detail: "Accessibility focus probe failed (status -25212)."))
+    }
+  }
+
   func testChecksBothGrantsOffMain() async {
     let probe = PermissionHealthProbe(
       accessibilityGranted: {

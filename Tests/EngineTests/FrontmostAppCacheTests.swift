@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AppKit
+import ApplicationServices
 import XCTest
 
 @testable import TokEngine
@@ -15,6 +16,92 @@ final class FrontmostAppCacheTests: XCTestCase {
   ) -> FrontmostAppCache {
     FrontmostAppCache(
       center: center, initial: editor, focusedProcess: { focused }, workspaceProcess: { 41 })
+  }
+
+  private func cache(
+    application: AXFocusQuery.Reply = (.noValue, AXUIElementCreateApplication(41)),
+    element: AXFocusQuery.Reply = (.noValue, nil),
+    setTimeout: @escaping (AXUIElement, Float) -> AXError = { _, _ in .success },
+    readFrontmost: @escaping (AXUIElement) -> AXFocusQuery.Reply = { _ in (.success, kCFBooleanTrue)
+    }
+  ) -> FrontmostAppCache {
+    let query = AXFocusQuery(
+      system: { attribute in
+        if attribute == kAXFocusedApplicationAttribute { return application }
+        XCTAssertEqual(attribute, kAXFocusedUIElementAttribute)
+        return element
+      }, setTimeout: setTimeout, readFrontmost: readFrontmost)
+    return FrontmostAppCache(
+      center: NotificationCenter(), initial: editor, workspaceProcess: { 41 }, query: query)
+  }
+
+  func testNoValueWithFrontmostApplicationCanPasteButCannotInsertWithoutAField() {
+    let application = AXUIElementCreateApplication(41)
+    let focus = cache(
+      application: (.noValue, application),
+      setTimeout: { target, timeout in
+        XCTAssertTrue(target === application)
+        XCTAssertGreaterThan(timeout, 0)
+        XCTAssertLessThanOrEqual(timeout, 0.02)
+        return .success
+      },
+      readFrontmost: { target in
+        XCTAssertTrue(target === application)
+        return (.success, kCFBooleanTrue)
+      })
+    XCTAssertEqual(focus.verifiedProcessIdentifier(timeout: 0.02, expected: 41), 41)
+    XCTAssertNil(cache().verifiedDirectInsertionPID())
+    XCTAssertNil(cache().verifiedProcessIdentifier(expected: 42))
+    let matching = AXUIElementCreateApplication(41)
+    let noField = cache(element: (.noValue, matching))
+    XCTAssertEqual(noField.verifiedProcessIdentifier(), 41)
+    XCTAssertNil(noField.verifiedDirectInsertionPID())
+    XCTAssertEqual(cache(element: (.success, matching)).verifiedDirectInsertionPID(), 41)
+  }
+
+  func testNoValueCannotBypassAnAccessoryPanel() {
+    let panel = AXUIElementCreateApplication(42)
+    XCTAssertNil(cache(application: (.noValue, panel)).verifiedProcessIdentifier())
+    XCTAssertNil(cache(element: (.success, panel)).verifiedProcessIdentifier())
+    XCTAssertNil(cache(element: (.noValue, panel)).verifiedProcessIdentifier())
+    XCTAssertNil(cache(element: (.cannotComplete, nil)).verifiedProcessIdentifier())
+  }
+
+  func testOnlyAValidFrontmostApplicationCanRecoverNoValue() {
+    for reply: AXFocusQuery.Reply in [
+      (.noValue, nil), (.noValue, kCFBooleanTrue), (.success, nil),
+      (.apiDisabled, AXUIElementCreateApplication(41)),
+      (.cannotComplete, AXUIElementCreateApplication(41)),
+    ] {
+      let focus = cache(
+        application: reply,
+        readFrontmost: { _ in
+          XCTFail("No application query should run")
+          return (.success, kCFBooleanTrue)
+        })
+      XCTAssertNil(focus.verifiedProcessIdentifier())
+    }
+    for reply: AXFocusQuery.Reply in [
+      (.success, kCFBooleanFalse), (.success, nil), (.success, NSNumber(value: 1)),
+      (.apiDisabled, kCFBooleanTrue), (.cannotComplete, nil),
+    ] {
+      XCTAssertNil(cache(readFrontmost: { _ in reply }).verifiedProcessIdentifier())
+    }
+  }
+
+  func testNoValueRejectsFailedTimeoutSetupAndLateFrontmostReply() {
+    let failed = cache(
+      setTimeout: { _, _ in .cannotComplete },
+      readFrontmost: { _ in
+        XCTFail("An unbounded query must not run")
+        return (.success, kCFBooleanTrue)
+      })
+    XCTAssertNil(failed.verifiedProcessIdentifier())
+    let late = cache(readFrontmost: { _ in
+      Thread.sleep(forTimeInterval: 0.005)
+      return (.success, kCFBooleanTrue)
+    })
+    XCTAssertNil(late.verifiedProcessIdentifier(timeout: 0.001))
   }
 
   func testAnActivationReplacesTheCachedApp() {

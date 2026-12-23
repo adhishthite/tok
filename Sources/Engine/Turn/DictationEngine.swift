@@ -1295,7 +1295,8 @@ public final class DictationEngine: @unchecked Sendable {
     if isSecureInputActive() { return .secureInput }
     if turnCopyOnlyRequested { return .cancelled }
     if !isAccessibilityTrusted() { return .accessibilityRevoked }
-    guard let targetPID, targetPID > 0, frontmostApps.verifiedProcessIdentifier() == targetPID
+    guard let targetPID, targetPID > 0,
+      frontmostApps.verifiedProcessIdentifier(expected: targetPID) != nil
     else { return .focusChanged }
     return nil
   }
@@ -1432,7 +1433,8 @@ public final class DictationEngine: @unchecked Sendable {
         if self.isStopping { return .cancel }
         // Permissions may change during the live focus round trip.
         let verified =
-          self.mayDeliver && self.frontmostApps.verifiedProcessIdentifier() == targetPID
+          self.mayDeliver
+          && self.frontmostApps.verifiedProcessIdentifier(expected: targetPID) != nil
         if self.isStopping { return .cancel }
         return verified && self.mayDeliver ? .paste : .copy
       })
