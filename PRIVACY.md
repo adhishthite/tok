@@ -113,8 +113,8 @@ fails if an event carries a field that is not listed here.
 | `hour` | timestamp | UTC hour the event happened, no minutes. |
 | `app_version` | text | Tok version, such as 0.1.3. |
 | `build` | text | Tok build number. |
-| `os_version` | text | macOS version, such as 15.6. |
-| `arch` | category | arm64 or x86_64. |
+| `os_version` | text | macOS version, such as 26.6. |
+| `arch` | category | Always arm64. |
 
 ### app_launched
 

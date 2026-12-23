@@ -128,7 +128,7 @@ final class MetricsStore {
       installID: installID,
       appVersion: info["CFBundleShortVersionString"] as? String ?? "development",
       build: info["CFBundleVersion"] as? String ?? "0",
-      osVersion: "\(os.majorVersion).\(os.minorVersion)", arch: Self.architecture, date: now())
+      osVersion: "\(os.majorVersion).\(os.minorVersion)", arch: "arm64", date: now())
   }
 
   func record(_ event: MetricEvent) {
@@ -169,13 +169,5 @@ final class MetricsStore {
     defaults.set(id, forKey: Self.installIDKey)
     defaults.set(now(), forKey: Self.installIDCreatedKey)
     return id
-  }
-
-  private static var architecture: String {
-    #if arch(arm64)
-      "arm64"
-    #else
-      "x86_64"
-    #endif
   }
 }

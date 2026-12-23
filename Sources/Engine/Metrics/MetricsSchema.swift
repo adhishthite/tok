@@ -169,8 +169,8 @@ public enum MetricsSchema {
     .init("hour", kind: "timestamp", "UTC hour the event happened, no minutes."),
     .init("app_version", kind: "text", "Tok version, such as 0.1.3."),
     .init("build", kind: "text", "Tok build number."),
-    .init("os_version", kind: "text", "macOS version, such as 15.6."),
-    .init("arch", kind: "category", "arm64 or x86_64."),
+    .init("os_version", kind: "text", "macOS version, such as 26.6."),
+    .init("arch", kind: "category", "Always arm64."),
   ]
   public static let events: [MetricEventDefinition] = [
     .init(
