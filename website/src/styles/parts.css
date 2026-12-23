@@ -1,0 +1,486 @@
+/*
+ * A slab is built like the app icon: a thick polished edge around a recessed obsidian face, with
+ * bright hairlines where the two planes turn. `--lamp` swings the highlights as the page moves.
+ */
+.slab {
+  --bevel: 9px;
+  --round: 34px;
+  position: relative;
+  border: var(--bevel) solid transparent;
+  border-radius: var(--round);
+  background:
+    linear-gradient(
+      calc(155deg + var(--lamp)),
+      color-mix(in oklch, var(--color-rim) 9%, transparent),
+      transparent 46%
+    )
+    padding-box,
+    linear-gradient(
+      calc(150deg + var(--lamp) * 0.4),
+      var(--color-smoke),
+      var(--color-obsidian) 34%,
+      var(--color-void) 68%,
+      var(--color-indigo)
+    )
+    padding-box,
+    linear-gradient(
+      calc(145deg + var(--lamp)),
+      var(--color-edge),
+      var(--color-bevel) 20%,
+      var(--color-obsidian) 58%,
+      var(--color-bevel)
+    )
+    border-box;
+  box-shadow: 0 30px 60px -20px color-mix(in oklch, var(--color-black) 70%, transparent);
+}
+.slab::before,
+.slab::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+/* The outer hairline. */
+.slab::before {
+  inset: calc(var(--bevel) * -1);
+  padding: 1.25px;
+  border-radius: var(--round);
+  background: linear-gradient(
+    calc(165deg + var(--lamp) * 1.6),
+    color-mix(in oklch, var(--color-rim) 88%, transparent),
+    color-mix(in oklch, var(--color-rim) 26%, transparent) 24%,
+    color-mix(in oklch, var(--color-rim) 18%, transparent) 74%,
+    color-mix(in oklch, var(--color-rim) 58%, transparent)
+  );
+  mask:
+    linear-gradient(var(--color-black) 0 0) content-box exclude,
+    linear-gradient(var(--color-black) 0 0);
+}
+/* The inner hairline, and light pooling just inside it. */
+.slab::after {
+  inset: 0;
+  z-index: 2;
+  border-radius: calc(var(--round) - var(--bevel));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklch, var(--color-rim) 17%, transparent),
+    inset 0 1px 0 color-mix(in oklch, var(--color-rim) 26%, transparent),
+    inset 0 0 26px color-mix(in oklch, var(--color-rim) 9%, transparent);
+}
+
+/* The key. `--press` is 0 up and 1 down. */
+.key {
+  --size: var(--key-size, 7.4rem);
+  --press: 0;
+  position: relative;
+  display: block;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 26%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  cursor: pointer;
+  perspective: 700px;
+}
+.key[data-down="true"] {
+  --press: 1;
+}
+.key:focus-visible {
+  border-radius: 26%;
+  outline-offset: 8px;
+}
+/* The well the key sinks into. */
+.key::before {
+  content: "";
+  position: absolute;
+  inset: 3% -3% -9%;
+  border-radius: 27%;
+  background: var(--color-black);
+  box-shadow:
+    0 0 0 1px color-mix(in oklch, var(--color-rim) 13%, transparent),
+    0 24px 40px -8px color-mix(in oklch, var(--color-black) 80%, transparent);
+}
+.key-body {
+  position: absolute;
+  inset: 0;
+  padding: 7%;
+  border-radius: 26%;
+  background: linear-gradient(
+    calc(145deg + var(--lamp)),
+    var(--color-edge),
+    var(--color-bevel) 24%,
+    var(--color-obsidian) 62%,
+    var(--color-bevel)
+  );
+  box-shadow:
+    inset 0 1.5px 0 color-mix(in oklch, var(--color-rim) 75%, transparent),
+    inset 0 0 0 1px color-mix(in oklch, var(--color-rim) 22%, transparent),
+    0 calc(var(--size) * 0.085 * (1 - var(--press))) 0 var(--color-obsidian),
+    0 calc(var(--size) * 0.085 * (1 - var(--press)) + 1px) 0
+    color-mix(in oklch, var(--color-rim) 22%, transparent);
+  transform: translateY(calc(var(--size) * (0.068 * var(--press) - 0.02)))
+    scale(calc(1 - 0.028 * var(--press)));
+  transition:
+    transform 420ms var(--ease-spring),
+    box-shadow 300ms var(--ease-settle);
+}
+.key[data-down="true"] .key-body {
+  transition-duration: 110ms;
+  transition-timing-function: var(--ease-settle);
+}
+.key-face {
+  position: relative;
+  display: block;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 23%;
+  background: linear-gradient(
+    150deg,
+    var(--color-smoke),
+    var(--color-obsidian) 38%,
+    var(--color-void) 70%,
+    var(--color-indigo)
+  );
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklch, var(--color-rim) 24%, transparent),
+    inset 0 0 calc(var(--size) * 0.1) color-mix(in oklch, var(--color-rim) 14%, transparent);
+  color: var(--color-ice);
+}
+/* The backlight, and the hard diagonal reflection from the icon. */
+.key-face::before,
+.key-face::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.key-face::before {
+  background: radial-gradient(
+    circle at 50% 60%,
+    color-mix(in oklch, var(--color-electric) 88%, transparent),
+    color-mix(in oklch, var(--color-cobalt) 62%, transparent) 42%,
+    transparent 82%
+  );
+  opacity: 0.2;
+  transition: opacity 260ms;
+}
+.key[data-lit="true"] .key-face::before {
+  opacity: 1;
+}
+.key-face::after {
+  background: linear-gradient(
+    calc(135deg + var(--lamp) * 0.5),
+    color-mix(in oklch, var(--color-rim) 19%, transparent),
+    color-mix(in oklch, var(--color-rim) 7%, transparent) 42%,
+    transparent 42.6%
+  );
+}
+.key-legend {
+  position: absolute;
+  z-index: 1;
+  top: 10%;
+  right: 15%;
+  font-family: var(--font-mac);
+  font-size: calc(var(--size) * 0.17);
+  font-weight: 500;
+}
+.key-globe {
+  position: absolute;
+  z-index: 1;
+  bottom: 14%;
+  left: 14%;
+  width: 20%;
+  stroke: currentColor;
+  stroke-width: 1.7;
+}
+
+/* A light text window. */
+.window {
+  overflow: hidden;
+  border-radius: 20px;
+  background: linear-gradient(
+    calc(170deg + var(--lamp)),
+    var(--color-white),
+    var(--color-ice) 40%,
+    var(--color-frost)
+  );
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklch, var(--color-white) 80%, transparent),
+    0 0 0 1px color-mix(in oklch, var(--color-black) 40%, transparent),
+    0 40px 80px -24px color-mix(in oklch, var(--color-black) 80%, transparent),
+    0 0 90px -20px color-mix(in oklch, var(--color-electric) 40%, transparent);
+  color: var(--color-ink);
+  font-family: var(--font-mac);
+}
+.window-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 2.6rem;
+  color: var(--color-slate);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+.window-lights {
+  position: absolute;
+  left: 1rem;
+  display: flex;
+  gap: 0.45rem;
+}
+.window-lights i {
+  width: 0.72rem;
+  height: 0.72rem;
+  border-radius: 50%;
+  background: color-mix(in oklch, var(--color-slate) 28%, transparent);
+}
+.window-text {
+  padding: 1.1rem 1.6rem 1.4rem;
+  font-size: 1.5rem;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+.window-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1.2rem;
+  min-height: 3.9rem;
+  padding: 0.6rem 1.2rem;
+  border-top: 1px solid color-mix(in oklch, var(--color-slate) 18%, transparent);
+  font-size: 0.9rem;
+}
+.ghost {
+  color: color-mix(in oklch, var(--color-slate) 92%, transparent);
+}
+
+/* The caret is the lit core of the icon at its smallest. */
+.caret {
+  display: inline-block;
+  width: 3px;
+  height: 1.2em;
+  margin-inline: 1px 3px;
+  border-radius: 2px;
+  background: var(--color-cobalt);
+  vertical-align: -0.22em;
+  animation: blink 1.1s steps(1) infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.landed {
+  padding-block: 0.16em;
+  border-radius: 6px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  animation: land 1.9s var(--ease-settle) both;
+}
+@keyframes land {
+  0% {
+    background: color-mix(in oklch, var(--color-electric) 85%, transparent);
+    color: var(--color-white);
+  }
+  28% {
+    background: color-mix(in oklch, var(--color-electric) 46%, transparent);
+    color: var(--color-ink);
+  }
+  100% {
+    background: color-mix(in oklch, var(--color-electric) 0%, transparent);
+    color: var(--color-ink);
+  }
+}
+.landed-space {
+  white-space: pre-wrap;
+}
+
+.clipboard {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+}
+.clipboard svg {
+  flex: none;
+  width: 1.05rem;
+  stroke: var(--color-slate);
+  stroke-width: 1.5;
+}
+.clipboard-words {
+  display: grid;
+  line-height: 1.3;
+  perspective: 300px;
+}
+.clipboard-note {
+  color: var(--color-slate);
+  font-size: 0.8rem;
+}
+.clipboard-content {
+  font-weight: 600;
+  animation: turn 420ms var(--ease-settle);
+}
+@keyframes turn {
+  from {
+    transform: rotateX(-85deg) translateY(0.4rem);
+    opacity: 0;
+  }
+}
+
+/* One capsule of light on its way to the cursor. */
+.spark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 6;
+  width: 20px;
+  height: 60px;
+  border-radius: 10px;
+  background: linear-gradient(var(--color-white), var(--color-ice) 55%, var(--color-sky));
+  box-shadow:
+    0 0 18px 4px var(--color-sky),
+    0 0 60px 14px color-mix(in oklch, var(--color-electric) 70%, transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  height: 3.3rem;
+  padding: 0.1rem 1.7rem 0;
+  border-radius: 99px;
+  background: linear-gradient(var(--color-white), var(--color-frost));
+  box-shadow:
+    inset 0 1px 0 var(--color-white),
+    0 0 34px -4px color-mix(in oklch, var(--color-electric) 70%, transparent);
+  color: var(--color-ink);
+  font-size: 1.22rem;
+  font-weight: 620;
+  transition:
+    transform 380ms var(--ease-spring),
+    box-shadow 200ms;
+}
+.button:hover {
+  box-shadow:
+    inset 0 1px 0 var(--color-white),
+    0 0 46px 2px color-mix(in oklch, var(--color-electric) 85%, transparent);
+}
+.button:active {
+  transform: scale(0.96);
+  transition-duration: 90ms;
+}
+.link {
+  color: var(--color-ice);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: color-mix(in oklch, currentColor 40%, transparent);
+  text-underline-offset: 0.24em;
+  cursor: pointer;
+  transition: text-decoration-color 150ms;
+}
+.link:hover {
+  text-decoration-color: currentColor;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.9rem 1.6rem;
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.2rem;
+  cursor: pointer;
+}
+.switch input {
+  flex: none;
+  appearance: none;
+  position: relative;
+  width: 2.7rem;
+  height: 1.6rem;
+  border-radius: 99px;
+  background: color-mix(in oklch, var(--color-dim) 34%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklch, var(--color-dim) 90%, transparent);
+  cursor: pointer;
+  transition: background 220ms;
+}
+.switch input::before {
+  content: "";
+  position: absolute;
+  top: 0.25rem;
+  left: 0.27rem;
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 99px;
+  background: var(--color-ice);
+  transition:
+    transform 420ms var(--ease-spring),
+    width 200ms;
+}
+.switch input:checked {
+  background: var(--color-cobalt);
+  box-shadow:
+    inset 0 0 0 1.5px var(--color-electric),
+    0 0 16px color-mix(in oklch, var(--color-electric) 45%, transparent);
+}
+.switch input:checked::before {
+  transform: translateX(1.06rem);
+}
+.switch:active input::before {
+  width: 1.3rem;
+}
+.window .switch input:not(:checked) {
+  background: color-mix(in oklch, var(--color-slate) 45%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--color-slate);
+}
+.window .switch input::before {
+  background: var(--color-white);
+}
+
+.segments {
+  display: inline-flex;
+  padding: 4px;
+  border-radius: 99px;
+  background: color-mix(in oklch, var(--color-smoke) 60%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklch, var(--color-rim) 18%, transparent),
+    inset 0 1px 6px color-mix(in oklch, var(--color-black) 50%, transparent);
+}
+.segments label {
+  display: grid;
+  place-items: center;
+  min-height: 2.45rem;
+  padding: 0.1rem 1.1rem 0;
+  border-radius: 99px;
+  color: var(--color-haze);
+  font-weight: 540;
+  cursor: pointer;
+  transition:
+    background 200ms,
+    color 200ms;
+}
+.segments label:hover {
+  color: var(--color-ice);
+}
+.segments label:has(:checked) {
+  background: linear-gradient(
+    color-mix(in oklch, var(--color-cobalt) 88%, var(--color-ice)),
+    var(--color-cobalt)
+  );
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--color-rim) 45%, transparent);
+  color: var(--color-white);
+}
+.segments label:has(:focus-visible) {
+  outline: 2.5px solid var(--color-sky);
+  outline-offset: 2px;
+}
+.segments input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}

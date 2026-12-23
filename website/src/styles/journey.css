@@ -1,0 +1,194 @@
+.journey-intro {
+  padding-block: clamp(5rem, 11vw, 9rem) clamp(1rem, 4vw, 3rem);
+}
+.journey-track {
+  height: 640vh;
+}
+.journey-stage {
+  position: sticky;
+  top: 0;
+  height: 100svh;
+  overflow: clip;
+  isolation: isolate;
+}
+.journey-light {
+  position: absolute;
+  inset: 0;
+  /* Light pools are larger than the stage. They fade out before its top and bottom edges. */
+  mask: linear-gradient(transparent, var(--color-black) 26% 74%, transparent);
+}
+.journey-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.journey-world > * {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.journey-overlay {
+  pointer-events: none;
+}
+.journey-text {
+  width: 600px;
+}
+.journey-text .window-text {
+  min-height: 9.6rem;
+}
+
+.routes {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  gap: 290px;
+  width: 480px;
+  line-height: 1.25;
+  transition: opacity 300ms;
+}
+.route {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  color: var(--color-haze);
+  transition: opacity 300ms;
+}
+.route b {
+  color: var(--color-ice);
+  font-size: 1.3rem;
+  font-weight: 580;
+}
+.route-backup[data-open="false"] {
+  opacity: 0;
+}
+.route-first {
+  align-self: end;
+}
+.route-first[data-lost="true"] b {
+  color: var(--color-dim);
+}
+.journey-stage:not([data-step="stall"]) .routes {
+  opacity: 0;
+}
+
+.journey-caption {
+  position: absolute;
+  inset: clamp(4.5rem, 12svh, 7rem) 0 auto;
+}
+.captions {
+  display: grid;
+}
+.captions li {
+  grid-area: 1 / 1;
+  max-width: 25rem;
+  opacity: 0;
+  transform: translateY(1.4rem);
+  visibility: hidden;
+  transition:
+    opacity 160ms,
+    transform 420ms var(--ease-settle),
+    visibility 0s 160ms;
+}
+.captions li[data-past="true"] {
+  transform: translateY(-1.4rem);
+}
+.captions li[data-active="true"] {
+  opacity: 1;
+  transform: none;
+  visibility: visible;
+  transition:
+    opacity 260ms 120ms,
+    transform 520ms 100ms var(--ease-settle),
+    visibility 0s;
+}
+.captions h3 {
+  font-size: clamp(2.2rem, 4vw, 3.6rem);
+  font-weight: 560;
+  font-stretch: 112%;
+  line-height: 1;
+  letter-spacing: -0.032em;
+}
+.captions p {
+  margin-top: 0.8rem;
+  font-size: 1.12rem;
+  line-height: 1.42;
+}
+
+.rail {
+  position: absolute;
+  inset: auto 0 clamp(1.8rem, 7svh, 4rem);
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: clamp(0.4rem, 1.2vw, 1.1rem);
+}
+.rail button {
+  display: grid;
+  gap: 0.6rem;
+  align-content: end;
+  width: 100%;
+  min-height: 2.75rem;
+  padding-block: 0.6rem;
+  color: var(--color-dim);
+  text-align: left;
+  cursor: pointer;
+  transition: color 200ms;
+}
+.rail button:hover,
+.rail button[aria-current="step"] {
+  color: var(--color-ice);
+}
+.rail i {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--color-smoke) 90%, var(--color-dim));
+}
+.rail i::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--color-cobalt), var(--color-sky));
+  transform: translateX(calc((var(--fill, 0) - 1) * 100%));
+}
+
+[data-bench="portrait"] .journey-text {
+  width: 344px;
+}
+[data-bench="portrait"] .window-text {
+  min-height: 8rem;
+  padding: 0.9rem 1.2rem 1.1rem;
+  font-size: 1.25rem;
+}
+[data-bench="portrait"] .routes {
+  grid-template-rows: none;
+  grid-template-columns: 1fr 1fr;
+  gap: 184px;
+  width: 408px;
+  align-items: center;
+}
+[data-bench="portrait"] .route {
+  display: grid;
+  align-self: center;
+  justify-content: start;
+  gap: 0;
+  font-size: 0.95rem;
+}
+[data-bench="portrait"] .route-first {
+  justify-content: end;
+  text-align: right;
+}
+[data-bench="portrait"] .route b {
+  font-size: 1.05rem;
+}
+@media (max-width: 760px) {
+  .captions p {
+    font-size: 1.04rem;
+  }
+  .rail span {
+    display: none;
+  }
+}

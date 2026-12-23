@@ -1,0 +1,80 @@
+/* Only the characters this page uses. See scripts/subset-font.sh. */
+@font-face {
+  font-family: "Anek Devanagari Variable";
+  font-weight: 400 650;
+  font-display: swap;
+  src: url("../fonts/anek-devanagari-subset.woff2") format("woff2");
+  unicode-range: U+0900-097F, U+200C-200D;
+}
+
+/*
+ * The materials of the app icon (Resources/TokIcon.svg).
+ *
+ * Obsidian is where nothing has been said yet. Blue is voice in flight. White is text that has
+ * arrived, or a control that takes you somewhere. Keep white for those.
+ */
+@theme {
+  --font-sans: "Anek Latin Variable", "Anek Devanagari Variable", system-ui, sans-serif;
+  --font-mac: -apple-system, "SF Pro Text", "Anek Devanagari Variable", system-ui, sans-serif;
+
+  /* The tile, from its shadow up to its polished edge. */
+  --color-void: oklch(14.2% 0.052 270);
+  --color-obsidian: oklch(18.6% 0.062 269);
+  --color-indigo: oklch(24.5% 0.088 268);
+  --color-smoke: oklch(28% 0.058 268);
+  --color-bevel: oklch(41% 0.052 266);
+  --color-edge: oklch(56% 0.045 264);
+  --color-rim: oklch(93% 0.03 262);
+
+  /* The blades, from the outside in. src/light/colors.ts has the same values. */
+  --color-violet: oklch(50% 0.22 274);
+  --color-cobalt: oklch(55% 0.21 264);
+  --color-electric: oklch(70% 0.165 256);
+  --color-sky: oklch(80% 0.11 251);
+
+  /* The lit core, and ink on it. */
+  --color-ice: oklch(97% 0.012 258);
+  --color-frost: oklch(91% 0.028 260);
+  --color-ink: oklch(20% 0.045 270);
+  --color-slate: oklch(43% 0.05 267);
+
+  /* Text on obsidian. */
+  --color-haze: oklch(83% 0.035 264);
+  --color-dim: oklch(71% 0.045 266);
+
+  /* Neutrals carry the brand hue, so gradients do not pass through other colors. */
+  --color-white: oklch(100% 0 264);
+  --color-black: oklch(0% 0 264);
+  --color-plate: oklch(15.2% 0.0095 285);
+
+  /* A spring with one small overshoot, for things a visitor pushes. */
+  --ease-spring: linear(
+    0,
+    0.009,
+    0.035 2.1%,
+    0.141,
+    0.281 6.7%,
+    0.723 12.9%,
+    0.938 16.7%,
+    1.017,
+    1.077,
+    1.121,
+    1.149 24.3%,
+    1.159,
+    1.163,
+    1.161,
+    1.154 29.9%,
+    1.129 32.8%,
+    1.051 39.6%,
+    1.017 43.1%,
+    0.991,
+    0.977 51%,
+    0.974 53.8%,
+    0.975 57.1%,
+    0.997 69.8%,
+    1.003 76.9%,
+    1.004 83.8%,
+    1
+  );
+  --ease-settle: cubic-bezier(0.2, 0.85, 0.25, 1);
+}

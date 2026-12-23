@@ -1,0 +1,452 @@
+.anywhere,
+.vocabulary,
+.privacy,
+.setup {
+  padding-block: clamp(5.5rem, 11vw, 10rem);
+}
+
+.anywhere-head,
+.privacy-head {
+  display: grid;
+  align-items: end;
+  gap: 1.4rem 4rem;
+}
+.anywhere {
+  padding-bottom: clamp(3rem, 5vw, 4.5rem);
+}
+.anywhere-head .display {
+  max-width: none;
+}
+.anywhere-head .display span {
+  display: block;
+}
+.stack {
+  --drift: 0;
+  position: relative;
+  display: grid;
+  gap: 1.6rem;
+  margin-top: clamp(2.5rem, 5vw, 4.5rem);
+}
+.stack .window-text {
+  font-size: 1.3rem;
+}
+/* Nothing lands until the row is on screen. Then the windows fill one after another. */
+.stack .landed {
+  animation-play-state: paused;
+  animation-name: arrive;
+}
+.stack[data-seen="true"] .landed {
+  animation-play-state: running;
+}
+.stack-notes .landed {
+  animation-delay: 420ms;
+}
+.stack-chat .landed {
+  animation-delay: 840ms;
+}
+@keyframes arrive {
+  0% {
+    background: color-mix(in oklch, var(--color-electric) 0%, transparent);
+    color: transparent;
+  }
+  6% {
+    background: color-mix(in oklch, var(--color-electric) 85%, transparent);
+    color: var(--color-white);
+  }
+  32% {
+    background: color-mix(in oklch, var(--color-electric) 46%, transparent);
+    color: var(--color-ink);
+  }
+  100% {
+    background: color-mix(in oklch, var(--color-electric) 0%, transparent);
+    color: var(--color-ink);
+  }
+}
+.mail-row {
+  margin-bottom: 0.6rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid color-mix(in oklch, var(--color-slate) 18%, transparent);
+  color: var(--color-slate);
+  font-size: 1.05rem;
+}
+.notes-title {
+  font-size: 1.6rem;
+  font-weight: 640;
+}
+.bubble {
+  width: fit-content;
+  padding: 0.35rem 1rem;
+  border-radius: 1.3rem;
+  background: color-mix(in oklch, var(--color-slate) 16%, transparent);
+}
+.reply {
+  margin-top: 1.1rem;
+  padding: 0.45rem 1.1rem;
+  white-space: nowrap;
+  border-radius: 1.5rem;
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklch, var(--color-slate) 34%, transparent);
+}
+@media (min-width: 1000px) {
+  .anywhere-head,
+  .privacy-head {
+    grid-template-columns: 1.15fr 1fr;
+  }
+  .anywhere-head {
+    grid-template-columns: 1.65fr 1fr;
+  }
+  .stack {
+    grid-template-columns: repeat(24, minmax(0, 1fr));
+    padding-bottom: 5rem;
+  }
+  .stack > * {
+    grid-row: 1;
+  }
+  .stack-mail {
+    grid-column: 1 / 13;
+    transform: translateY(calc(var(--drift) * -18px));
+  }
+  .stack-notes {
+    grid-column: 15 / 25;
+    transform: translateY(calc(1rem + var(--drift) * 26px));
+  }
+  .stack-chat {
+    grid-column: 10 / 21;
+    z-index: 1;
+    transform: translateY(calc(12.4rem + var(--drift) * -74px));
+  }
+}
+
+.vocabulary {
+  display: grid;
+  align-items: center;
+  gap: 3.5rem clamp(2.5rem, 6vw, 6.5rem);
+}
+.vocabulary-side .body {
+  margin-top: 1.4rem;
+}
+.rules {
+  --round: 26px;
+  display: grid;
+  margin-top: 2rem;
+}
+.rule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.6rem;
+  padding-inline: 0.7rem;
+  color: var(--color-dim);
+}
+.rule + .rule {
+  border-top: 1px solid color-mix(in oklch, var(--color-rim) 11%, transparent);
+}
+.rule svg {
+  width: 1.2rem;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rule input {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+  height: 3.2rem;
+  padding-inline: 0.6rem;
+  border-radius: 10px;
+  color: var(--color-haze);
+  font-size: 1.15rem;
+}
+.rule input:last-child {
+  color: var(--color-ice);
+  font-weight: 580;
+}
+.rule input:focus-visible {
+  outline-offset: -5px;
+}
+.vocabulary-polish {
+  color: var(--color-dim);
+}
+.vocabulary-line {
+  color: var(--color-haze);
+  font-size: clamp(2rem, 4.2vw, 4.2rem);
+  font-stretch: 106%;
+  font-weight: 480;
+  line-height: 1.95;
+  letter-spacing: -0.022em;
+  text-wrap: wrap;
+}
+/* The corrected word sits in a lens. What was heard stays readable above it. */
+.corrected {
+  position: relative;
+  display: inline-block;
+  padding: 0.04em 0.28em 0;
+  margin-inline: -0.06em;
+  border-radius: 0.36em;
+  background: linear-gradient(
+    calc(160deg + var(--lamp)),
+    color-mix(in oklch, var(--color-electric) 38%, transparent),
+    color-mix(in oklch, var(--color-cobalt) 30%, transparent) 45%,
+    color-mix(in oklch, var(--color-electric) 44%, transparent)
+  );
+  box-shadow:
+    inset 0 1.5px 0 color-mix(in oklch, var(--color-rim) 75%, transparent),
+    inset 0 0 0 1px color-mix(in oklch, var(--color-sky) 50%, transparent),
+    inset 0 0 0.35em color-mix(in oklch, var(--color-sky) 42%, transparent),
+    0 0 34px -6px color-mix(in oklch, var(--color-electric) 60%, transparent);
+  line-height: 1.12;
+  animation: focus 520ms var(--ease-spring);
+}
+.corrected b {
+  color: var(--color-white);
+  font-weight: 600;
+}
+.corrected s {
+  position: absolute;
+  bottom: calc(100% + 0.35em);
+  left: 0.75em;
+  color: var(--color-dim);
+  font-size: 0.34em;
+  letter-spacing: 0;
+  line-height: 1;
+  white-space: nowrap;
+}
+@keyframes focus {
+  from {
+    transform: scale(1.12, 0.86);
+  }
+}
+@media (min-width: 1000px) {
+  .vocabulary {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  }
+}
+
+.privacy-grid {
+  display: grid;
+  gap: 3rem clamp(2.5rem, 5vw, 5rem);
+  margin-top: clamp(2.5rem, 5vw, 4rem);
+}
+.shared {
+  --drift: 0;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  gap: 1.5rem;
+  min-height: 29rem;
+  padding: 8.4rem clamp(1.1rem, 3vw, 2.2rem) 1.6rem;
+}
+.shared-overlay {
+  position: absolute;
+  top: 2rem;
+  left: 50%;
+  width: calc(100% + 13rem);
+  height: 0;
+  transform: translate(-50%, calc(-1 * var(--bleed, 8.1rem) + var(--drift) * -10px));
+}
+.shared-history {
+  position: relative;
+  transform: translateY(calc(var(--drift) * 10px));
+}
+.shared-history > p {
+  color: var(--color-ice);
+  font-size: 1.3rem;
+  font-weight: 580;
+}
+.shared-history ul {
+  margin-top: 0.5rem;
+}
+.shared-history li {
+  padding-block: 0.75rem;
+  border-top: 1px solid color-mix(in oklch, var(--color-rim) 12%, transparent);
+  font-size: 1.12rem;
+  transition:
+    opacity 300ms,
+    transform 480ms var(--ease-settle);
+}
+.shared-history li:nth-child(2) {
+  transition-delay: 50ms;
+}
+.shared-history li:nth-child(3) {
+  transition-delay: 100ms;
+}
+.shared-history[data-on="false"] li {
+  opacity: 0;
+  transform: translateX(-1.2rem);
+}
+.shared-history > span {
+  position: absolute;
+  inset: 3.3rem auto auto 0;
+  color: var(--color-dim);
+  font-size: 1.12rem;
+  opacity: 0;
+  transition: opacity 260ms;
+}
+.shared-history[data-on="false"] > span {
+  opacity: 1;
+  transition-delay: 240ms;
+}
+.shared-controls {
+  position: relative;
+  z-index: 3;
+  display: grid;
+  gap: 0.4rem;
+  color: var(--color-ice);
+  font-size: 1.1rem;
+}
+.promises {
+  display: grid;
+  align-content: space-between;
+  gap: 1.8rem;
+}
+.promises h3 {
+  font-size: 1.45rem;
+  font-weight: 570;
+  font-stretch: 106%;
+  line-height: 1.2;
+  letter-spacing: -0.012em;
+}
+.promises p {
+  max-width: 28em;
+  margin-top: 0.35rem;
+  font-size: 1.12rem;
+  line-height: 1.42;
+}
+.privacy-note {
+  max-width: 46em;
+  margin-top: 3rem;
+}
+@media (max-width: 599px) {
+  .shared {
+    padding-top: 6.6rem;
+  }
+  .shared-history li {
+    font-size: 1rem;
+  }
+}
+@media (min-width: 1000px) {
+  .privacy-grid {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
+}
+
+.setup {
+  display: grid;
+  gap: 4.5rem clamp(3rem, 7vw, 7rem);
+}
+.setup-steps {
+  display: grid;
+  gap: 1.7rem;
+  margin-top: 2.6rem;
+  counter-reset: step;
+}
+.setup-steps li {
+  display: grid;
+  grid-template-columns: 2.6rem 1fr;
+  counter-increment: step;
+}
+.setup-steps li::before {
+  content: counter(step);
+  grid-row: span 2;
+  color: var(--color-electric);
+  font-size: 1.5rem;
+  font-weight: 560;
+  line-height: 1.15;
+}
+.setup-steps h3 {
+  font-size: 1.4rem;
+  font-weight: 580;
+  line-height: 1.2;
+}
+.setup-steps p {
+  max-width: 30em;
+  margin-top: 0.25rem;
+  font-size: 1.1rem;
+  line-height: 1.42;
+}
+.setup-details {
+  align-self: end;
+}
+.setup-details dl {
+  display: grid;
+  gap: 1.3rem;
+  margin-top: 1.6rem;
+}
+.setup-details dt {
+  color: var(--color-ice);
+  font-size: 1.12rem;
+  font-weight: 580;
+}
+.setup-details dd {
+  max-width: 32em;
+  line-height: 1.42;
+}
+@media (min-width: 1000px) {
+  .setup {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+}
+
+.finale {
+  --drift: 0;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  justify-items: center;
+  padding-top: clamp(4rem, 9vw, 8rem);
+  text-align: center;
+}
+/* The aura is an ellipse inscribed in its own box, so it is fully clear before any edge. */
+.finale-light {
+  position: absolute;
+  top: calc(clamp(4rem, 9vw, 8rem) + clamp(6rem, 10vw, 8.5rem));
+  left: 50%;
+  z-index: -1;
+  width: min(92rem, 100vw);
+  height: min(58rem, 130vw);
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklch, var(--color-cobalt) 58%, transparent),
+    color-mix(in oklch, var(--color-cobalt) 45%, transparent) 14%,
+    color-mix(in oklch, var(--color-cobalt) 28%, transparent) 30%,
+    color-mix(in oklch, var(--color-cobalt) 14%, transparent) 47%,
+    color-mix(in oklch, var(--color-cobalt) 5%, transparent) 66%,
+    color-mix(in oklch, var(--color-cobalt) 1%, transparent) 84%,
+    transparent
+  );
+  pointer-events: none;
+  transform: translate(-50%, calc(-50% + var(--drift) * 40px));
+}
+.finale-icon {
+  width: clamp(12rem, 20vw, 17rem);
+  height: auto;
+  transform: translateY(calc(var(--drift) * -34px)) scale(calc(1 + var(--drift) * 0.06));
+}
+.finale .display {
+  margin-top: 0.8rem;
+}
+.finale .actions {
+  justify-content: center;
+  margin-top: 2rem;
+}
+@media (max-width: 479px) {
+  .finale .actions {
+    flex-direction: column;
+  }
+}
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1rem 3rem;
+  margin-top: clamp(5rem, 10vw, 9rem);
+  padding-block: 2rem 2.4rem;
+  color: var(--color-dim);
+  text-align: left;
+}
+.footer p {
+  max-width: 38em;
+}
+.footer nav {
+  display: flex;
+  gap: 1.5rem;
+}

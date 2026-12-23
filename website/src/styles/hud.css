@@ -1,0 +1,117 @@
+/* The overlay, drawn by src/hud/hud.ts. Sizes are points, as in the app. */
+.hud-stage {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform-origin: top center;
+  visibility: hidden;
+  color: var(--color-white);
+  pointer-events: none;
+  font-family: var(--font-mac);
+}
+.hud-stage canvas,
+.hud-stage .hud-strokes {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.hud-strokes path {
+  fill: none;
+  stroke-linecap: round;
+}
+.hud-plate,
+.hud-body {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.hud-plate {
+  z-index: -1;
+}
+.hud-plate[data-kind="glass"] {
+  backdrop-filter: blur(20px);
+}
+.hud-plate[data-kind="solid"] {
+  background: var(--color-plate);
+  box-shadow: 0 0 0 1px var(--color-sky);
+}
+.hud-body {
+  overflow: hidden;
+}
+.hud-icon {
+  position: absolute;
+  left: 16px;
+  top: 7px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.hud-spin {
+  transform-origin: 9px 9px;
+  animation: hud-spin 0.56s linear infinite;
+}
+@keyframes hud-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.hud-title {
+  position: absolute;
+  left: 40px;
+  top: 10px;
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 600;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+}
+.hud-bars {
+  position: absolute;
+  right: 21px;
+  top: 10px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.hud-bars i {
+  width: 3px;
+  border-radius: 1.5px;
+  background: currentColor;
+  box-shadow: 0 0 4px currentColor;
+}
+.hud-words {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: 25px;
+  height: 21px;
+  display: flex;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 13.5px;
+  line-height: 21px;
+}
+.hud-words span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hud-words.hud-tail {
+  justify-content: flex-end;
+  mask-image: linear-gradient(to right, transparent, var(--color-black) 28px);
+}
+.hud-words.hud-tail span {
+  overflow: visible;
+}
+.hud-caret::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--color-sky);
+}

@@ -90,3 +90,9 @@ compile_commands.json
 __pycache__/
 .ruff_cache/
 *.profraw
+
+# --- Website (website/) ---
+website/node_modules/
+website/dist/
+website/.vite/
+website/*.tsbuildinfo
