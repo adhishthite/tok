@@ -21,6 +21,7 @@ import time
 import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / "build/release-state.json"
@@ -28,6 +29,7 @@ BIN = ROOT / "build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
 MINIMUM_MACOS = re.search(
     r"MACOSX_DEPLOYMENT_TARGET:\s*'([^']+)'", (ROOT / "project.yml").read_text()
 ).group(1)
+SPARKLE_NAMESPACE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 
 
 def run(arguments, seconds=120, accepted=(0,)):
@@ -347,15 +349,29 @@ def verify_platform(architectures, info):
         )
 
 
-def verify_appcast_minimum(appcast):
+def verify_appcast(appcast, build):
     # Sparkle on an older macOS or an Intel Mac must not offer an update it cannot install.
-    feed = appcast.read_text()
-    element = f"<sparkle:minimumSystemVersion>{MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
-    if element not in feed:
-        raise RuntimeError(f"The appcast must declare macOS {MINIMUM_MACOS} as its minimum.")
-    # generate_appcast adds this for an app without Intel code and a minimum below macOS 27.
-    if "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>" not in feed:
-        raise RuntimeError("The appcast must declare arm64 as its hardware requirement.")
+    # It reads the direct children of an item, so text found anywhere else proves nothing.
+    try:
+        items = ElementTree.parse(appcast).getroot().findall("channel/item")
+    except ElementTree.ParseError:
+        raise RuntimeError("The appcast is not valid XML.") from None
+    if len(items) != 1:
+        raise RuntimeError("The appcast must contain exactly one update.")
+    for name, expected in [
+        ("version", build),
+        ("minimumSystemVersion", MINIMUM_MACOS),
+        # generate_appcast adds this for an app without Intel code and a minimum below macOS 27.
+        ("hardwareRequirements", "arm64"),
+    ]:
+        values = [
+            (element.text or "").strip()
+            for element in items[0].findall(f"{{{SPARKLE_NAMESPACE}}}{name}")
+        ]
+        if values != [expected]:
+            raise RuntimeError(
+                f"The appcast update must declare sparkle:{name} {expected} exactly once."
+            )
 
 
 def verify_update_archive(app, archive):
@@ -399,6 +415,35 @@ def verify_update_archive(app, archive):
         run(["codesign", "--verify", "--deep", "--strict", extracted], 30)
         run(["xcrun", "stapler", "validate", extracted], 30)
         run(["spctl", "--assess", "--type", "execute", extracted], 30)
+
+
+def verify_disk_image(app, image):
+    # A valid signature and ticket do not show that the image holds this build.
+    with tempfile.TemporaryDirectory(prefix="tok-image-check-") as directory:
+        volume = Path(directory) / "volume"
+        volume.mkdir()
+        try:
+            run(
+                [
+                    "hdiutil",
+                    "attach",
+                    "-readonly",
+                    "-nobrowse",
+                    "-noautoopen",
+                    "-mountpoint",
+                    volume,
+                    image,
+                ],
+                60,
+            )
+            packaged = volume / "Tok.app"
+            if not packaged.is_dir() or app_inventory(packaged) != app_inventory(app):
+                raise RuntimeError(
+                    "Disk image does not contain the exact verified application."
+                )
+        finally:
+            if volume.is_mount():
+                run(["hdiutil", "detach", "-force", volume], 30)
 
 
 def require_hosted_runner():
@@ -488,6 +533,7 @@ def prepare(publish):
         ],
         30,
     )
+    verify_disk_image(app, ROOT / "build/package/Tok.dmg")
     assets = ROOT / "build/release-assets"
     updates = ROOT / "build/release-updates"
     assets.mkdir(exist_ok=True)
@@ -510,7 +556,7 @@ def prepare(publish):
         ],
         60,
     )
-    verify_appcast_minimum(assets / "appcast.xml")
+    verify_appcast(assets / "appcast.xml", state["build"])
     run([BIN / "sign_update", *signing, "--verify", assets / "appcast.xml"], 30)
     signature = run(
         [BIN / "sign_update", *signing, "-p", updates / "Tok.zip"], 30

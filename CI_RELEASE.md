@@ -38,7 +38,8 @@ It runs on `macos-26` inside the `release` GitHub environment when:
 
 Tok 1.1.0 and later support only macOS 26 or later on Apple silicon. Before
 publishing or staging, `release.py` checks that the app contains only arm64 code
-and declares the `project.yml` minimum, and that the appcast entry carries that
+and declares the `project.yml` minimum, that the ZIP and the DMG contain that exact
+app, and that the only appcast entry is for this build and carries that
 `sparkle:minimumSystemVersion` and an arm64 `sparkle:hardwareRequirements`. The
 embedded Sparkle framework stays universal. Tok 1.0.1 is the last release for
 macOS 15 and Intel.

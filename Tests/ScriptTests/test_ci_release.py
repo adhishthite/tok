@@ -7,6 +7,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,108 @@ def module(name, file):
 ROOT = Path(__file__).resolve().parents[2]
 release = module("ci_release", ROOT / "Scripts/ci/release.py")
 signing = module("ci_signing", ROOT / "Scripts/ci/signing.py")
+
+MINIMUM = f"<sparkle:minimumSystemVersion>{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
+ARM64 = "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>"
+
+
+def item(*children, build="20"):
+    return f"<item><sparkle:version>{build}</sparkle:version>{''.join(children)}</item>"
+
+
+def feed(*items):
+    return (
+        f'<rss xmlns:sparkle="{release.SPARKLE_NAMESPACE}" version="2.0">'
+        f"<channel><title>Tok</title>{''.join(items)}</channel></rss>"
+    )
+
+
+class ReleaseFixture:
+    """A built app with its containers, and stand-ins for every external command."""
+
+    def __init__(self, root):
+        self.root = root
+        self.app = root / "build/distribution/Tok.app"
+        self.archive = root / "build/package/Tok-distribution.zip"
+        self.calls = []
+        self.architectures = "arm64"
+        self.appcast = feed(item(MINIMUM, ARM64))
+        self.image_payload = b"verified"
+        self.state = {
+            "hosting_repository": "owner/releases",
+            "hosting_commit": "d" * 40,
+            "source_repository": "owner/source",
+            "source_commit": "a" * 40,
+            "tag": "v1.2.3",
+            "version": "1.2.3",
+            "build": "20",
+            "stage": "build",
+            "feed_url": "https://github.com/owner/releases/releases/latest/download/appcast.xml",
+        }
+        self.info = plistlib.dumps(
+            {
+                "CFBundleShortVersionString": "1.2.3",
+                "CFBundleVersion": "20",
+                "TokSourceRevision": "a" * 12,
+                "SUFeedURL": self.state["feed_url"],
+                "LSMinimumSystemVersion": release.MINIMUM_MACOS,
+                "SURequireSignedFeed": True,
+                "SUVerifyUpdateBeforeExtraction": True,
+            }
+        )
+        self.write_app(self.app, b"verified")
+        self.archive.parent.mkdir()
+        (self.archive.parent / "Tok.dmg").write_bytes(b"synthetic dmg")
+        with zipfile.ZipFile(self.archive, "w") as zipped:
+            for name in ["Contents/Info.plist", "Contents/payload"]:
+                zipped.write(self.app / name, f"Tok.app/{name}")
+
+    def write_app(self, app, payload):
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents/Info.plist").write_bytes(self.info)
+        (app / "Contents/payload").write_bytes(payload)
+
+    def run(self, args, *unused, **kwargs):
+        command = Path(args[0]).name
+        self.calls.append([str(argument) for argument in args])
+        if command == "ditto":
+            with zipfile.ZipFile(args[3]) as zipped:
+                zipped.extractall(args[4])
+        if command == "hdiutil":
+            volume = Path(args[args.index("-mountpoint") + 1])
+            self.write_app(volume / "Tok.app", self.image_payload)
+        if command == "generate_appcast":
+            Path(args[args.index("-o") + 1]).write_text(self.appcast)
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            self.architectures if command == "lipo" else "signature",
+            "TeamIdentifier=FIXTURE" if command == "codesign" else "",
+        )
+
+    def prepare(self, publish):
+        with (
+            patch.object(release, "ROOT", self.root),
+            patch.object(release, "STATE", self.root / "build/release-state.json"),
+            patch.object(release, "preflight", return_value=dict(self.state)),
+            patch.object(release, "configuration", return_value=dict(self.state)),
+            patch.object(release, "verify_destinations"),
+            patch.object(release, "verify_tag"),
+            patch.object(release, "run", side_effect=self.run),
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTIONS": "true",
+                    "RUNNER_ENVIRONMENT": "github-hosted",
+                    "TOK_EXPECTED_TEAM_ID": "FIXTURE",
+                },
+                clear=True,
+            ),
+        ):
+            release.prepare(publish=publish)
+
+    def commands(self, *names):
+        return [call for call in self.calls if call[0] in names]
 
 
 class CIReleaseTests(unittest.TestCase):
@@ -145,87 +248,47 @@ class CIReleaseTests(unittest.TestCase):
         ):
             release.configuration(allow_detached=True)
 
-    def test_publish_uploads_all_four_assets_as_latest(self):
+    def test_publish_builds_notarizes_then_uploads_all_four_assets_as_latest(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            app = root / "build/distribution/Tok.app"
-            (app / "Contents").mkdir(parents=True)
-            state = {
-                "hosting_repository": "owner/releases",
-                "hosting_commit": "d" * 40,
-                "source_repository": "owner/source",
-                "source_commit": "a" * 40,
-                "tag": "v1.2.3",
-                "version": "1.2.3",
-                "build": "20",
-                "stage": "assets",
-                "feed_url": "https://github.com/owner/releases/releases/latest/download/appcast.xml",
-            }
-            info = {
-                "CFBundleShortVersionString": "1.2.3",
-                "CFBundleVersion": "20",
-                "TokSourceRevision": "a" * 12,
-                "SUFeedURL": state["feed_url"],
-                "LSMinimumSystemVersion": release.MINIMUM_MACOS,
-                "SURequireSignedFeed": True,
-                "SUVerifyUpdateBeforeExtraction": True,
-            }
-            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
-            package = root / "build/package"
-            package.mkdir()
-            (package / "Tok.dmg").write_bytes(b"synthetic dmg")
-            archive = package / "Tok-distribution.zip"
-            with zipfile.ZipFile(archive, "w") as zipped:
-                zipped.write(app / "Contents/Info.plist", "Tok.app/Contents/Info.plist")
-            published_calls = []
-
-            def fake_run(args, *unused, **kwargs):
-                command = str(args[0])
-                if command == "gh":
-                    published_calls.append([str(a) for a in args])
-                if command == "ditto":
-                    with zipfile.ZipFile(args[3]) as zipped:
-                        zipped.extractall(args[4])
-                if Path(command).name == "generate_appcast":
-                    Path(args[args.index("-o") + 1]).write_text(
-                        "synthetic signed feed <sparkle:minimumSystemVersion>"
-                        f"{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
-                        "<sparkle:hardwareRequirements>arm64"
-                        "</sparkle:hardwareRequirements>"
-                    )
-                return subprocess.CompletedProcess(
-                    args,
-                    0,
-                    "arm64" if command == "lipo" else "signature",
-                    "TeamIdentifier=FIXTURE" if command == "codesign" else "",
-                )
-
-            with (
-                patch.object(release, "ROOT", root),
-                patch.object(release, "STATE", root / "build/release-state.json"),
-                patch.object(release, "preflight", return_value=dict(state)),
-                patch.object(release, "verify_tag"),
-                patch.object(release, "run", side_effect=fake_run),
-                patch.dict(
-                    os.environ,
-                    {
-                        "GITHUB_ACTIONS": "true",
-                        "RUNNER_ENVIRONMENT": "github-hosted",
-                        "TOK_EXPECTED_TEAM_ID": "FIXTURE",
-                        "TOK_SPARKLE_KEY_FILE": "/tmp/fake-sparkle.key",
-                    },
-                    clear=True,
-                ),
-            ):
-                release.prepare(publish=True)
-            self.assertEqual(len(published_calls), 1)
-            gh_args = published_calls[0]
-            self.assertEqual(gh_args[:4], ["gh", "release", "create", "v1.2.3"])
-            self.assertIn("--latest", gh_args)
+            fixture = ReleaseFixture(Path(directory))
+            fixture.prepare(publish=True)
+            notarize = ["bash", "Scripts/notarize_distribution.sh"]
+            *steps, published = fixture.commands("make", "bash", "gh")
+            self.assertEqual(
+                steps,
+                [
+                    ["make", "distribute"],
+                    [*notarize, "app"],
+                    ["make", "containers"],
+                    [*notarize, "dmg"],
+                ],
+            )
+            self.assertEqual(published[:4], ["gh", "release", "create", "v1.2.3"])
+            self.assertIn("--latest", published)
             for asset in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]:
-                self.assertTrue(any(arg.endswith(asset) for arg in gh_args), asset)
-            saved = json.loads((root / "build/release-state.json").read_text())
+                self.assertTrue(any(arg.endswith(asset) for arg in published), asset)
+            saved = json.loads((fixture.root / "build/release-state.json").read_text())
             self.assertEqual(saved["stage"], "published")
+
+    def test_release_stops_before_publication_when_a_verified_output_is_wrong(self):
+        wrong_outputs = [
+            ("architectures", "arm64 x86_64", "only arm64 code"),
+            ("appcast", feed(item(MINIMUM)), "hardwareRequirements"),
+            ("image_payload", b"stale", "Disk image"),
+        ]
+        for publish in [True, False]:
+            for name, value, message in wrong_outputs:
+                with (
+                    self.subTest(publish=publish, output=name),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    fixture = ReleaseFixture(Path(directory))
+                    setattr(fixture, name, value)
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        fixture.prepare(publish=publish)
+                    self.assertEqual(fixture.commands("gh"), [])
+                    manifest = fixture.root / "build/release-assets/release-manifest.json"
+                    self.assertFalse(manifest.exists())
 
     def test_untrusted_tag_is_rejected_before_running_commands(self):
         with (
@@ -332,26 +395,77 @@ class CIReleaseTests(unittest.TestCase):
                     architectures, {"LSMinimumSystemVersion": minimum}
                 )
 
-    def test_appcast_must_carry_the_minimum_system_version_and_arm64(self):
-        minimum = "<sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>"
-        older = minimum.replace("26.0", "15.0")
-        arm64 = "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>"
+    def test_appcast_update_must_carry_its_own_minimum_and_arm64_requirement(self):
+        older = MINIMUM.replace(release.MINIMUM_MACOS, "15.0")
+        intel = ARM64.replace("arm64", "x86_64")
         with tempfile.TemporaryDirectory() as directory:
             appcast = Path(directory) / "appcast.xml"
-            appcast.write_text(f"<item>{minimum}{arm64}</item>")
-            release.verify_appcast_minimum(appcast)
-            for stale, message in [
-                (arm64, "minimum"),
-                (older + arm64, "minimum"),
-                (minimum, "hardware requirement"),
-                (minimum + arm64.replace("arm64", "x86_64"), "hardware requirement"),
+            for valid in [
+                feed(item(MINIMUM, ARM64)) + "<!-- sparkle-signatures: -->",
+                feed(item(MINIMUM, ARM64.replace("arm64", "\n  arm64\n"))),
             ]:
-                appcast.write_text(f"<item>{stale}</item>")
+                appcast.write_text(valid)
+                release.verify_appcast(appcast, "20")
+            for case, invalid, message in [
+                ("no minimum", feed(item(ARM64)), "minimumSystemVersion"),
+                ("older minimum", feed(item(older, ARM64)), "minimumSystemVersion"),
+                (
+                    "minimum in a comment",
+                    feed(item(older, f"<!--{MINIMUM}-->", ARM64)),
+                    "minimumSystemVersion",
+                ),
+                ("no hardware", feed(item(MINIMUM)), "hardwareRequirements"),
+                ("Intel", feed(item(MINIMUM, intel)), "hardwareRequirements"),
+                (
+                    "arm64 in a comment",
+                    feed(item(MINIMUM, intel, f"<!--{ARM64}-->")),
+                    "hardwareRequirements",
+                ),
+                (
+                    "arm64 in a description",
+                    feed(item(MINIMUM, f"<description>{ARM64}</description>")),
+                    "hardwareRequirements",
+                ),
+                (
+                    "conflicting hardware",
+                    feed(item(MINIMUM, ARM64, intel)),
+                    "hardwareRequirements",
+                ),
+                (
+                    "another update",
+                    feed(item(MINIMUM), item(MINIMUM, ARM64, build="19")),
+                    "exactly one update",
+                ),
+                ("no update", feed(), "exactly one update"),
+                ("another build", feed(item(MINIMUM, ARM64, build="19")), "sparkle:version"),
+                ("not XML", "synthetic signed feed", "not valid XML"),
+            ]:
+                appcast.write_text(invalid)
                 with (
-                    self.subTest(stale=stale),
+                    self.subTest(case=case),
                     self.assertRaisesRegex(RuntimeError, message),
                 ):
-                    release.verify_appcast_minimum(appcast)
+                    release.verify_appcast(appcast, "20")
+
+    @unittest.skipUnless(shutil.which("hdiutil"), "Disk images need macOS.")
+    def test_disk_image_must_contain_the_verified_app_and_is_always_detached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "source/Tok.app"
+            app.mkdir(parents=True)
+            (app / "payload").write_bytes(b"verified")
+            image = root / "Tok.dmg"
+            release.run(
+                ["hdiutil", "create", "-volname", "TokImageTest", "-srcfolder"]
+                + [app.parent, "-fs", "APFS", "-format", "ULFO", image],
+                60,
+            )
+            release.verify_disk_image(app, image)
+            (app / "payload").write_bytes(b"rebuilt")
+            with self.assertRaisesRegex(RuntimeError, "Disk image"):
+                release.verify_disk_image(app, image)
+            attached = release.run(["hdiutil", "info"], 30).stdout
+            self.assertNotIn(str(image), attached)
 
     def test_wrong_zip_is_rejected_before_code_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -378,70 +492,17 @@ class CIReleaseTests(unittest.TestCase):
 
     def test_local_stage_success_preserves_archive_hash_and_never_mutates_github(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            app = root / "build/distribution/Tok.app"
-            (app / "Contents").mkdir(parents=True)
-            state = {
-                "hosting_repository": "owner/releases",
-                "source_commit": "a" * 40,
-                "tag": "v1.2.3",
-                "version": "1.2.3",
-                "build": "8",
-                "feed_url": "https://github.com/owner/releases/releases/latest/download/appcast.xml",
-            }
-            info = {
-                "CFBundleShortVersionString": "1.2.3",
-                "CFBundleVersion": "8",
-                "TokSourceRevision": "a" * 12,
-                "SUFeedURL": state["feed_url"],
-                "LSMinimumSystemVersion": release.MINIMUM_MACOS,
-                "SURequireSignedFeed": True,
-                "SUVerifyUpdateBeforeExtraction": True,
-            }
-            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
-            package = root / "build/package"
-            package.mkdir()
-            (package / "Tok.dmg").write_bytes(b"synthetic dmg")
-            archive = package / "Tok-distribution.zip"
-            with zipfile.ZipFile(archive, "w") as zipped:
-                zipped.write(app / "Contents/Info.plist", "Tok.app/Contents/Info.plist")
-
-            def run(args, *unused):
-                command = str(args[0])
-                self.assertNotEqual(command, "gh")
-                if command == "ditto":
-                    with zipfile.ZipFile(args[3]) as zipped:
-                        zipped.extractall(args[4])
-                if Path(command).name == "generate_appcast":
-                    Path(args[args.index("-o") + 1]).write_text(
-                        "synthetic signed feed <sparkle:minimumSystemVersion>"
-                        f"{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
-                        "<sparkle:hardwareRequirements>arm64"
-                        "</sparkle:hardwareRequirements>"
-                    )
-                return subprocess.CompletedProcess(
-                    args,
-                    0,
-                    "arm64" if command == "lipo" else "signature",
-                    "TeamIdentifier=FIXTURE" if command == "codesign" else "",
-                )
-
-            with (
-                patch.object(release, "ROOT", root),
-                patch.object(release, "configuration", return_value=state),
-                patch.object(release, "verify_destinations"),
-                patch.object(release, "run", side_effect=run),
-                patch.dict(os.environ, {"TOK_EXPECTED_TEAM_ID": "FIXTURE"}, clear=True),
-            ):
-                release.prepare(publish=False)
-            assets = root / "build/release-assets"
+            fixture = ReleaseFixture(Path(directory))
+            fixture.prepare(publish=False)
+            self.assertEqual(fixture.commands("make", "bash", "gh"), [])
+            assets = fixture.root / "build/release-assets"
             manifest = json.loads((assets / "release-manifest.json").read_text())
             self.assertEqual(manifest["stage"], "local-assets-ready")
             self.assertEqual(
                 manifest["artifact_sha256"]["Tok.zip"],
-                hashlib.sha256(archive.read_bytes()).hexdigest(),
+                hashlib.sha256(fixture.archive.read_bytes()).hexdigest(),
             )
-            self.assertFalse((root / "build/release-state.json").exists())
+            self.assertFalse((fixture.root / "build/release-state.json").exists())
 
     def test_timeout_stops_child_after_parent_exits_on_interrupt(self):
         with tempfile.TemporaryDirectory() as directory:
