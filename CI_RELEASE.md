@@ -36,6 +36,13 @@ It runs on `macos-26` inside the `release` GitHub environment when:
 - `workflow_dispatch` is run manually on `main` (optional `tag` input defaults
   to `v<MARKETING_VERSION>`).
 
+Tok 1.1.0 and later support only macOS 26 or later on Apple silicon. Before
+publishing or staging, `release.py` checks that the app contains only arm64 code
+and declares the `project.yml` minimum, and that the appcast entry carries that
+`sparkle:minimumSystemVersion` and an arm64 `sparkle:hardwareRequirements`. The
+embedded Sparkle framework stays universal. Tok 1.0.1 is the last release for
+macOS 15 and Intel.
+
 Every release requires a new `CURRENT_PROJECT_VERSION` in `project.yml`, and the
 workflow refuses to overwrite an existing release tag. Before loading any signing
 credentials, the workflow runs `make check-ci` and `make check`. Signing files
@@ -70,7 +77,7 @@ Archive URLs use the exact release tag. The app never includes a GitHub token.
 
 1. Bump `MARKETING_VERSION` and increment `CURRENT_PROJECT_VERSION` in `project.yml`.
 2. Commit and push to `main` after verifying `make check` and `make check-ci`.
-3. Push the matching tag (for example `git tag v1.0.1 && git push origin v1.0.1`),
+3. Push the matching tag (for example `git tag v1.1.0 && git push origin v1.1.0`),
    or trigger `Release` via `workflow_dispatch` on `main`.
 4. Verify the published release in `adhishthite/tok-releases` and confirm Sparkle
    discovers and installs the update cleanly.
@@ -82,13 +89,14 @@ Application`, `TokNotary`, and Sparkle account `com.adhishthite.tok`) remains
 supported via `make distribute`, `make notarize-app`, `make notarize-dmg`, and
 `python3 Scripts/ci/release.py stage-assets` (see `DISTRIBUTION.md`).
 
-Before local staging, set these nonsecret inputs:
+Before local staging, set these nonsecret inputs, using the tag for the version
+in `project.yml`:
 
 ```sh
 export GITHUB_REPOSITORY=adhishthite/tok
 export TOK_RELEASE_REPOSITORY=adhishthite/tok-releases
 export TOK_RELEASE_HOSTING_COMMIT=EXACT_PUBLIC_MAIN_COMMIT
-export TOK_RELEASE_TAG=v1.0.1
+export TOK_RELEASE_TAG=v1.1.0
 export NOTARY_PROFILE=TokNotary
 export TOK_EXPECTED_TEAM_ID=ATQ45ZSG3M
 ```

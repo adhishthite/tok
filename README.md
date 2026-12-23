@@ -6,7 +6,10 @@ Tok is a native macOS menu-bar app that turns speech into text with Gemini.
 It supports English, Hindi, Marathi, and other languages, with a configurable
 shortcut and vocabulary for names and technical terms.
 
-**macOS 15 or later · Apple silicon and Intel · Your own Gemini API key**
+**macOS 26 or later · Apple silicon · Your own Gemini API key**
+
+On macOS 15 or an Intel Mac, use [Tok 1.0.1](https://github.com/adhishthite/tok-releases/releases/tag/v1.0.1),
+the last release that supports them.
 
 [Download Tok](https://github.com/adhishthite/tok-releases/releases/latest/download/Tok.dmg)
 · [Release notes](https://github.com/adhishthite/tok-releases/releases/latest)

@@ -5,7 +5,7 @@ Notarization sends the signed archive to Apple's notary service.
 
 ## Build
 
-`make distribute` archives and exports a universal Developer ID application,
+`make distribute` archives and exports an arm64-only Developer ID application,
 then creates `build/package/Tok.dmg` and `Tok-distribution.zip`.
 It requires a Developer ID Application identity in Keychain. The DMG includes
 Tok and an Applications shortcut. `make containers` recreates those containers
