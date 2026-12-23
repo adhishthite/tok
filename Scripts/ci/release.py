@@ -306,7 +306,7 @@ def notarize(kind, poll_seconds=300):
             )
         result = run(
             ["bash", "Scripts/notarize_distribution.sh", kind],
-            min(120, remaining),
+            min(240, remaining),
             accepted=(0, 75),
         )
         if result.returncode == 0:
