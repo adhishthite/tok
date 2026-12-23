@@ -79,7 +79,7 @@ enum Log {
     writer.submit(
       key.isEmpty ? line : line.replacingOccurrences(of: key, with: "[redacted]"), meter: meter)
   }
-  static func flush() { writer.flush() }
+  static func flush(timeout: TimeInterval = 2) { writer.flush(timeout: timeout) }
   static func info(_ tag: String, _ message: String) { raw("[\(tag)] \(message)") }
   static func success(_ tag: String, _ message: String) { info(tag, message) }
   static func warn(_ tag: String, _ message: String) { raw("[WARNING] [\(tag)] \(message)") }

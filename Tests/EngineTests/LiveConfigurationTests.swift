@@ -249,6 +249,7 @@ final class LiveConfigurationTests: XCTestCase {
     engine.harnessKeyDown()
     XCTAssertEqual(engine.busyPressCount, 2)
     drain(engine)
+    Log.flush()
     XCTAssertTrue(isBusy(engine), "a bounce does not cancel the turn")
     XCTAssertTrue(
       recorder.events.contains {
