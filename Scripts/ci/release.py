@@ -356,19 +356,23 @@ def app_inventory(app):
 
 def verify_platform(architectures, info):
     if (
-        set(architectures) != {"arm64", "x86_64"}
+        set(architectures) != {"arm64"}
         or info.get("LSMinimumSystemVersion") != MINIMUM_MACOS
     ):
         raise RuntimeError(
-            f"Release must contain both architectures and declare macOS {MINIMUM_MACOS}."
+            f"Release must contain only arm64 code and declare macOS {MINIMUM_MACOS}."
         )
 
 
 def verify_appcast_minimum(appcast):
-    # Sparkle on an older macOS must not offer an update it cannot install.
+    # Sparkle on an older macOS or an Intel Mac must not offer an update it cannot install.
+    feed = appcast.read_text()
     element = f"<sparkle:minimumSystemVersion>{MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
-    if element not in appcast.read_text():
+    if element not in feed:
         raise RuntimeError(f"The appcast must declare macOS {MINIMUM_MACOS} as its minimum.")
+    # generate_appcast adds this for an app without Intel code and a minimum below macOS 27.
+    if "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>" not in feed:
+        raise RuntimeError("The appcast must declare arm64 as its hardware requirement.")
 
 
 def verify_update_archive(app, archive):
@@ -649,7 +653,7 @@ def prepare(resume=False, local_only=False, publish=False):
         notes.write_text(
             f"Tok {state['version']} (build {state['build']}).\n\n"
             f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
-            "on Apple silicon and Intel.\n\n"
+            "on Apple silicon.\n\n"
             f"Source: `{state['source_commit']}`.\n\n"
             "Checksums:\n"
             "```text\n"
@@ -726,7 +730,7 @@ def prepare(resume=False, local_only=False, publish=False):
     notes.write_text(
         f"Tok {state['version']} (build {state['build']}).\n\n"
         f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
-        "on Apple silicon and Intel.\n\n"
+        "on Apple silicon.\n\n"
         f"Source: `{state['source_commit']}`.\n\n"
         "Package verification completed. Review this draft before publishing.\n"
     )

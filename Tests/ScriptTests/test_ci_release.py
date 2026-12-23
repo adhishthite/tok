@@ -190,11 +190,13 @@ class CIReleaseTests(unittest.TestCase):
                     Path(args[args.index("-o") + 1]).write_text(
                         "synthetic signed feed <sparkle:minimumSystemVersion>"
                         f"{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
+                        "<sparkle:hardwareRequirements>arm64"
+                        "</sparkle:hardwareRequirements>"
                     )
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    "arm64 x86_64" if command == "lipo" else "signature",
+                    "arm64" if command == "lipo" else "signature",
                     "TeamIdentifier=FIXTURE" if command == "codesign" else "",
                 )
 
@@ -394,39 +396,41 @@ class CIReleaseTests(unittest.TestCase):
                     release.verify_update_flags(info)
 
     def test_minimum_macos_follows_the_project_deployment_target(self):
-        self.assertEqual(release.MINIMUM_MACOS, "15.0")
-        universal = ["arm64", "x86_64"]
-        release.verify_platform(universal, {"LSMinimumSystemVersion": "15.0"})
+        self.assertEqual(release.MINIMUM_MACOS, "26.0")
+        release.verify_platform(["arm64"], {"LSMinimumSystemVersion": "26.0"})
         for architectures, minimum in [
-            (universal, "14.0"),
-            (universal, None),
+            (["arm64", "x86_64"], "26.0"),
+            (["x86_64"], "26.0"),
+            ([], "26.0"),
             (["arm64"], "15.0"),
+            (["arm64"], None),
         ]:
             with (
                 self.subTest(architectures=architectures, minimum=minimum),
-                self.assertRaisesRegex(RuntimeError, "declare macOS 15.0"),
+                self.assertRaisesRegex(RuntimeError, "only arm64 code and declare macOS 26.0"),
             ):
                 release.verify_platform(
                     architectures, {"LSMinimumSystemVersion": minimum}
                 )
 
-    def test_appcast_must_carry_the_minimum_system_version(self):
+    def test_appcast_must_carry_the_minimum_system_version_and_arm64(self):
+        minimum = "<sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>"
+        older = minimum.replace("26.0", "15.0")
+        arm64 = "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>"
         with tempfile.TemporaryDirectory() as directory:
             appcast = Path(directory) / "appcast.xml"
-            appcast.write_text(
-                "<item><sparkle:minimumSystemVersion>15.0"
-                "</sparkle:minimumSystemVersion></item>"
-            )
+            appcast.write_text(f"<item>{minimum}{arm64}</item>")
             release.verify_appcast_minimum(appcast)
-            stale_feeds = [
-                "<item></item>",
-                "<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>",
-            ]
-            for stale in stale_feeds:
-                appcast.write_text(stale)
+            for stale, message in [
+                (arm64, "minimum"),
+                (older + arm64, "minimum"),
+                (minimum, "hardware requirement"),
+                (minimum + arm64.replace("arm64", "x86_64"), "hardware requirement"),
+            ]:
+                appcast.write_text(f"<item>{stale}</item>")
                 with (
                     self.subTest(stale=stale),
-                    self.assertRaisesRegex(RuntimeError, "minimum"),
+                    self.assertRaisesRegex(RuntimeError, message),
                 ):
                     release.verify_appcast_minimum(appcast)
 
@@ -493,11 +497,13 @@ class CIReleaseTests(unittest.TestCase):
                     Path(args[args.index("-o") + 1]).write_text(
                         "synthetic signed feed <sparkle:minimumSystemVersion>"
                         f"{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
+                        "<sparkle:hardwareRequirements>arm64"
+                        "</sparkle:hardwareRequirements>"
                     )
                 return subprocess.CompletedProcess(
                     args,
                     0,
-                    "arm64 x86_64" if command == "lipo" else "signature",
+                    "arm64" if command == "lipo" else "signature",
                     "TeamIdentifier=FIXTURE" if command == "codesign" else "",
                 )
 
