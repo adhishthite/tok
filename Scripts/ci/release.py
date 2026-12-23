@@ -1,7 +1,7 @@
 # Copyright 2026 Adhish Thite
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage verified local assets, prepare a draft, or publish a CI release."""
+"""Stage verified local assets or publish a CI release."""
 
 import contextlib
 import hashlib
@@ -89,23 +89,6 @@ def checkout_repository():
         if parsed.hostname == "github.com"
         else ""
     )
-
-
-def require_draft_authorization():
-    fields = [
-        os.environ.get(name, "")
-        for name in [
-            "TOK_RELEASE_REPOSITORY",
-            "TOK_RELEASE_TAG",
-            "TOK_RELEASE_HOSTING_COMMIT",
-        ]
-    ]
-    if not all(fields) or os.environ.get("TOK_RELEASE_DRAFT_AUTHORIZATION") != ":".join(
-        fields
-    ):
-        raise RuntimeError(
-            "Explicit authorization for this hosting repository, tag, and draft is required."
-        )
 
 
 def verify_destinations(state):
@@ -290,7 +273,7 @@ def preflight(allow_detached=False, resolve_hosting=False):
     )
     if existing.returncode == 0:
         raise RuntimeError(
-            "This release already exists. Resume its recorded attempt rather than rebuilding it."
+            "This release already exists. Inspect it before any retry; a new release needs a new version in project.yml."
         )
     print("Release version, source, and repository checks passed.")
     return state
@@ -318,7 +301,7 @@ def notarize(kind, poll_seconds=300):
         )
         if time.monotonic() + 20 >= deadline:
             raise RuntimeError(
-                "Apple review remains pending. Download the recovery artifact and resume this attempt; do not start a fresh release."
+                "Apple review remains pending. Download the recovery artifact and check its saved notary submission; do not start a fresh release."
             )
         time.sleep(20)
 
@@ -428,12 +411,12 @@ def require_hosted_runner():
         )
 
 
-def prepare(resume=False, local_only=False, publish=False):
+def prepare(publish):
     if publish:
         require_hosted_runner()
-    elif not local_only:
-        require_draft_authorization()
-    if local_only:
+        state = preflight(allow_detached=True, resolve_hosting=True)
+        save(state)
+    else:
         state = configuration()
         verify_destinations(state)
         for name in ["release-assets", "release-updates"]:
@@ -443,88 +426,14 @@ def prepare(resume=False, local_only=False, publish=False):
                     "Preserve existing staged assets before staging another build."
                 )
         state["stage"] = "assets"
-    elif publish:
-        state = preflight(allow_detached=True, resolve_hosting=True)
-        save(state)
-    elif resume:
-        state = json.loads(STATE.read_text())
-        current = configuration()
-        for field in [
-            "source_repository",
-            "source_commit",
-            "hosting_repository",
-            "hosting_commit",
-            "tag",
-            "version",
-            "build",
-            "feed_url",
-        ]:
-            if current[field] != state[field]:
-                raise RuntimeError(
-                    "Recovery identity does not match the release request."
-                )
-        verify_destinations(state)
-        verify_tag(state)
-        release = json.loads(
-            run(
-                [
-                    "gh",
-                    "release",
-                    "view",
-                    state["tag"],
-                    "--repo",
-                    state["hosting_repository"],
-                    "--json",
-                    "isDraft,targetCommitish",
-                ],
-                30,
-            ).stdout
-        )
-        if (
-            not release["isDraft"]
-            or release["targetCommitish"] != state["hosting_commit"]
-        ):
-            raise RuntimeError("Only the matching unpublished draft can be resumed.")
-    else:
-        if STATE.exists():
-            raise RuntimeError("Release state exists; resume the recorded attempt.")
-        state = preflight()
-        notes = ROOT / "build/release-notes.md"
-        notes.parent.mkdir(parents=True, exist_ok=True)
-        notes.write_text(
-            f"Tok {state['version']} (build {state['build']}).\n\nSigned release preparation in progress.\n"
-        )
-        run(
-            [
-                "gh",
-                "release",
-                "create",
-                state["tag"],
-                "--repo",
-                state["hosting_repository"],
-                "--draft",
-                "--target",
-                state["hosting_commit"],
-                "--title",
-                "Tok " + state["version"],
-                "--notes-file",
-                notes,
-            ],
-            30,
-        )
-        save(state)
     os.environ["TOK_UPDATE_FEED_URL"] = state["feed_url"]
-    build_timeout = 420 if publish else 120
     if state["stage"] == "build":
         print("Building signed release.", flush=True)
-        run(["make", "distribute"], build_timeout)
+        run(["make", "distribute"], 420)
         state["stage"] = "app"
         save(state)
     if state["stage"] == "app":
-        if publish:
-            notarize("app", poll_seconds=900)
-        else:
-            notarize("app")
+        notarize("app", poll_seconds=900)
         state["stage"] = "containers"
         save(state)
     if state["stage"] == "containers":
@@ -532,10 +441,7 @@ def prepare(resume=False, local_only=False, publish=False):
         state["stage"] = "dmg"
         save(state)
     if state["stage"] == "dmg":
-        if publish:
-            notarize("dmg", poll_seconds=900)
-        else:
-            notarize("dmg")
+        notarize("dmg", poll_seconds=900)
         state["stage"] = "assets"
         save(state)
     app = ROOT / "build/distribution/Tok.app"
@@ -637,7 +543,7 @@ def prepare(resume=False, local_only=False, publish=False):
         name: hashlib.sha256((assets / name).read_bytes()).hexdigest()
         for name in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]
     }
-    if local_only:
+    if not publish:
         state["stage"] = "local-assets-ready"
         (assets / "release-manifest.json").write_text(
             json.dumps(state, indent=2) + "\n"
@@ -646,77 +552,34 @@ def prepare(resume=False, local_only=False, publish=False):
             "Verified assets staged locally. No tag, draft, upload, or publication occurred."
         )
         return
-    if publish:
-        verify_tag(state)
-        notes = ROOT / "build/release-notes.md"
-        checksums_text = (assets / "checksums.txt").read_text().strip()
-        notes.write_text(
-            f"Tok {state['version']} (build {state['build']}).\n\n"
-            f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
-            "on Apple silicon.\n\n"
-            f"Source: `{state['source_commit']}`.\n\n"
-            "Checksums:\n"
-            "```text\n"
-            f"{checksums_text}\n"
-            "```\n"
-        )
-        run(
-            [
-                "gh",
-                "release",
-                "create",
-                state["tag"],
-                "--repo",
-                state["hosting_repository"],
-                "--target",
-                state["hosting_commit"],
-                "--title",
-                "Tok " + state["version"],
-                "--notes-file",
-                notes,
-                "--latest",
-                *[
-                    assets / name
-                    for name in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]
-                ],
-            ],
-            120,
-        )
-        state["stage"] = "published"
-        save(state)
-        print(
-            f"Published Tok {state['version']} (build {state['build']}) to {state['hosting_repository']}."
-        )
-        return
-    current = json.loads(
-        run(
-            [
-                "gh",
-                "release",
-                "view",
-                state["tag"],
-                "--repo",
-                state["hosting_repository"],
-                "--json",
-                "isDraft,targetCommitish",
-            ],
-            30,
-        ).stdout
-    )
-    if not current["isDraft"] or current["targetCommitish"] != state["hosting_commit"]:
-        raise RuntimeError(
-            "The release changed during preparation; no assets were replaced."
-        )
     verify_tag(state)
+    notes = ROOT / "build/release-notes.md"
+    checksums_text = (assets / "checksums.txt").read_text().strip()
+    notes.write_text(
+        f"Tok {state['version']} (build {state['build']}).\n\n"
+        f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
+        "on Apple silicon.\n\n"
+        f"Source: `{state['source_commit']}`.\n\n"
+        "Checksums:\n"
+        "```text\n"
+        f"{checksums_text}\n"
+        "```\n"
+    )
     run(
         [
             "gh",
             "release",
-            "upload",
+            "create",
             state["tag"],
             "--repo",
             state["hosting_repository"],
-            "--clobber",
+            "--target",
+            state["hosting_commit"],
+            "--title",
+            "Tok " + state["version"],
+            "--notes-file",
+            notes,
+            "--latest",
             *[
                 assets / name
                 for name in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]
@@ -724,31 +587,10 @@ def prepare(resume=False, local_only=False, publish=False):
         ],
         120,
     )
-    state["stage"] = "draft-ready"
+    state["stage"] = "published"
     save(state)
-    notes = ROOT / "build/release-notes.md"
-    notes.write_text(
-        f"Tok {state['version']} (build {state['build']}).\n\n"
-        f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
-        "on Apple silicon.\n\n"
-        f"Source: `{state['source_commit']}`.\n\n"
-        "Package verification completed. Review this draft before publishing.\n"
-    )
-    run(
-        [
-            "gh",
-            "release",
-            "edit",
-            state["tag"],
-            "--repo",
-            state["hosting_repository"],
-            "--notes-file",
-            notes,
-        ],
-        30,
-    )
     print(
-        "Verified assets uploaded to the draft release. Publication requires an explicit action."
+        f"Published Tok {state['version']} (build {state['build']}) to {state['hosting_repository']}."
     )
 
 
@@ -808,7 +650,7 @@ def restore(path):
                     )
         archive.extractall(ROOT, members=members, filter="data")
     print(
-        "Restored release state. Verify its repository, tag, and commit before resuming."
+        "Restored release state. Verify its repository, tag, and commit before using it."
     )
 
 
@@ -816,10 +658,8 @@ if __name__ == "__main__":
     try:
         {
             "preflight": preflight,
-            "prepare": prepare,
             "publish": lambda: prepare(publish=True),
-            "stage-assets": lambda: prepare(local_only=True),
-            "resume": lambda: prepare(True),
+            "stage-assets": lambda: prepare(publish=False),
             "bundle": bundle,
             "restore": lambda: restore(sys.argv[2]),
         }[sys.argv[1]]()

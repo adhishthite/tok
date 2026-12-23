@@ -242,87 +242,6 @@ class CIReleaseTests(unittest.TestCase):
                 release.configuration()
             run.assert_not_called()
 
-    def test_resuming_dmg_does_not_rebuild_or_resubmit_app(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            state_path = root / "state.json"
-            state = {
-                "hosting_commit": "a" * 40,
-                "source_commit": "b" * 40,
-                "source_repository": "owner/repo",
-                "feed_url": "https://github.com/owner/releases/releases/latest/download/appcast.xml",
-                "version": "1.2.3",
-                "build": "7",
-                "stage": "dmg",
-                "hosting_repository": "owner/releases",
-                "tag": "v1.2.3",
-            }
-            state_path.write_text(json.dumps(state))
-
-            def run(args, *unused, **kwargs):
-                result = (
-                    "git@github.com:owner/repo.git"
-                    if args[:2] == ["git", "remote"]
-                    else state["hosting_commit"]
-                    if args[0] == "git"
-                    else json.dumps(
-                        {"isDraft": True, "targetCommitish": state["hosting_commit"]}
-                    )
-                )
-                return subprocess.CompletedProcess(args, 0, result, "")
-
-            with (
-                patch.object(release, "STATE", state_path),
-                patch.object(release, "require_draft_authorization"),
-                patch.object(release, "configuration", return_value=state),
-                patch.object(release, "verify_destinations"),
-                patch.object(release, "verify_tag"),
-                patch.object(release, "run", side_effect=run) as calls,
-                patch.object(
-                    release, "notarize", side_effect=RuntimeError("pending")
-                ) as notarize,
-            ):
-                with self.assertRaisesRegex(RuntimeError, "pending"):
-                    release.prepare(resume=True)
-                notarize.assert_called_once_with("dmg")
-                self.assertFalse(
-                    any(call.args[0][0] == "make" for call in calls.call_args_list)
-                )
-                self.assertEqual(json.loads(state_path.read_text())["stage"], "dmg")
-
-    def test_prepare_and_resume_require_exact_draft_authorization_before_commands(self):
-        for resume in [False, True]:
-            with (
-                self.subTest(resume=resume),
-                patch.dict(
-                    os.environ,
-                    {
-                        "TOK_RELEASE_REPOSITORY": "owner/releases",
-                        "TOK_RELEASE_TAG": "v1.2.3",
-                        "TOK_RELEASE_HOSTING_COMMIT": "a" * 40,
-                        "TOK_RELEASE_DRAFT_AUTHORIZATION": "owner/releases:v1.2.3:wrong",
-                    },
-                    clear=True,
-                ),
-                patch.object(release, "run") as run,
-                self.assertRaisesRegex(RuntimeError, "Explicit authorization"),
-            ):
-                release.prepare(resume=resume)
-            run.assert_not_called()
-
-    def test_exact_draft_authorization_is_scoped_to_target(self):
-        with patch.dict(
-            os.environ,
-            {
-                "TOK_RELEASE_REPOSITORY": "owner/releases",
-                "TOK_RELEASE_TAG": "v1.2.3",
-                "TOK_RELEASE_HOSTING_COMMIT": "a" * 40,
-                "TOK_RELEASE_DRAFT_AUTHORIZATION": "owner/releases:v1.2.3:" + "a" * 40,
-            },
-            clear=True,
-        ):
-            release.require_draft_authorization()
-
     def test_binary_hosting_must_be_public(self):
         state = {
             "source_repository": "owner/source",
@@ -378,7 +297,7 @@ class CIReleaseTests(unittest.TestCase):
                 patch.object(release, "run") as run,
                 self.assertRaises(FileNotFoundError),
             ):
-                release.prepare(local_only=True)
+                release.prepare(publish=False)
             run.assert_not_called()
 
     def test_update_security_flags_must_be_true_booleans(self):
@@ -514,7 +433,7 @@ class CIReleaseTests(unittest.TestCase):
                 patch.object(release, "run", side_effect=run),
                 patch.dict(os.environ, {"TOK_EXPECTED_TEAM_ID": "FIXTURE"}, clear=True),
             ):
-                release.prepare(local_only=True)
+                release.prepare(publish=False)
             assets = root / "build/release-assets"
             manifest = json.loads((assets / "release-manifest.json").read_text())
             self.assertEqual(manifest["stage"], "local-assets-ready")
