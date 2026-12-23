@@ -130,6 +130,7 @@ def prepare():
     with open(os.environ["GITHUB_ENV"], "a") as output:
         output.write(
             f"NOTARY_PROFILE={notary_profile}\n"
+            f"TOK_NOTARY_KEYCHAIN={keychain}\n"
             f"TOK_SPARKLE_KEY_FILE={sparkle_key}\n"
             f"TOK_EXPECTED_TEAM_ID={os.environ['APPLE_TEAM_ID']}\n"
         )

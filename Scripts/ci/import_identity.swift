@@ -22,11 +22,31 @@ guard opened == errSecSuccess, let keychain else {
   fputs("Could not open the temporary signing keychain.\n", stderr)
   exit(1)
 }
+var trusted: [SecTrustedApplication] = []
+for path in ["/usr/bin/codesign", "/usr/bin/security"] {
+  var app: SecTrustedApplication?
+  guard SecTrustedApplicationCreateFromPath(path, &app) == errSecSuccess, let app else {
+    fputs("Could not build signing access trust list.\n", stderr)
+    exit(1)
+  }
+  trusted.append(app)
+}
+var access: SecAccess?
+guard
+  SecAccessCreate("Tok CI Signing" as CFString, trusted as CFArray, &access) == errSecSuccess,
+  let access
+else {
+  fputs("Could not create signing access policy.\n", stderr)
+  exit(1)
+}
 var items: CFArray?
 let status = SecPKCS12Import(
   data as CFData,
-  [kSecImportExportPassphrase as String: password, kSecImportExportKeychain as String: keychain]
-    as CFDictionary,
+  [
+    kSecImportExportPassphrase as String: password,
+    kSecImportExportKeychain as String: keychain,
+    kSecImportExportAccess as String: access,
+  ] as CFDictionary,
   &items)
 guard status == errSecSuccess else {
   fputs("Could not import the signing identity.\n", stderr)

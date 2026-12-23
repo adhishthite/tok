@@ -16,17 +16,20 @@ from pathlib import Path
 
 
 def call_notary(arguments, profile, seconds):
+    command = [
+        "xcrun",
+        "notarytool",
+        *arguments,
+        "--keychain-profile",
+        profile,
+    ]
+    keychain = os.environ.get("TOK_NOTARY_KEYCHAIN")
+    if keychain:
+        command.extend(["--keychain", keychain])
+    command.extend(["--output-format", "json"])
     try:
         result = subprocess.run(
-            [
-                "xcrun",
-                "notarytool",
-                *arguments,
-                "--keychain-profile",
-                profile,
-                "--output-format",
-                "json",
-            ],
+            command,
             capture_output=True,
             check=False,
             text=True,
