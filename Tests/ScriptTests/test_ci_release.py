@@ -38,6 +38,193 @@ class CIReleaseTests(unittest.TestCase):
         ):
             signing.prepare()
 
+    def test_signing_setup_requires_expected_secret_names(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTIONS": "true",
+                    "RUNNER_ENVIRONMENT": "github-hosted",
+                    "RUNNER_TEMP": directory,
+                },
+                clear=True,
+            ),
+            self.assertRaisesRegex(
+                RuntimeError,
+                "DEVELOPER_ID_CERTIFICATE_BASE64.*SPARKLE_ED_PRIVATE_KEY",
+            ),
+        ):
+            signing.prepare()
+
+    def test_publish_refuses_local_machine(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(release, "run") as run,
+            self.assertRaisesRegex(RuntimeError, "GitHub-hosted"),
+        ):
+            release.prepare(publish=True)
+        run.assert_not_called()
+
+    def test_publish_configuration_accepts_detached_tag_on_origin_main_and_resolves_hosting(
+        self,
+    ):
+        project = (ROOT / "project.yml").read_text()
+        version = project.split("MARKETING_VERSION: '", 1)[1].split("'", 1)[0]
+        commit = "c" * 40
+        hosting_sha = "d" * 40
+
+        def fake_run(args, *unused, **kwargs):
+            if args[:3] == ["gh", "api", "repos/owner/releases/git/ref/heads/main"]:
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps({"object": {"sha": hosting_sha}}), ""
+                )
+            if args == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(args, 0, commit + "\n", "")
+            if args == ["git", "status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(
+                    args, 0, "https://github.com/owner/source.git\n", ""
+                )
+            if args == ["git", "branch", "--show-current"]:
+                return subprocess.CompletedProcess(args, 0, "\n", "")
+            if args[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_REPOSITORY": "owner/source",
+                    "TOK_RELEASE_REPOSITORY": "owner/releases",
+                },
+                clear=True,
+            ),
+            patch.object(release, "run", side_effect=fake_run),
+        ):
+            state = release.configuration(allow_detached=True, resolve_hosting=True)
+        self.assertEqual(state["tag"], "v" + version)
+        self.assertEqual(state["hosting_commit"], hosting_sha)
+        self.assertEqual(state["source_commit"], commit)
+
+    def test_publish_configuration_rejects_commit_outside_origin_main(self):
+        project = (ROOT / "project.yml").read_text()
+        version = project.split("MARKETING_VERSION: '", 1)[1].split("'", 1)[0]
+        commit = "c" * 40
+
+        def fake_run(args, *unused, **kwargs):
+            if args == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(args, 0, commit + "\n", "")
+            if args == ["git", "status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(
+                    args, 0, "https://github.com/owner/source.git\n", ""
+                )
+            if args == ["git", "branch", "--show-current"]:
+                return subprocess.CompletedProcess(args, 0, "\n", "")
+            if args[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(args, 1, "", "")
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_REPOSITORY": "owner/source",
+                    "TOK_RELEASE_REPOSITORY": "owner/releases",
+                    "TOK_RELEASE_TAG": "v" + version,
+                    "TOK_RELEASE_HOSTING_COMMIT": "d" * 40,
+                },
+                clear=True,
+            ),
+            patch.object(release, "run", side_effect=fake_run),
+            self.assertRaisesRegex(RuntimeError, "origin/main"),
+        ):
+            release.configuration(allow_detached=True)
+
+    def test_publish_uploads_all_four_assets_as_latest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "build/distribution/Tok.app"
+            (app / "Contents").mkdir(parents=True)
+            state = {
+                "hosting_repository": "owner/releases",
+                "hosting_commit": "d" * 40,
+                "source_repository": "owner/source",
+                "source_commit": "a" * 40,
+                "tag": "v1.2.3",
+                "version": "1.2.3",
+                "build": "20",
+                "stage": "assets",
+                "feed_url": "https://github.com/owner/releases/releases/latest/download/appcast.xml",
+            }
+            info = {
+                "CFBundleShortVersionString": "1.2.3",
+                "CFBundleVersion": "20",
+                "TokSourceRevision": "a" * 12,
+                "SUFeedURL": state["feed_url"],
+                "LSMinimumSystemVersion": release.MINIMUM_MACOS,
+                "SURequireSignedFeed": True,
+                "SUVerifyUpdateBeforeExtraction": True,
+            }
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+            package = root / "build/package"
+            package.mkdir()
+            (package / "Tok.dmg").write_bytes(b"synthetic dmg")
+            archive = package / "Tok-distribution.zip"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.write(app / "Contents/Info.plist", "Tok.app/Contents/Info.plist")
+            published_calls = []
+
+            def fake_run(args, *unused, **kwargs):
+                command = str(args[0])
+                if command == "gh":
+                    published_calls.append([str(a) for a in args])
+                if command == "ditto":
+                    with zipfile.ZipFile(args[3]) as zipped:
+                        zipped.extractall(args[4])
+                if Path(command).name == "generate_appcast":
+                    Path(args[args.index("-o") + 1]).write_text(
+                        "synthetic signed feed <sparkle:minimumSystemVersion>"
+                        f"{release.MINIMUM_MACOS}</sparkle:minimumSystemVersion>"
+                    )
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    "arm64 x86_64" if command == "lipo" else "signature",
+                    "TeamIdentifier=FIXTURE" if command == "codesign" else "",
+                )
+
+            with (
+                patch.object(release, "ROOT", root),
+                patch.object(release, "STATE", root / "build/release-state.json"),
+                patch.object(release, "preflight", return_value=dict(state)),
+                patch.object(release, "verify_tag"),
+                patch.object(release, "run", side_effect=fake_run),
+                patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_ACTIONS": "true",
+                        "RUNNER_ENVIRONMENT": "github-hosted",
+                        "TOK_EXPECTED_TEAM_ID": "FIXTURE",
+                        "TOK_SPARKLE_KEY_FILE": "/tmp/fake-sparkle.key",
+                    },
+                    clear=True,
+                ),
+            ):
+                release.prepare(publish=True)
+            self.assertEqual(len(published_calls), 1)
+            gh_args = published_calls[0]
+            self.assertEqual(gh_args[:4], ["gh", "release", "create", "v1.2.3"])
+            self.assertIn("--latest", gh_args)
+            for asset in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]:
+                self.assertTrue(any(arg.endswith(asset) for arg in gh_args), asset)
+            saved = json.loads((root / "build/release-state.json").read_text())
+            self.assertEqual(saved["stage"], "published")
+
     def test_untrusted_tag_is_rejected_before_running_commands(self):
         with (
             patch.dict(

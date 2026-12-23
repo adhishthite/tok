@@ -1,7 +1,7 @@
 # Copyright 2026 Adhish Thite
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stage verified local assets or prepare an explicitly authorized draft. Never publish."""
+"""Stage verified local assets, prepare a draft, or publish a CI release."""
 
 import contextlib
 import hashlib
@@ -130,8 +130,23 @@ def verify_destinations(state):
         raise RuntimeError("Public hosting commit could not be verified.")
 
 
-def configuration():
+def resolve_hosting_commit(repository):
+    ref = json.loads(
+        run(["gh", "api", f"repos/{repository}/git/ref/heads/main"], 30).stdout
+    )
+    sha = ref.get("object", {}).get("sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError("Could not resolve public hosting main commit.")
+    return sha
+
+
+def configuration(allow_detached=False, resolve_hosting=False):
+    project = (ROOT / "project.yml").read_text()
+    version = re.search(r"MARKETING_VERSION:\s*'([^']+)'", project).group(1)
+    build = re.search(r"CURRENT_PROJECT_VERSION:\s*'(\d+)'", project).group(1)
     tag = os.environ.get("TOK_RELEASE_TAG", "")
+    if not tag and allow_detached:
+        tag = "v" + version
     source_repository = os.environ.get("GITHUB_REPOSITORY", "")
     repository = os.environ.get("TOK_RELEASE_REPOSITORY", "")
     hosting_commit = os.environ.get("TOK_RELEASE_HOSTING_COMMIT", "")
@@ -143,24 +158,37 @@ def configuration():
         raise RuntimeError("An explicit source repository is required.")
     if source_repository.lower() == repository.lower():
         raise RuntimeError("Source and binary hosting repositories must differ.")
-    if not re.fullmatch(r"[0-9a-f]{40}", hosting_commit):
-        raise RuntimeError("An exact public hosting commit is required.")
-    project = (ROOT / "project.yml").read_text()
-    version = re.search(r"MARKETING_VERSION:\s*'([^']+)'", project).group(1)
-    build = re.search(r"CURRENT_PROJECT_VERSION:\s*'(\d+)'", project).group(1)
     if tag != "v" + version:
         raise RuntimeError(
             "The release tag must match MARKETING_VERSION in project.yml."
         )
+    if not hosting_commit and resolve_hosting:
+        hosting_commit = resolve_hosting_commit(repository)
+    if not re.fullmatch(r"[0-9a-f]{40}", hosting_commit):
+        raise RuntimeError("An exact public hosting commit is required.")
     commit = run(["git", "rev-parse", "HEAD"], 5).stdout.strip()
     if run(["git", "status", "--porcelain"], 5).stdout:
         raise RuntimeError("Release from a clean checkout.")
     if checkout_repository().lower() != source_repository.lower():
         raise RuntimeError("Source repository does not match this checkout.")
-    if run(["git", "branch", "--show-current"], 5).stdout.strip() != "main":
-        raise RuntimeError("Release from main.")
-    if run(["git", "rev-parse", "origin/main"], 5).stdout.strip() != commit:
-        raise RuntimeError("Release source must match the fetched origin/main exactly.")
+    branch = run(["git", "branch", "--show-current"], 5).stdout.strip()
+    if allow_detached:
+        if branch and branch != "main":
+            raise RuntimeError("Release from main or a tag on main.")
+        ancestor = run(
+            ["git", "merge-base", "--is-ancestor", commit, "origin/main"],
+            5,
+            accepted=(0, 1),
+        )
+        if ancestor.returncode != 0:
+            raise RuntimeError("Release commit must be reachable from origin/main.")
+    else:
+        if branch != "main":
+            raise RuntimeError("Release from main.")
+        if run(["git", "rev-parse", "origin/main"], 5).stdout.strip() != commit:
+            raise RuntimeError(
+                "Release source must match the fetched origin/main exactly."
+            )
     feed_url = os.environ.get("TOK_UPDATE_FEED_URL") or (
         f"https://github.com/{repository}/releases/latest/download/appcast.xml"
     )
@@ -233,8 +261,10 @@ def verify_tag(state):
     raise RuntimeError("Release tag does not resolve to a supported commit reference.")
 
 
-def preflight():
-    state = configuration()
+def preflight(allow_detached=False, resolve_hosting=False):
+    state = configuration(
+        allow_detached=allow_detached, resolve_hosting=resolve_hosting
+    )
     verify_destinations(state)
     verify_tag(state)
     repository = json.loads(
@@ -266,8 +296,8 @@ def preflight():
     return state
 
 
-def notarize(kind):
-    deadline = time.monotonic() + 300
+def notarize(kind, poll_seconds=300):
+    deadline = time.monotonic() + poll_seconds
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -384,8 +414,20 @@ def verify_update_archive(app, archive):
         run(["spctl", "--assess", "--type", "execute", extracted], 30)
 
 
-def prepare(resume=False, local_only=False):
-    if not local_only:
+def require_hosted_runner():
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    ):
+        raise RuntimeError(
+            "Automated publication is restricted to GitHub-hosted runners."
+        )
+
+
+def prepare(resume=False, local_only=False, publish=False):
+    if publish:
+        require_hosted_runner()
+    elif not local_only:
         require_draft_authorization()
     if local_only:
         state = configuration()
@@ -397,6 +439,9 @@ def prepare(resume=False, local_only=False):
                     "Preserve existing staged assets before staging another build."
                 )
         state["stage"] = "assets"
+    elif publish:
+        state = preflight(allow_detached=True, resolve_hosting=True)
+        save(state)
     elif resume:
         state = json.loads(STATE.read_text())
         current = configuration()
@@ -465,13 +510,17 @@ def prepare(resume=False, local_only=False):
         )
         save(state)
     os.environ["TOK_UPDATE_FEED_URL"] = state["feed_url"]
+    build_timeout = 420 if publish else 120
     if state["stage"] == "build":
         print("Building signed release.", flush=True)
-        run(["make", "distribute"], 120)
+        run(["make", "distribute"], build_timeout)
         state["stage"] = "app"
         save(state)
     if state["stage"] == "app":
-        notarize("app")
+        if publish:
+            notarize("app", poll_seconds=900)
+        else:
+            notarize("app")
         state["stage"] = "containers"
         save(state)
     if state["stage"] == "containers":
@@ -479,7 +528,10 @@ def prepare(resume=False, local_only=False):
         state["stage"] = "dmg"
         save(state)
     if state["stage"] == "dmg":
-        notarize("dmg")
+        if publish:
+            notarize("dmg", poll_seconds=900)
+        else:
+            notarize("dmg")
         state["stage"] = "assets"
         save(state)
     app = ROOT / "build/distribution/Tok.app"
@@ -588,6 +640,48 @@ def prepare(resume=False, local_only=False):
         )
         print(
             "Verified assets staged locally. No tag, draft, upload, or publication occurred."
+        )
+        return
+    if publish:
+        verify_tag(state)
+        notes = ROOT / "build/release-notes.md"
+        checksums_text = (assets / "checksums.txt").read_text().strip()
+        notes.write_text(
+            f"Tok {state['version']} (build {state['build']}).\n\n"
+            f"Signed, notarized, and stapled for macOS {MINIMUM_MACOS.split('.')[0]} or later, "
+            "on Apple silicon and Intel.\n\n"
+            f"Source: `{state['source_commit']}`.\n\n"
+            "Checksums:\n"
+            "```text\n"
+            f"{checksums_text}\n"
+            "```\n"
+        )
+        run(
+            [
+                "gh",
+                "release",
+                "create",
+                state["tag"],
+                "--repo",
+                state["hosting_repository"],
+                "--target",
+                state["hosting_commit"],
+                "--title",
+                "Tok " + state["version"],
+                "--notes-file",
+                notes,
+                "--latest",
+                *[
+                    assets / name
+                    for name in ["Tok.dmg", "Tok.zip", "appcast.xml", "checksums.txt"]
+                ],
+            ],
+            120,
+        )
+        state["stage"] = "published"
+        save(state)
+        print(
+            f"Published Tok {state['version']} (build {state['build']}) to {state['hosting_repository']}."
         )
         return
     current = json.loads(
@@ -719,6 +813,7 @@ if __name__ == "__main__":
         {
             "preflight": preflight,
             "prepare": prepare,
+            "publish": lambda: prepare(publish=True),
             "stage-assets": lambda: prepare(local_only=True),
             "resume": lambda: prepare(True),
             "bundle": bundle,

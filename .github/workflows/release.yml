@@ -1,61 +1,122 @@
-name: Check release readiness
+name: Release
 
 on:
+  push:
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      hosting_commit:
-        description: 'Exact main commit in the public binary repository'
-        required: true
-        type: string
       tag:
-        description: 'Release tag matching MARKETING_VERSION, for example v0.1.0'
-        required: true
+        description: 'Release tag matching MARKETING_VERSION in project.yml (defaults to v<MARKETING_VERSION>)'
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: tok-release
+  group: tok-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
+    name: Build, Notarize, and Publish
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: release
     permissions:
       contents: read
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      TOK_RELEASE_TAG: ${{ inputs.tag }}
       TOK_RELEASE_REPOSITORY: adhishthite/tok-releases
-      TOK_RELEASE_HOSTING_COMMIT: ${{ inputs.hosting_commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Fetch main reference
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Resolve release tag
+        id: release_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -z "$tag" ]]; then
+            version="$(python3 -c "import re; from pathlib import Path; print(re.search(r\"MARKETING_VERSION:\s*'([^']+)'\", Path('project.yml').read_text()).group(1))")"
+            tag="v$version"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "Release tag must look like vX.Y.Z, got: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+
+      - name: Restore Swift package checkouts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
       - name: Install build tools
         timeout-minutes: 5
         run: |
           brew install xcodegen actionlint uv
           make install
+
       - name: Validate workflow tooling
         run: make check-ci
-      - name: Validate release request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 Scripts/ci/release.py preflight
+
       - name: Check before loading signing credentials
-        timeout-minutes: 4
+        timeout-minutes: 6
         env:
-          TOK_BUILD_TIMEOUT_SECONDS: 180
-        run: python3 Scripts/bounded_run.py --seconds 180 --label release-check -- make check
-      - name: Local signing and publication handoff
-        run: |
-          echo 'Release checks passed. Build and stage assets locally with the Keychain workflow in CI_RELEASE.md.'
-          echo 'This workflow does not export credentials, create tags, upload assets, or publish releases.'
+          TOK_BUILD_TIMEOUT_SECONDS: '300'
+        run: python3 Scripts/bounded_run.py --seconds 300 --label release-check -- make check
+
+      - name: Prepare signing credentials
+        env:
+          DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          NOTARY_PROFILE: ${{ vars.NOTARY_PROFILE }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: python3 Scripts/ci/signing.py prepare
+
+      - name: Build, notarize, verify, and publish release
+        env:
+          GH_TOKEN: ${{ secrets.TOK_RELEASES_TOKEN }}
+          TOK_RELEASE_TAG: ${{ steps.release_tag.outputs.tag }}
+          TOK_BUILD_TIMEOUT_SECONDS: '360'
+        run: python3 Scripts/ci/release.py publish
+
+      - name: Bundle recovery state on failure
+        if: failure()
+        run: python3 Scripts/ci/release.py bundle
+
+      - name: Upload recovery bundle on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Tok-release-recovery-${{ steps.release_tag.outputs.tag }}
+          path: build/release-recovery.tar
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: python3 Scripts/ci/signing.py cleanup

@@ -1,9 +1,8 @@
-# GitHub automation and local releases
+# GitHub automation and releases
 
-The application source is public in `adhishthite/tok` (Apache-2.0). The owner
-approved `adhishthite/tok-releases` as the separate public binary destination on
-2026-09-07. Binary releases and signed Sparkle feeds are published there only
-after owner approval of exact assets.
+The application source is public in `adhishthite/tok` (Apache-2.0). Signed
+binary releases and Sparkle feeds are published to the separate public binary
+repository `adhishthite/tok-releases`.
 
 ## Continuous integration
 
@@ -19,22 +18,69 @@ Xcode 26.6. It runs on pull requests and pushes to main that change a build inpu
 so hosted runner minutes are free. Every run validates tooling and runs `make
 check` under the documented 300-second hosted deadline. The Sparkle package
 checkout is cached between runs, keyed on `project.yml`. Only manual runs also
-package a development ZIP, bounded at 240 seconds and retained for 14 days. These
-are development artifacts, not signed public releases. Test results are uploaded
-only when a run fails, and kept for three days.
+package a development ZIP, bounded at 240 seconds and retained for 14 days.
+These are development artifacts, not signed public releases. Test results are
+uploaded only when a run fails, and kept for three days.
 
-## Approved release route
+## Automated GitHub Actions release route
 
-Build, sign, and notarize locally with the existing Developer ID identity,
-`TokNotary` profile, and Sparkle Keychain account `com.adhishthite.tok`. No signing
-credential export or upload is authorized or needed. The manual release workflow
-now performs readiness checks only. It has no signing secrets or publication step.
+`.github/workflows/release.yml` builds, signs, notarizes, verifies, generates a
+signed Sparkle `appcast.xml`, and publishes `Tok.dmg`, `Tok.zip`, `appcast.xml`,
+and `checksums.txt` directly to `adhishthite/tok-releases` as the latest release.
 
-The helper separates `source_repository`/`source_commit` from
-`hosting_repository`/`hosting_commit`. Source must be a clean main checkout at
-fetched origin/main. Public tags must resolve to the hosting commit, never to a
-source commit. Both repositories are public; the binary host must stay public for
-anonymous Sparkle downloads. Feed URLs use credential-free HTTPS on that host.
+It runs on `macos-26` inside the `release` GitHub environment when:
+
+- A tag matching `v*.*.*` is pushed to `adhishthite/tok` on a commit reachable
+  from `origin/main` whose `MARKETING_VERSION` in `project.yml` matches the tag,
+  or
+- `workflow_dispatch` is run manually on `main` (optional `tag` input defaults
+  to `v<MARKETING_VERSION>`).
+
+Every release requires a new `CURRENT_PROJECT_VERSION` in `project.yml`, and the
+workflow refuses to overwrite an existing release tag. Before loading any signing
+credentials, the workflow runs `make check-ci` and `make check`. Signing files
+and the temporary keychain live only in `RUNNER_TEMP` and are removed in an
+`if: always()` cleanup step.
+
+### Required `release` environment configuration
+
+Variables:
+
+- `APPLE_TEAM_ID`: Apple Developer Team ID (for example `ATQ45ZSG3M`)
+- `NOTARY_PROFILE`: Optional notarytool Keychain profile name (defaults to `TokCI`)
+
+Secrets:
+
+- `DEVELOPER_ID_CERTIFICATE_BASE64`: Base64-encoded Developer ID Application `.p12`
+- `DEVELOPER_ID_CERTIFICATE_PASSWORD`: Passphrase for the `.p12` export
+- `KEYCHAIN_PASSWORD`: Password for the temporary CI keychain
+- `APPLE_ID`: Apple Account email for `notarytool`
+- `APPLE_APP_SPECIFIC_PASSWORD`: App-specific password for `notarytool`
+- `SPARKLE_ED_PRIVATE_KEY`: Base64 Ed25519 private key matching `SUPublicEDKey` in
+  `Config/Info.plist` (exported once from the local Keychain via Sparkle's
+  `generate_keys --account com.adhishthite.tok -x <temp-file>`)
+- `TOK_RELEASES_TOKEN`: Fine-grained GitHub personal access token with
+  `contents: write` scoped only to `adhishthite/tok-releases`
+
+The production feed URL is
+`https://github.com/adhishthite/tok-releases/releases/latest/download/appcast.xml`.
+Archive URLs use the exact release tag. The app never includes a GitHub token.
+
+### Cutting a release via GitHub Actions
+
+1. Bump `MARKETING_VERSION` and increment `CURRENT_PROJECT_VERSION` in `project.yml`.
+2. Commit and push to `main` after verifying `make check` and `make check-ci`.
+3. Push the matching tag (for example `git tag v1.0.1 && git push origin v1.0.1`),
+   or trigger `Release` via `workflow_dispatch` on `main`.
+4. Verify the published release in `adhishthite/tok-releases` and confirm Sparkle
+   discovers and installs the update cleanly.
+
+## Local staging and recovery fallback
+
+Local signing and notarization using the macOS Keychain (`Developer ID
+Application`, `TokNotary`, and Sparkle account `com.adhishthite.tok`) remains
+supported via `make distribute`, `make notarize-app`, `make notarize-dmg`, and
+`python3 Scripts/ci/release.py stage-assets` (see `DISTRIBUTION.md`).
 
 Before local staging, set these nonsecret inputs:
 
@@ -42,54 +88,20 @@ Before local staging, set these nonsecret inputs:
 export GITHUB_REPOSITORY=adhishthite/tok
 export TOK_RELEASE_REPOSITORY=adhishthite/tok-releases
 export TOK_RELEASE_HOSTING_COMMIT=EXACT_PUBLIC_MAIN_COMMIT
-export TOK_RELEASE_TAG=v1.0.0
+export TOK_RELEASE_TAG=v1.0.1
 export NOTARY_PROFILE=TokNotary
+export TOK_EXPECTED_TEAM_ID=ATQ45ZSG3M
 ```
 
-Set `TOK_EXPECTED_TEAM_ID` to the signing team identifier. The release tag must
-match `MARKETING_VERSION`; every build requires a new `CURRENT_PROJECT_VERSION`.
-Refresh origin/main before the read-only preflight. The public hosting commit
-must be an exact 40-character commit ID. This configuration does not authorize
-creating a tag or publishing a release.
-
-1. Run the repository checks and commit/push the exact source. Wait for its CI.
-2. Use `make distribute`, `make notarize-app`, and `make notarize-dmg` with the
-   bounded, resumable procedure in DISTRIBUTION.md. Preserve each tested build.
-   `TOK_UPDATE_FEED_URL` may override the production feed for a validation build.
-3. Run `python3 Scripts/ci/release.py stage-assets` under a 120-second supervisor.
-   It verifies the prebuilt artifacts and writes `build/release-assets/` with
-   Tok.dmg, Tok.zip, appcast.xml, checksums.txt, and a local release manifest.
-   It creates no draft or tag and uploads nothing. Existing nonempty stage
-   directories are refused; preserve them before staging another build.
-4. Review exact filenames, hashes, version, feed, and release notes with the owner.
-   Only after approval may the named assets be uploaded and published. Never
-   publish a recovery bundle, private source archive, logs, or application data.
-5. Verify anonymous downloads and the real installed Sparkle update separately.
-   See UPDATE_HOSTING.md for validation-feed and tamper-test requirements.
-
-The production feed is
-`https://github.com/adhishthite/tok-releases/releases/latest/download/appcast.xml`.
-Archive URLs use the exact release tag. The app never includes a GitHub token.
-
-## Optional authorized draft preparation
-
-`prepare` and `resume` require the explicit nonsecret
-`TOK_RELEASE_DRAFT_AUTHORIZATION` value
-`HOSTING_REPOSITORY:TAG:HOSTING_COMMIT`, matching the request exactly. Set it only
-after owner authorization for that specific draft/tag. The helper never publishes.
-`prepare` builds and notarizes; do not use it to upload already reviewed staged
-assets because it would prepare another build. Local `stage-assets` is the normal
-path for the current acceptance work.
-
 Saved notarization IDs remain under `build/notary/`; an unfinished Apple review
-must reuse its submission. Recover an ambiguous upload with the documented
-`Scripts/notarize.py --submission` procedure, never by retrying an upload blindly.
-Recovery checks all recorded source, hosting, tag, build, and feed identities.
-Old single-repository release-state files cannot be resumed by this interface.
-Preserve old records; do not reinterpret them as a new request.
+reuses its saved submission. Recover an ambiguous upload with
+`Scripts/notarize.py --submission` rather than retrying an upload blindly. If a
+CI release fails after notarization starts, the workflow uploads
+`build/release-recovery.tar` (excluding all credentials) so the submission state
+can be inspected.
 
 ## Validation
 
-`make check` includes release regression tests. `make check-ci` validates workflow
-syntax, signing helper types, and Python lint. The legacy signing helper remains
-unused by the approved local route; it must not be invoked to export credentials.
+`make check` includes the release Python regression tests. `make check-ci`
+validates workflow syntax (`actionlint`), signing helper Swift typechecks, and
+Ruff Python lint.

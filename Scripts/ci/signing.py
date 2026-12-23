@@ -3,7 +3,6 @@
 
 """Stage signing inputs only on a disposable GitHub-hosted runner."""
 
-import base64
 import json
 import os
 import shutil
@@ -45,17 +44,19 @@ def hosted():
 def prepare():
     temporary = hosted()
     names = [
-        "TOK_CERTIFICATE_P12_BASE64",
-        "TOK_CERTIFICATE_PASSWORD",
-        "TOK_NOTARY_KEY_BASE64",
-        "TOK_NOTARY_KEY_ID",
-        "TOK_NOTARY_ISSUER_ID",
-        "TOK_SPARKLE_PRIVATE_KEY",
-        "TOK_EXPECTED_TEAM_ID",
+        "DEVELOPER_ID_CERTIFICATE_BASE64",
+        "DEVELOPER_ID_CERTIFICATE_PASSWORD",
+        "KEYCHAIN_PASSWORD",
+        "APPLE_ID",
+        "APPLE_APP_SPECIFIC_PASSWORD",
+        "APPLE_TEAM_ID",
+        "SPARKLE_ED_PRIVATE_KEY",
     ]
     missing = [name for name in names if not os.environ.get(name)]
     if missing:
         raise RuntimeError("Configure release inputs: " + ", ".join(missing))
+    keychain_password = os.environ["KEYCHAIN_PASSWORD"]
+    notary_profile = os.environ.get("NOTARY_PROFILE") or "TokCI"
     directory = Path(tempfile.mkdtemp(prefix="tok-signing-", dir=temporary))
     keychain = directory / "signing.keychain-db"
     original_default = run(["security", "default-keychain", "-d", "user"]).strip('"')
@@ -70,10 +71,8 @@ def prepare():
         "search": original_search,
     }
     (temporary / "tok-signing-state.json").write_text(json.dumps(state))
-    # Empty password only for this short-lived CI keychain. The encrypted P12
-    # password is passed directly to Security by import_identity.swift.
-    run(["security", "create-keychain", "-p", "", keychain])
-    run(["security", "unlock-keychain", "-p", "", keychain])
+    run(["security", "create-keychain", "-p", keychain_password, keychain])
+    run(["security", "unlock-keychain", "-p", keychain_password, keychain])
     run(["security", "set-keychain-settings", "-lut", "21600", keychain])
     run(["security", "list-keychains", "-d", "user", "-s", keychain, *original_search])
     run(["security", "default-keychain", "-d", "user", "-s", keychain])
@@ -86,33 +85,30 @@ def prepare():
             "apple-tool:,apple:,codesign:",
             "-s",
             "-k",
-            "",
+            keychain_password,
             keychain,
         ]
     )
-    notary_key = directory / "notary.p8"
-    notary_key.write_bytes(
-        base64.b64decode(os.environ["TOK_NOTARY_KEY_BASE64"], validate=True)
-    )
-    notary_key.chmod(0o600)
     sparkle_key = directory / "sparkle.key"
-    sparkle_key.write_text(os.environ["TOK_SPARKLE_PRIVATE_KEY"].strip())
+    sparkle_key.write_text(os.environ["SPARKLE_ED_PRIVATE_KEY"].strip())
     sparkle_key.chmod(0o600)
     run(
         [
             "xcrun",
             "notarytool",
             "store-credentials",
-            "TokCI",
-            "--key",
-            notary_key,
-            "--key-id",
-            os.environ["TOK_NOTARY_KEY_ID"],
-            "--issuer",
-            os.environ["TOK_NOTARY_ISSUER_ID"],
+            notary_profile,
+            "--apple-id",
+            os.environ["APPLE_ID"],
+            "--password",
+            os.environ["APPLE_APP_SPECIFIC_PASSWORD"],
+            "--team-id",
+            os.environ["APPLE_TEAM_ID"],
             "--keychain",
             keychain,
-        ]
+            "--validate",
+        ],
+        seconds=60,
     )
     binaries = ROOT / "build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
     challenge = directory / "key-check.txt"
@@ -132,7 +128,11 @@ def prepare():
         environment=environment,
     )
     with open(os.environ["GITHUB_ENV"], "a") as output:
-        output.write(f"NOTARY_PROFILE=TokCI\nTOK_SPARKLE_KEY_FILE={sparkle_key}\n")
+        output.write(
+            f"NOTARY_PROFILE={notary_profile}\n"
+            f"TOK_SPARKLE_KEY_FILE={sparkle_key}\n"
+            f"TOK_EXPECTED_TEAM_ID={os.environ['APPLE_TEAM_ID']}\n"
+        )
     print("Prepared temporary signing credentials; Sparkle key matches the app.")
 
 

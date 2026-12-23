@@ -9,8 +9,8 @@ import Security
 guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
   ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted",
   CommandLine.arguments.count == 2,
-  let encoded = ProcessInfo.processInfo.environment["TOK_CERTIFICATE_P12_BASE64"],
-  let password = ProcessInfo.processInfo.environment["TOK_CERTIFICATE_PASSWORD"],
+  let encoded = ProcessInfo.processInfo.environment["DEVELOPER_ID_CERTIFICATE_BASE64"],
+  let password = ProcessInfo.processInfo.environment["DEVELOPER_ID_CERTIFICATE_PASSWORD"],
   let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters)
 else {
   fputs("Signing identity input is unavailable.\n", stderr)
