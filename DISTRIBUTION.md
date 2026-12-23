@@ -5,8 +5,8 @@ Notarization sends the signed archive to Apple's notary service.
 
 ## Build
 
-`make distribute` archives and exports an arm64-only Developer ID application,
-then creates `build/package/Tok.dmg` and `Tok-distribution.zip`.
+`make distribute` archives and exports an arm64-only Developer ID application
+for macOS 26 or later, then creates `build/package/Tok.dmg` and `Tok-distribution.zip`.
 It requires a Developer ID Application identity in Keychain. The DMG includes
 Tok and an Applications shortcut. `make containers` recreates those containers
 from the existing `build/distribution/Tok.app` without rebuilding the app.
@@ -48,9 +48,10 @@ remain recorded. Inspect Apple's submission log before changing the build.
 
 ## Updates
 
-Sparkle 2.9.6 is pinned in `project.yml`. Set `TOK_UPDATE_FEED_URL` to the public
-HTTPS appcast URL before building. Credentials, query strings, and fragments
-are rejected. No host is selected by default, so update checks remain inactive.
+Sparkle 2.9.6 is pinned in `project.yml`, which also sets the production feed as
+the default, so local builds can check it for updates. Set `TOK_UPDATE_FEED_URL`
+before building to use another public HTTPS appcast URL. Credentials, query
+strings, and fragments are rejected.
 Tok requires signed feeds and verifies update archives before extraction.
 Release notes use no embedded web view, and system profile submission is off.
 
