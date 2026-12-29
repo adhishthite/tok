@@ -32,7 +32,7 @@ MINIMUM_MACOS = re.search(
 SPARKLE_NAMESPACE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 
 
-def run(arguments, seconds=120, accepted=(0,)):
+def run(arguments, seconds=120, accepted=(0,), grace=5):
     environment = os.environ.copy()
     if Path(arguments[0]).name != "gh":
         environment.pop("GH_TOKEN", None)
@@ -54,7 +54,7 @@ def run(arguments, seconds=120, accepted=(0,)):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGINT)
         try:
-            process.communicate(timeout=5)
+            process.communicate(timeout=grace)
         except subprocess.TimeoutExpired:
             pass
         finally:

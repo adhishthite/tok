@@ -15,7 +15,7 @@ final class HistoryStoreResilienceTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     var config = EngineConfiguration()
     config.historyDbPath = directory.appendingPathComponent("history.db").path
-    let store = HistoryStore(config: config)
+    let store = HistoryStore(config: config, busyTimeoutMs: 750)
     defer { store.close() }
 
     let reportLock = NSLock()
@@ -33,7 +33,7 @@ final class HistoryStoreResilienceTests: XCTestCase {
     store.queue.sync {}
     XCTAssertEqual(rowCount(config.historyDbPath), 1)
 
-    // A lock shorter than the connection's 2 s busy timeout: the row must still land and
+    // A lock shorter than the connection's busy timeout: the row must still land and
     // nothing is reported.
     let transient = try WriteLock(path: config.historyDbPath)
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { transient.release() }

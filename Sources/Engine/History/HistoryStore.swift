@@ -35,8 +35,12 @@ public final class HistoryStore {
     NSString(string: path.isEmpty ? "~/Library/Application Support/Tok/history.db" : path)
       .expandingTildeInPath
   }
-  public init(config: EngineConfiguration) {
-    self.connection = SQLiteConnection(path: Self.resolvedPath(config))
+  public convenience init(config: EngineConfiguration) {
+    self.init(config: config, busyTimeoutMs: SQLiteConnection.defaultBusyTimeoutMs)
+  }
+  init(config: EngineConfiguration, busyTimeoutMs: Int32) {
+    self.connection = SQLiteConnection(
+      path: Self.resolvedPath(config), busyTimeoutMs: busyTimeoutMs)
     (endpointAligned, chunkMs, silenceFlushMs) = (
       config.wsEndpointAligned, config.chunkMs, config.silenceFlushMs
     )

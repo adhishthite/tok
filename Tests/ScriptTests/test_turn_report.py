@@ -7,6 +7,7 @@ import re
 import sqlite3
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "turn_report", Path(__file__).resolve().parents[2] / "Scripts/turn_report.py"
@@ -559,7 +560,10 @@ class ReadOnlyOpenTests(unittest.TestCase):
             locker.execute("BEGIN EXCLUSIVE")
             try:
                 args = turn_report.parse_args(["--db", str(db_path)])
-                with self.assertRaises(SystemExit):
+                with (
+                    mock.patch.object(turn_report, "BUSY_TIMEOUT_SECONDS", 0.1),
+                    self.assertRaises(SystemExit),
+                ):
                     turn_report.run_report(args)
             finally:
                 locker.execute("ROLLBACK")

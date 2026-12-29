@@ -63,6 +63,8 @@ class BoundedRunTests(unittest.TestCase):
                     str(ROOT / "Scripts/bounded_run.py"),
                     "--seconds",
                     "30" if interrupt else "1",
+                    "--grace",
+                    "1",
                     "--",
                     sys.executable,
                     str(leader),
@@ -86,7 +88,8 @@ class BoundedRunTests(unittest.TestCase):
                     runner.send_signal(signal.SIGINT)
                 try:
                     output, errors = runner.communicate(
-                        timeout=max(0.1, 10 - (time.monotonic() - started))
+                        # Shorter than the child's own 9 s life, so a survivor fails here.
+                        timeout=max(0.1, 6 - (time.monotonic() - started))
                     )
                 except subprocess.TimeoutExpired:
                     self.fail("Runner left a descendant holding its output pipe open")

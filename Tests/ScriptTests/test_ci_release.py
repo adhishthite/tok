@@ -510,15 +510,15 @@ class CIReleaseTests(unittest.TestCase):
             child = (
                 "import signal,time; from pathlib import Path; "
                 "signal.signal(signal.SIGINT, signal.SIG_IGN); "
-                f"time.sleep(6); Path({str(marker)!r}).write_text('survived')"
+                f"time.sleep(1.5); Path({str(marker)!r}).write_text('survived')"
             )
             parent = (
                 "import subprocess,sys,time; "
                 f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(20)"
             )
             with self.assertRaisesRegex(RuntimeError, "second limit"):
-                release.run([sys.executable, "-c", parent], seconds=0.3)
-            time.sleep(1.2)
+                release.run([sys.executable, "-c", parent], seconds=0.3, grace=0.5)
+            time.sleep(2)
             self.assertFalse(
                 marker.exists(), "A descendant survived the timeout cleanup"
             )

@@ -176,6 +176,9 @@ def reset_sql_log() -> None:
     EXECUTED_SQL.clear()
 
 
+BUSY_TIMEOUT_SECONDS = 5.0
+
+
 def open_db(path: Path) -> sqlite3.Connection:
     resolved = Path(path).resolve()
     # Percent-encode the path so a space (for example "Application
@@ -186,7 +189,7 @@ def open_db(path: Path) -> sqlite3.Connection:
         # mode=ro never creates the file, and an explicit timeout gives a
         # locked/busy database a bounded retry window instead of failing
         # (or hanging) immediately.
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
     except sqlite3.OperationalError as error:
         raise SystemExit(f"Could not open {resolved} read-only: {error}") from error
     conn.row_factory = sqlite3.Row
