@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -67,6 +68,15 @@ command = args.command[1:] if args.command[:1] == ["--"] else args.command
 if not command or args.seconds < 1:
     parser.error("Provide a positive time limit and a command after --.")
 process = subprocess.Popen(command, start_new_session=True)
+if caffeinate := shutil.which("caffeinate"):
+    # Idle sleep freezes builds and fails timing tests. The assertion ends with the command.
+    subprocess.Popen(
+        [caffeinate, "-i", "-w", str(process.pid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 descriptor, name = tempfile.mkstemp(prefix="tok-deadline-", suffix=".json")
 os.close(descriptor)
 control = Path(name)

@@ -103,6 +103,42 @@ class BoundedRunTests(unittest.TestCase):
                             os.killpg(process_group, signal.SIGKILL)
                 runner.communicate(timeout=2)
 
+    def test_holds_a_sleep_assertion_for_the_life_of_the_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "arguments"
+            fake = root / "caffeinate"
+            fake.write_text(
+                f'#!/bin/sh\necho "$@" > "{log}.part"\nmv "{log}.part" "{log}"\n'
+            )
+            fake.chmod(0o755)
+            wait_for_log = (
+                "import pathlib, sys, time\n"
+                "end = time.monotonic() + 5\n"
+                "while not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < end:\n"
+                "    time.sleep(0.02)\n"
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "Scripts/bounded_run.py"),
+                    "--seconds",
+                    "10",
+                ]
+                + ["--", sys.executable, "-c", wait_for_log, str(log)],
+                capture_output=True,
+                check=False,
+                text=True,
+                env={
+                    **os.environ,
+                    "TMPDIR": directory,
+                    "PATH": f"{root}:/usr/bin:/bin",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid = result.stdout.split("process: ")[1].split(";")[0]
+            self.assertEqual(log.read_text().split(), ["-i", "-w", pid])
+
     def test_timeout_kills_descendant_after_leader_exits(self):
         self.check_descendant_cleanup(interrupt=False)
 
