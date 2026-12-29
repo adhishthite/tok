@@ -17,13 +17,13 @@ import time
 from pathlib import Path
 
 
-def interrupt_group(process):
+def interrupt_group(process, grace):
     """Allow the whole process group to exit, then kill any remaining members."""
     try:
         os.killpg(process.pid, signal.SIGINT)
     except ProcessLookupError:
         return
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         process.poll()  # Reap the leader without mistaking it for the whole group.
         try:
@@ -39,6 +39,9 @@ def interrupt_group(process):
 parser = argparse.ArgumentParser()
 parser.add_argument("--seconds", type=int, default=120)
 parser.add_argument("--extend", type=Path)
+parser.add_argument(
+    "--grace", type=float, default=5, help="seconds between SIGINT and SIGKILL"
+)
 parser.add_argument("--label", default="command")
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
@@ -99,15 +102,15 @@ try:
                 f"{args.label}: time limit reached; interrupting the command.",
                 flush=True,
             )
-            interrupt_group(process)
+            interrupt_group(process, args.grace)
             break
         time.sleep(0.2)
 except KeyboardInterrupt:
-    interrupt_group(process)
+    interrupt_group(process, args.grace)
 finally:
     # A broken control file must not leave an unbounded child behind.
     if process.poll() is None:
-        interrupt_group(process)
+        interrupt_group(process, args.grace)
     state["state"] = "timed_out" if timed_out else "finished"
     state["exit_code"] = process.returncode
     with control.open("r+") as handle:
